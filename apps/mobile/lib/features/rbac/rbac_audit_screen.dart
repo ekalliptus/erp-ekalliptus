@@ -519,7 +519,7 @@ class _RbacAuditScreenState extends ConsumerState<RbacAuditScreen> {
                   leadingColor: t.warning,
                   leadingBackground: t.warningSoft,
                   title: 'Putus Tautan Akun & Buat Kode Baru',
-                  subtitle: 'Cabut akses Neon Auth lama dan terbitkan kode aktivasi baru',
+                  subtitle: 'Cabut akses akun lama dan terbitkan kode aktivasi baru',
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.of(ctx).pop('unlink'),
                 ),

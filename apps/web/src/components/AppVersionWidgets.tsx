@@ -453,7 +453,7 @@ export function AppChangelogModal({
                       : 'Upload File APK Android (.apk, Opsional)'}
                   </p>
                   <p className="text-[11px] text-text-secondary">
-                    Disimpan aman ke Neon Object Storage agar tombol Download Aplikasi mengunduh APK langsung.
+                    Disimpan aman ke Object Storage agar tombol Download Aplikasi mengunduh APK langsung.
                   </p>
                 </div>
                 <label className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface-subtle px-2.5 text-xs font-semibold text-text-primary hover:border-accent">

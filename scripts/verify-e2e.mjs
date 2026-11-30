@@ -1,29 +1,24 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import { createRealtimeClient } from '@neon/realtime/client';
-import { drizzleParsers } from '@neon/realtime-drizzle/client';
 import { config as loadDotenv } from 'dotenv';
 import pg from 'pg';
 
 loadDotenv({ path: '.env.local' });
 
-const DB_URL = (process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '').replace(
-  'sslmode=require',
-  'sslmode=verify-full',
-);
-const AUTH_BASE = (process.env.NEON_AUTH_BASE_URL || '').replace(/\/+$/, '');
-const REALTIME_URL = process.env.NEON_REALTIME_URL || '';
-const API_BASE = (
-  process.env.VITE_API_BASE_URL ||
-  'https://br-odd-frog-aoghf6vq-erpapi.compute.c-2.ap-southeast-1.aws.neon.tech'
-).replace(/\/+$/, '');
+const rawDbUrl = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '';
+const DB_URL = rawDbUrl.includes('sslmode=require')
+  ? rawDbUrl.replace('sslmode=require', 'sslmode=verify-full')
+  : rawDbUrl;
+const SUPABASE_URL = (process.env.SUPABASE_PUBLIC_URL || process.env.VITE_SUPABASE_URL || 'https://supabase.ekalliptus.com').replace(/\/+$/, '');
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
+const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+const API_BASE = (process.env.VITE_API_BASE_URL || 'https://erp-api.ekalliptus.com').replace(/\/+$/, '');
 const BUCKET = process.env.STORAGE_BUCKET || 'assets';
-const AUTH_ORIGIN = 'http://localhost:5173';
 
 assert.ok(DB_URL, 'DATABASE_URL or DATABASE_URL_UNPOOLED is required');
-assert.ok(AUTH_BASE, 'NEON_AUTH_BASE_URL is required');
-assert.ok(REALTIME_URL, 'NEON_REALTIME_URL is required');
+assert.ok(SUPABASE_URL, 'SUPABASE_PUBLIC_URL or VITE_SUPABASE_URL is required');
+assert.ok(SUPABASE_ANON_KEY, 'SUPABASE_ANON_KEY or VITE_SUPABASE_ANON_KEY is required');
+assert.ok(SUPABASE_SERVICE_KEY, 'SUPABASE_SERVICE_ROLE_KEY is required');
 
 const ts = Date.now();
 const ownerEmail = `e2e-owner-${ts}@ekalliptus.com`;
@@ -44,8 +39,8 @@ const createdPrintDeviceIds = [];
 const createdPrintJobIds = [];
 const uploadedS3Keys = [];
 
-let realtimeClient = null;
-let realtimeSub = null;
+let sseAbortController = null;
+const createdAuthUserIds = [];
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -69,42 +64,46 @@ async function apiJson(path, token, init = {}) {
   return { status: res.status, json };
 }
 
-async function signUpNeonAuth(name, email, pwd) {
-  const res = await fetch(`${AUTH_BASE}/sign-up/email`, {
+async function signUpSupabaseAuth(name, email, pwd) {
+  const createRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/users`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Origin: AUTH_ORIGIN,
+      apikey: SUPABASE_SERVICE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
     },
-    body: JSON.stringify({ name, email, password: pwd }),
+    body: JSON.stringify({
+      email,
+      password: pwd,
+      email_confirm: true,
+      user_metadata: { full_name: name },
+    }),
   });
-  const body = await res.json().catch(() => ({}));
+  const createBody = await createRes.json().catch(() => ({}));
   assert.equal(
-    res.status,
+    createRes.status,
     200,
-    `Neon Auth sign-up failed for ${email} (${res.status}): ${JSON.stringify(body)}`,
+    `Supabase Admin user create failed for ${email} (${createRes.status}): ${JSON.stringify(createBody)}`,
   );
+  const userId = createBody.user?.id || createBody.id;
+  if (userId) createdAuthUserIds.push(userId);
 
-  const setCookies =
-    typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
-  const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
-  assert.ok(cookieHeader, `Missing Set-Cookie header from Neon Auth for ${email}`);
-
-  const tokRes = await fetch(`${AUTH_BASE}/token`, {
-    method: 'GET',
+  const tokRes = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+    method: 'POST',
     headers: {
-      Origin: AUTH_ORIGIN,
-      Cookie: cookieHeader,
+      'Content-Type': 'application/json',
+      apikey: SUPABASE_ANON_KEY,
     },
+    body: JSON.stringify({ email, password: pwd }),
   });
   const tokJson = await tokRes.json().catch(() => ({}));
-  assert.equal(tokRes.status, 200, `Token exchange failed (${tokRes.status})`);
-  assert.ok(tokJson.token, 'JWT token missing from /token response');
-  return tokJson.token;
+  assert.equal(tokRes.status, 200, `Supabase sign-in failed (${tokRes.status}): ${JSON.stringify(tokJson)}`);
+  assert.ok(tokJson.access_token, 'JWT access_token missing from Supabase token response');
+  return tokJson.access_token;
 }
 
 async function main() {
-  console.log('=== Ekalliptus ERP End-to-End Verification (5 Neon Services) ===');
+  console.log('=== Ekalliptus ERP End-to-End Verification (Supabase + VPS API) ===');
 
   // 1. Seed temporary E2E employees (keeping alul@ekalliptus.com clean)
   const rolesRes = await pool.query('SELECT id, code FROM roles');
@@ -141,8 +140,8 @@ async function main() {
   assert.equal(unauthMe.status, 401);
   console.log('[PASS] Auth guard GET /api/me (unauthenticated) -> 401');
 
-  const ownerJwt = await signUpNeonAuth('E2E Owner', ownerEmail, password);
-  const staffJwt = await signUpNeonAuth('E2E Staff', staffEmail, password);
+  const ownerJwt = await signUpSupabaseAuth('E2E Owner', ownerEmail, password);
+  const staffJwt = await signUpSupabaseAuth('E2E Staff', staffEmail, password);
 
   const previewOwner = await apiJson('/api/auth/claim-preview', null, {
     method: 'POST',
@@ -190,7 +189,7 @@ async function main() {
   assert.equal(ownerMe.json.role, 'owner');
   assert.equal(ownerMe.json.permissions.length, 54);
   assert.ok(ownerMe.json.employee.auth_user_id, 'auth_user_id set after claim');
-  console.log('[PASS] Neon Auth JWT + RBAC GET /api/me -> 200 (54 permissions)');
+  console.log('[PASS] Supabase Auth JWT + RBAC GET /api/me -> 200 (54 permissions)');
 
   const staffBlocked = await apiJson('/api/finance/accounts', staffJwt, {
     method: 'POST',
@@ -689,61 +688,63 @@ async function main() {
   );
   console.log('[PASS] Immutable Audit Trail verified');
 
-  // 9. Neon Realtime sealed Live Query push on Postgres commit
+  // 9. Realtime SSE + Postgres NOTIFY push on commit
   const sealed = await apiJson('/api/realtime/seal', ownerJwt, {
     method: 'POST',
     body: JSON.stringify({ feed: 'erp:finance' }),
   });
   assert.equal(sealed.status, 200);
-  assert.ok(sealed.json.capability, 'Sealed capability returned');
+  assert.equal(sealed.json.mode, 'sse');
 
-  realtimeClient = createRealtimeClient({
-    url: REALTIME_URL,
-    parsers: { ...drizzleParsers },
-  });
-  realtimeSub = realtimeClient.subscribe(sealed.json);
-
-  await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Realtime failed to reach live state in 12s')), 12000);
-    const unsub = realtimeSub.onChange((snapshot) => {
-      if (snapshot.status === 'error') {
-        clearTimeout(timeout);
-        unsub();
-        reject(snapshot.error || new Error('Realtime subscription entered error state'));
-      } else if (snapshot.status === 'live') {
-        clearTimeout(timeout);
-        unsub();
-        resolve();
-      }
-    });
-  });
+  sseAbortController = new AbortController();
+  const sseRes = await fetch(
+    `${API_BASE}/api/realtime/events?channel=erp:finance&token=${encodeURIComponent(ownerJwt)}`,
+    {
+      headers: { Accept: 'text/event-stream' },
+      signal: sseAbortController.signal,
+    },
+  );
+  assert.equal(sseRes.status, 200, 'SSE stream must return 200');
+  const reader = sseRes.body.getReader();
+  const decoder = new TextDecoder();
+  let sseBuffer = '';
+  let connectedSeen = false;
 
   const uniqueAmount = 250000 + (ts % 10000);
-  const matchesLiveTx = (rows) =>
-    (rows || []).find(
-      (r) =>
-        r.event_type === 'transaction_recorded' &&
-        r.payload &&
-        r.payload.account_id === kasId &&
-        String(r.payload.amount) === String(uniqueAmount),
-    );
-
-  const eventReceived = new Promise((resolve, reject) => {
-    const existing = matchesLiveTx(realtimeSub.getSnapshot().data);
-    if (existing) {
-      resolve(existing);
-      return;
-    }
-    const timeout = setTimeout(() => reject(new Error('Timed out waiting for Realtime push update (15s)')), 15000);
-    const unsub = realtimeSub.onChange((snapshot) => {
-      const match = matchesLiveTx(snapshot.data);
-      if (match) {
-        clearTimeout(timeout);
-        unsub();
-        resolve(match);
+  const eventReceived = (async () => {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuffer += decoder.decode(value, { stream: true });
+      const frames = sseBuffer.split('\n\n');
+      sseBuffer = frames.pop() ?? '';
+      for (const frame of frames) {
+        if (frame.includes('event: connected')) {
+          connectedSeen = true;
+          continue;
+        }
+        const dataLine = frame
+          .split('\n')
+          .find((l) => l.startsWith('data:'))
+          ?.slice(5)
+          .trim();
+        if (!dataLine) continue;
+        const parsed = JSON.parse(dataLine);
+        if (
+          parsed.event_type === 'transaction_recorded' &&
+          parsed.payload?.account_id === kasId &&
+          String(parsed.payload?.amount) === String(uniqueAmount)
+        ) {
+          return parsed;
+        }
       }
-    });
-  });
+    }
+    throw new Error('Timed out waiting for SSE push update (15s)');
+  })();
+
+  // Wait briefly for connected handshake frame
+  await new Promise((r) => setTimeout(r, 400));
 
   const rtTx = await apiJson('/api/finance/transactions', ownerJwt, {
     method: 'POST',
@@ -760,7 +761,9 @@ async function main() {
 
   const liveRow = await eventReceived;
   assert.equal(liveRow.event_type, 'transaction_recorded');
-  console.log('[PASS] Neon Realtime sealed query pushed live transaction commit over WebSocket');
+  assert.ok(connectedSeen, 'SSE connected event expected');
+  sseAbortController.abort();
+  console.log('[PASS] Realtime SSE + pg_notify pushed live transaction commit');
 
   // 10. Notifications: token upsert idempotent + list + read-all + unregister
   const fakeToken = `e2e-fake-fcm-${ts}-${'x'.repeat(48)}`;
@@ -1201,13 +1204,12 @@ async function main() {
   assert.equal(ackRes.json.message.status, 'sent');
   console.log('[PASS] Smart Printer Otomatis E2E (auth, ingest dedup, SKIP LOCKED claim, dry-run printed, ACID finance +6000, WA outbox) verified');
 
-  console.log('\nALL NEON SERVICES + NOTIFICATIONS + OWNER CRUD + APP VERSION + SMART PRINTER VERIFIED END-TO-END SUCCESSFULLY!');
+  console.log('\nALL SUPABASE + VPS API + NOTIFICATIONS + OWNER CRUD + APP VERSION + SMART PRINTER VERIFIED END-TO-END SUCCESSFULLY!');
 }
 
 async function cleanup() {
   try {
-    realtimeSub?.unsubscribe();
-    realtimeClient?.close();
+    sseAbortController?.abort();
   } catch {
     // Ignore close errors.
   }
@@ -1282,24 +1284,29 @@ async function cleanup() {
         await pool.query('DELETE FROM erp_events WHERE payload::text LIKE $1', [`%${txId}%`]);
       }
     }
-    // Best-effort remove temporary Neon Auth test users
-    await pool
-      .query('DELETE FROM neon_auth."user" WHERE email IN ($1, $2)', [ownerEmail, staffEmail])
-      .catch(() => {});
+    for (const userId of createdAuthUserIds) {
+      await fetch(`${SUPABASE_URL}/auth/v1/admin/users/${userId}`, {
+        method: 'DELETE',
+        headers: {
+          apikey: SUPABASE_SERVICE_KEY,
+          Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+        },
+      }).catch(() => {});
+    }
   } finally {
     await pool.end();
   }
 
-  if (uploadedS3Keys.length > 0 && process.env.AWS_ACCESS_KEY_ID) {
-    const s3 = new S3Client({
-      region: process.env.AWS_REGION || 'ap-southeast-1',
-      endpoint: process.env.AWS_ENDPOINT_URL_S3,
-      forcePathStyle: true,
-    });
-    for (const Key of uploadedS3Keys) {
-      await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key })).catch(() => {});
-    }
-    s3.destroy();
+  if (uploadedS3Keys.length > 0 && SUPABASE_SERVICE_KEY) {
+    await fetch(`${SUPABASE_URL}/storage/v1/object/${encodeURIComponent(BUCKET)}`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_SERVICE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+      },
+      body: JSON.stringify({ prefixes: uploadedS3Keys }),
+    }).catch(() => {});
   }
   console.log('[CLEANUP] Temporary E2E records and objects removed cleanly.');
 }

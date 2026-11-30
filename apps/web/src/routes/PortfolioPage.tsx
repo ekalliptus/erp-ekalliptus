@@ -523,7 +523,7 @@ export function PortfolioPage({ me }: { me: MeResponse }) {
           }
           setMediaProgress('Merender Cover Studio Showcase...');
           const coverFile = await renderStudioCoverSlide(studioInput, studioTheme);
-          setMediaProgress('Mengunggah Cover ke Neon Storage...');
+          setMediaProgress('Mengunggah Cover ke Storage...');
           const key = await uploadFileViaPresign('portfolio', coverFile);
           setCoverImageKey(key);
           setCoverPreviewSrc(trackBlobUrl(URL.createObjectURL(coverFile)));

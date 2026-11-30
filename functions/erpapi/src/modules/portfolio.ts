@@ -25,6 +25,7 @@ import {
   isSafePortfolioObjectKey,
   slugifyPortfolioTitle,
 } from '../services/security-policy.js';
+import { resolvePublicOrigin } from '../services/public-origin.js';
 import { createPresignedDownloadUrl, uploadObject } from '../services/storage.js';
 import type { AppEnv } from '../types.js';
 import type { ErpModulePlugin } from './plugin.js';
@@ -35,11 +36,7 @@ const PUBLIC_WEB_ORIGIN = 'https://ekalliptus.com';
 type PortfolioRow = typeof portfolio_projects.$inferSelect;
 
 function resolveOrigin(c: Context<AppEnv>): string {
-  try {
-    return new URL(c.req.url).origin;
-  } catch {
-    return '';
-  }
+  return resolvePublicOrigin(c);
 }
 
 async function safePresignDownload(key: string | null | undefined): Promise<string | null> {

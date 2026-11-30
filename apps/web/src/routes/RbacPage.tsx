@@ -1215,7 +1215,7 @@ export function RbacPage({ me }: { me: MeResponse }) {
         {unlinkTarget ? (
           <div className="space-y-4">
             <p className="text-xs text-text-secondary">
-              Akses login Neon Auth dan token push perangkat yang tertaut pada{' '}
+              Akses login akun dan token push perangkat yang tertaut pada{' '}
               <strong className="text-text-primary">{unlinkTarget.full_name}</strong> akan dicabut.
               Kode aktivasi baru akan langsung dibuat agar karyawan bisa menautkan ulang akunnya.
             </p>

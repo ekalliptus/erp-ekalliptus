@@ -131,7 +131,7 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
         });
         if (res.error) {
           setErrorMsg(
-            res.error.message || 'Email/username atau kata sandi tidak cocok dengan akun Neon Auth.',
+            res.error.message || 'Email/username atau kata sandi tidak cocok.',
           );
           return;
         }
@@ -173,50 +173,26 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
     setPending(true);
     try {
       clearAccessTokenCache();
-      const targetEmail = claimPreview.email.trim().toLowerCase();
-      const targetName = claimPreview.full_name.trim();
-
-      const res = await authClient.signUp.email({
-        email: targetEmail,
+      const activated = await erpApi.profile.activateAccount({
+        code,
         password,
-        name: targetName,
+        ...(!hasOwnerUsername && normalizedOptionalUsername.length > 0
+          ? { username: normalizedOptionalUsername }
+          : {}),
       });
-      if (res.error && !/terdaftar|already|exists|duplicate/i.test(res.error.message ?? '')) {
-        setErrorMsg(
-          res.error.message || 'Gagal mendaftarkan akun. Pastikan email belum terdaftar.',
-        );
+
+      const signInRes = await authClient.signIn.email({
+        email: activated.email,
+        password,
+      });
+      if (signInRes.error) {
+        setInfoMsg('Akun aktif. Silakan masuk dengan email kerja dan kata sandi baru Anda.');
+        setMode('signin');
+        setIdentity(activated.email);
         return;
-      }
-      if (res.error) {
-        // Email sudah terdaftar di Neon Auth: coba masuk dengan sandi yang
-        // diketik untuk melanjutkan klaim (kasus aktivasi ulang).
-        const signInRes = await authClient.signIn.email({ email: targetEmail, password });
-        if (signInRes.error) {
-          setErrorMsg('Email sudah terdaftar dan kata sandi tidak cocok untuk melanjutkan klaim.');
-          return;
-        }
       }
 
       await getAccessToken(true);
-      try {
-        await erpApi.profile.claimAccount(code);
-      } catch (claimErr) {
-        setInfoMsg(
-          claimErr instanceof Error
-            ? 'Akun auth dibuat, tapi klaim gagal: ' + claimErr.message
-            : 'Akun auth dibuat, tapi klaim gagal.',
-        );
-        return;
-      }
-
-      if (!hasOwnerUsername && normalizedOptionalUsername.length > 0) {
-        try {
-          await erpApi.profile.setUsername(normalizedOptionalUsername);
-        } catch {
-          setInfoMsg('Akun aktif, tapi username gagal disimpan (mungkin sudah dipakai). Atur ulang nanti.');
-        }
-      }
-
       onSuccess();
     } catch (err) {
       setErrorMsg(
@@ -269,7 +245,7 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
             </h1>
             <p className="text-sm text-text-secondary">
               {mode === 'signin'
-                ? 'Autentikasi menggunakan akun kerja terdaftar di Neon Auth untuk mengakses modul ERP sesuai role.'
+                ? 'Autentikasi menggunakan akun kerja terdaftar untuk mengakses modul ERP sesuai role.'
                 : 'Masukkan kode aktivasi dari Owner/HR untuk memuat data karyawan otomatis, lalu buat kata sandi login Anda.'}
             </p>
           </div>

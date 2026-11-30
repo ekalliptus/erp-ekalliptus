@@ -257,11 +257,11 @@ export function DashboardPage({ me }: { me: MeResponse }) {
               <div
                 role="status"
                 aria-live="polite"
-                aria-label="Menghitung arus kas dari Neon Postgres..."
+                aria-label="Menghitung arus kas dari database..."
                 className="space-y-6"
               >
                 <SkeletonBlock className="h-44 w-full" />
-                <AccountCardsSkeleton count={2} label="Menghitung arus kas dari Neon Postgres..." />
+                <AccountCardsSkeleton count={2} label="Menghitung arus kas dari database..." />
               </div>
             ) : summaryQuery.isError ? (
               <ErrorState

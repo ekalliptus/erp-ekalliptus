@@ -1,7 +1,5 @@
 /**
- * Rate limit sederhana berbasis memori per instance.
- * Catatan jujur: Neon Functions bisa menjalankan banyak instance, jadi ini
- * pembatas best-effort, bukan batas global yang dijamin.
+ * Rate limit sederhana berbasis memori per proses API.
  */
 const buckets = new Map<string, { count: number; resetAt: number }>();
 

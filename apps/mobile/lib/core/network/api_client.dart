@@ -190,6 +190,23 @@ class ApiClient {
     );
   }
 
+  /// Aktivasi akun karyawan pertama kali menggunakan kode dari HR/owner (publik).
+  Future<Map<String, dynamic>> activateAccount({
+    required String code,
+    required String password,
+    String? username,
+  }) async {
+    return _publicRequest<Map<String, dynamic>>(
+      'POST',
+      '/api/auth/activate-account',
+      data: {
+        'code': code.trim().toUpperCase(),
+        'password': password,
+        if (username != null && username.trim().isNotEmpty) 'username': username.trim().toLowerCase(),
+      },
+    );
+  }
+
   /// Klaim karyawan dengan kode aktivasi (endpoint publik + Bearer JWT).
   Future<void> claimAccount(String code) async {
     await _request<dynamic>('POST', '/api/auth/claim', data: {'code': code});
@@ -513,7 +530,7 @@ class ApiClient {
     final uploadUrl = (presign['upload_url'] ?? '').toString();
     final objectKey = (presign['object_key'] ?? '').toString();
     if (uploadUrl.isEmpty || objectKey.isEmpty) {
-      throw const ApiException('URL upload Neon Object Storage tidak valid.');
+      throw const ApiException('URL upload storage tidak valid.');
     }
     await uploadBytesToPresignedUrl(
       uploadUrl: uploadUrl,

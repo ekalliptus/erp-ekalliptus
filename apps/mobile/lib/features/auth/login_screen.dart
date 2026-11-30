@@ -188,48 +188,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         final auth = ref.read(authServiceProvider);
         final api = ref.read(apiClientProvider);
 
-        if (_pendingClaimEmail != email) {
-          try {
-            await auth.signUpEmail(name: fullName, email: email, password: pass);
-          } on AuthException catch (authErr) {
-            if (RegExp(r'terdaftar|already|exists|duplicate', caseSensitive: false)
-                .hasMatch(authErr.message)) {
-              await auth.signInEmail(email: email, password: pass);
-            } else {
-              rethrow;
-            }
-          }
-          if (!mounted) return;
-          _pendingClaimEmail = email;
-          _pendingClaimName = fullName;
-        }
-
-        try {
-          await api.claimAccount(claimCode);
-          _pendingClaimEmail = null;
-          _pendingClaimName = null;
-        } catch (claimErr) {
-          if (mounted) {
-            setState(() => _errorMsg = 'Klaim gagal: $claimErr. Perbaiki kode lalu coba lagi.');
-          }
-          return;
-        }
-
-        if (existingUsername.isEmpty && optionalUsername.isNotEmpty) {
-          try {
-            await api.setUsername(optionalUsername);
-          } catch (_) {
-            if (mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text(
-                    'Akun aktif, namun username gagal disimpan. Anda bisa mengaturnya di menu Profil.',
-                  ),
-                ),
-              );
-            }
-          }
-        }
+        await api.activateAccount(
+          code: claimCode,
+          password: pass,
+          username: existingUsername.isEmpty && optionalUsername.isNotEmpty
+              ? optionalUsername
+              : null,
+        );
+        await auth.signInEmail(email: email, password: pass);
 
         if (!mounted) return;
         ref.invalidate(sessionProfileProvider);

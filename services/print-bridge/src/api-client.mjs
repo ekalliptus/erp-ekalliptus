@@ -73,7 +73,7 @@ export class PrintBridgeApiClient {
     if (res.status === 304) {
       return { ok: true, changed: false, expired: false, etag: lastEtag, seq: lastSeq };
     }
-    if (res.status === 403) {
+    if (res.status === 400 || res.status === 403) {
       return { ok: false, changed: true, expired: true, etag: null, seq: null };
     }
     if (res.status === 404) {

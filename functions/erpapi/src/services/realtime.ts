@@ -1,142 +1,119 @@
-import {
-  attendances,
-  erp_events,
-  finance_accounts,
-  finance_transactions,
-  inventory_items,
-  inventory_stocks,
-} from '@ekalliptus/db';
-import { createRealtime } from '@neon/realtime/server';
-import { drizzleAdapter } from '@neon/realtime-drizzle';
-import { and, desc, eq, lte, sql } from 'drizzle-orm';
-import { getDb } from '../db.js';
+import { EventEmitter } from 'node:events';
+import { Client } from 'pg';
 
-let realtimeInstance: ReturnType<typeof createRealtime> | null = null;
+export const REALTIME_NOTIFY_CHANNEL = 'erp_events';
 
-function resolveDbName(): string {
-  const url = process.env.DATABASE_URL;
-  if (!url) return 'neondb';
-  try {
-    return new URL(url).pathname.replace(/^\//, '') || 'neondb';
-  } catch {
-    return 'neondb';
-  }
+export interface RealtimeErpEvent {
+  id: string;
+  channel: 'erp:finance' | 'erp:inventory' | 'erp:attendance' | 'erp:printer';
+  event_type: string;
+  payload: Record<string, unknown>;
+  created_at: string;
 }
 
-export function getRealtime() {
-  if (!realtimeInstance) {
-    const secret = process.env.NEON_REALTIME_SECRET || process.env.ERP_REALTIME_SECRET;
-    if (!secret) {
-      throw new Error('NEON_REALTIME_SECRET or ERP_REALTIME_SECRET is required for Neon Realtime.');
-    }
-    realtimeInstance = createRealtime({
-      secret,
-      db: resolveDbName(),
-      adapter: drizzleAdapter(),
-      debugMode: process.env.NODE_ENV === 'development',
+const hubEmitter = new EventEmitter();
+hubEmitter.setMaxListeners(200);
+
+let listenerClient: Client | null = null;
+let connectingPromise: Promise<void> | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempt = 0;
+let shutDownRequested = false;
+
+function scheduleReconnect(): void {
+  if (shutDownRequested || hubEmitter.listenerCount(REALTIME_NOTIFY_CHANNEL) === 0) {
+    return;
+  }
+  if (reconnectTimer) return;
+  const delayMs = Math.min(30_000, 1000 * 2 ** Math.min(reconnectAttempt, 5));
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void ensureListening();
+  }, delayMs);
+}
+
+export async function ensureListening(): Promise<void> {
+  if (shutDownRequested) return;
+  if (listenerClient) return;
+  if (connectingPromise) return connectingPromise;
+
+  const conn = (process.env.DATABASE_URL || '').trim();
+  if (!conn) return;
+
+  connectingPromise = (async () => {
+    const normalized = conn.includes('sslmode=require')
+      ? conn.replace('sslmode=require', 'sslmode=verify-full')
+      : conn;
+    const client = new Client({ connectionString: normalized });
+    client.on('notification', (msg) => {
+      if (msg.channel !== REALTIME_NOTIFY_CHANNEL || !msg.payload) return;
+      try {
+        const parsed = JSON.parse(msg.payload) as RealtimeErpEvent;
+        hubEmitter.emit(REALTIME_NOTIFY_CHANNEL, parsed);
+      } catch (err) {
+        console.warn('[realtime hub] invalid pg_notify JSON:', err instanceof Error ? err.message : err);
+      }
     });
+    client.on('error', (err) => {
+      console.warn('[realtime hub] listener error:', err.message);
+      if (listenerClient === client) {
+        listenerClient = null;
+      }
+      void client.end().catch(() => {});
+      scheduleReconnect();
+    });
+    client.on('end', () => {
+      if (listenerClient === client) {
+        listenerClient = null;
+      }
+      scheduleReconnect();
+    });
+
+    try {
+      await client.connect();
+      await client.query(`LISTEN ${REALTIME_NOTIFY_CHANNEL}`);
+      listenerClient = client;
+      reconnectAttempt = 0;
+    } catch (err) {
+      console.warn('[realtime hub] failed to start LISTEN:', err instanceof Error ? err.message : err);
+      await client.end().catch(() => {});
+      listenerClient = null;
+      scheduleReconnect();
+    }
+  })().finally(() => {
+    connectingPromise = null;
+  });
+
+  return connectingPromise;
+}
+
+export function subscribeErpEvents(
+  channel: RealtimeErpEvent['channel'],
+  onEvent: (event: RealtimeErpEvent) => void,
+): () => void {
+  const handler = (event: RealtimeErpEvent) => {
+    if (event.channel === channel) {
+      onEvent(event);
+    }
+  };
+  hubEmitter.on(REALTIME_NOTIFY_CHANNEL, handler);
+  void ensureListening();
+  return () => {
+    hubEmitter.off(REALTIME_NOTIFY_CHANNEL, handler);
+  };
+}
+
+export async function closeRealtimeHub(): Promise<void> {
+  shutDownRequested = true;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
   }
-  return realtimeInstance;
-}
-
-export function financeAccountsLiveQuery() {
-  return getDb()
-    .select({
-      id: finance_accounts.id,
-      name: finance_accounts.name,
-      type: finance_accounts.type,
-      account_number: finance_accounts.account_number,
-      balance: finance_accounts.balance,
-      is_active: finance_accounts.is_active,
-      created_at: finance_accounts.created_at,
-    })
-    .from(finance_accounts)
-    .orderBy(finance_accounts.name);
-}
-
-export function financeTransactionsLiveQuery() {
-  return getDb()
-    .select({
-      id: finance_transactions.id,
-      account_id: finance_transactions.account_id,
-      target_account_id: finance_transactions.target_account_id,
-      category_id: finance_transactions.category_id,
-      type: finance_transactions.type,
-      amount: finance_transactions.amount,
-      description: finance_transactions.description,
-      status: finance_transactions.status,
-      transacted_at: finance_transactions.transacted_at,
-    })
-    .from(finance_transactions)
-    .orderBy(desc(finance_transactions.transacted_at))
-    .limit(50);
-}
-
-export function inventoryLowStockLiveQuery() {
-  return getDb()
-    .select({
-      item_id: inventory_stocks.item_id,
-      warehouse_id: inventory_stocks.warehouse_id,
-      qty: inventory_stocks.qty,
-      sku: inventory_items.sku,
-      name: inventory_items.name,
-      min_stock: inventory_items.min_stock,
-    })
-    .from(inventory_stocks)
-    .innerJoin(inventory_items, eq(inventory_items.id, inventory_stocks.item_id))
-    .where(lte(inventory_stocks.qty, inventory_items.min_stock));
-}
-
-export function inventoryStocksLiveQuery() {
-  return getDb()
-    .select({
-      item_id: inventory_stocks.item_id,
-      warehouse_id: inventory_stocks.warehouse_id,
-      qty: inventory_stocks.qty,
-    })
-    .from(inventory_stocks);
-}
-
-export function attendancesLiveQuery(employeeId?: string) {
-  const base = getDb()
-    .select({
-      id: attendances.id,
-      employee_id: attendances.employee_id,
-      office_id: attendances.office_id,
-      attendance_date: attendances.attendance_date,
-      clock_in_at: attendances.clock_in_at,
-      clock_out_at: attendances.clock_out_at,
-      status: attendances.status,
-      late_minutes: attendances.late_minutes,
-      overtime_minutes: attendances.overtime_minutes,
-      approval_status: attendances.approval_status,
-    })
-    .from(attendances);
-  const filtered = employeeId ? base.where(eq(attendances.employee_id, employeeId)) : base;
-  return filtered.orderBy(desc(attendances.attendance_date)).limit(100);
-}
-
-export function erpEventsLiveQuery(
-  channel: 'erp:finance' | 'erp:inventory' | 'erp:attendance' | 'erp:printer',
-  employeeId?: string,
-) {
-  const condition =
-    channel === 'erp:attendance' && employeeId
-      ? and(
-          eq(erp_events.channel, channel),
-          sql`${erp_events.payload}->>'employee_id' = ${employeeId}`,
-        )
-      : eq(erp_events.channel, channel);
-  return getDb()
-    .select({
-      id: erp_events.id,
-      channel: erp_events.channel,
-      event_type: erp_events.event_type,
-      payload: erp_events.payload,
-      created_at: erp_events.created_at,
-    })
-    .from(erp_events)
-    .where(condition)
-    .orderBy(desc(erp_events.id))
-    .limit(30);
+  const client = listenerClient;
+  listenerClient = null;
+  if (client) {
+    await client.end().catch(() => {});
+  }
+  hubEmitter.removeAllListeners();
 }

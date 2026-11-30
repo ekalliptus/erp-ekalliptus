@@ -7,19 +7,32 @@ import { getDb } from '../db.js';
 import type { AppEnv } from '../types.js';
 
 let jwksClient: ReturnType<typeof createRemoteJWKSet> | null = null;
-let cachedIssuer: string | null = null;
+let cachedJwksUrl: string | null = null;
 
-function getJwtVerifier() {
-  const jwksUrl = process.env.NEON_AUTH_JWKS_URL;
-  const authBaseUrl = process.env.NEON_AUTH_BASE_URL;
-  if (!jwksUrl || !authBaseUrl) {
-    throw new Error('NEON_AUTH_JWKS_URL and NEON_AUTH_BASE_URL are required.');
-  }
-  if (!jwksClient) {
+export interface JwtVerificationOverrides {
+  jwtSecret?: string;
+  issuer?: string;
+  jwksUrl?: string;
+}
+
+function resolveIssuer(overrideIssuer?: string): string {
+  const raw =
+    overrideIssuer ||
+    process.env.SUPABASE_JWT_ISSUER ||
+    (process.env.SUPABASE_PUBLIC_URL
+      ? `${process.env.SUPABASE_PUBLIC_URL.replace(/\/+$/, '')}/auth/v1`
+      : '') ||
+    process.env.NEON_AUTH_BASE_URL ||
+    '';
+  return raw.replace(/\/+$/, '');
+}
+
+function getJwksClient(jwksUrl: string) {
+  if (!jwksClient || cachedJwksUrl !== jwksUrl) {
     jwksClient = createRemoteJWKSet(new URL(jwksUrl));
-    cachedIssuer = new URL(authBaseUrl).origin;
+    cachedJwksUrl = jwksUrl;
   }
-  return { jwks: jwksClient, issuer: cachedIssuer! };
+  return jwksClient;
 }
 
 function parsePlatform(headerValue: string | undefined): PlatformKind {
@@ -42,12 +55,38 @@ export function extractBearerToken(c: Context, allowQueryToken = false): string 
   return null;
 }
 
-/** Verifikasi JWT untuk endpoint publik yang tetap butuh identitas token. */
+/** Verifikasi JWT Supabase Auth (HS256 via SUPABASE_JWT_SECRET atau fallback JWKS). */
 export async function verifyAuthToken(
   token: string,
+  overrides?: JwtVerificationOverrides,
 ): Promise<{ sub: string; email?: string } | null> {
+  const jwtSecret = (overrides?.jwtSecret ?? process.env.SUPABASE_JWT_SECRET ?? '').trim();
+  const issuer = resolveIssuer(overrides?.issuer);
+  const jwksUrl = (overrides?.jwksUrl ?? process.env.SUPABASE_JWKS_URL ?? process.env.NEON_AUTH_JWKS_URL ?? '').trim();
+
+  if (!jwtSecret && !jwksUrl) {
+    throw new Error('SUPABASE_JWT_SECRET is required to verify session tokens.');
+  }
+  if (!issuer) {
+    throw new Error('SUPABASE_JWT_ISSUER or SUPABASE_PUBLIC_URL is required to verify session tokens.');
+  }
+
   try {
-    const { jwks, issuer } = getJwtVerifier();
+    if (jwtSecret) {
+      const secretKey = new TextEncoder().encode(jwtSecret);
+      const { payload } = await jwtVerify(token, secretKey, {
+        algorithms: ['HS256'],
+        issuer,
+        audience: 'authenticated',
+      });
+      if (!payload.sub) return null;
+      return {
+        sub: payload.sub,
+        email: typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : undefined,
+      };
+    }
+
+    const jwks = getJwksClient(jwksUrl);
     const { payload } = await jwtVerify(token, jwks, { issuer });
     if (!payload.sub) return null;
     return {
@@ -59,34 +98,30 @@ export async function verifyAuthToken(
   }
 }
 
-export function createAuthMiddleware(allowQueryToken = false) {  return async (c: Context<AppEnv>, next: Next) => {
+export function createAuthMiddleware(allowQueryToken = false) {
+  return async (c: Context<AppEnv>, next: Next) => {
     const token = extractBearerToken(c, allowQueryToken);
     if (!token) {
       return c.json({ error: 'Unauthorized: missing Bearer token.' }, 401);
     }
 
-    let sub: string;
-    let tokenEmail: string | undefined;
-
+    let verified: { sub: string; email?: string } | null = null;
     try {
-      const { jwks, issuer } = getJwtVerifier();
-      const { payload } = await jwtVerify(token, jwks, { issuer });
-      if (!payload.sub) {
-        return c.json({ error: 'Unauthorized: token missing subject.' }, 401);
-      }
-      sub = payload.sub;
-      if (typeof payload.email === 'string') {
-        tokenEmail = payload.email.trim().toLowerCase();
-      }
-    } catch {
+      verified = await verifyAuthToken(token);
+    } catch (err) {
+      console.error('[auth config]', err);
+      return c.json({ error: 'Authentication service is not configured.' }, 500);
+    }
+
+    if (!verified?.sub) {
       return c.json({ error: 'Unauthorized: invalid or expired session token.' }, 401);
     }
 
+    const sub = verified.sub;
     const db = getDb();
 
     // Penautan akun auth ke karyawan HANYA lewat kode aktivasi
-    // (POST /api/auth/claim). Tidak ada auto-link email: akun Neon Auth
-    // terbuka tanpa verifikasi, sehingga pencocokan email bisa dibajak.
+    // (POST /api/auth/activate-account atau POST /api/auth/claim). Tidak ada auto-link email.
     const [emp] = await db
       .select()
       .from(employees)

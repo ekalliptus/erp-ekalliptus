@@ -1,12 +1,17 @@
 class AppConfig {
   static const String apiBaseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'https://br-odd-frog-aoghf6vq-erpapi.compute.c-2.ap-southeast-1.aws.neon.tech',
+    defaultValue: 'https://erp-api.ekalliptus.com',
   );
 
-  static const String neonAuthUrl = String.fromEnvironment(
-    'NEON_AUTH_URL',
-    defaultValue: 'https://ep-wispy-pond-aowkf9dl.neonauth.c-2.ap-southeast-1.aws.neon.tech/neondb/auth',
+  static const String supabaseUrl = String.fromEnvironment(
+    'SUPABASE_URL',
+    defaultValue: 'https://supabase.ekalliptus.com',
+  );
+
+  static const String supabaseAnonKey = String.fromEnvironment(
+    'SUPABASE_ANON_KEY',
+    defaultValue: '',
   );
 
   static const String authOrigin = String.fromEnvironment(

@@ -47,6 +47,7 @@ import {
   WEB_APP_BUILD_NUMBER,
   WEB_APP_VERSION,
 } from '../lib/appVersion.ts';
+import { updateUserPassword } from '../lib/auth.ts';
 import {
   formatDateId,
   formatDateTimeId,
@@ -161,6 +162,38 @@ export function ProfilePage({ me }: { me: MeResponse }) {
   const [faceModalOpen, setFaceModalOpen] = useState(false);
   const [confirmDeleteFace, setConfirmDeleteFace] = useState(false);
   const [faceMsg, setFaceMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordPending, setPasswordPending] = useState(false);
+  const [passwordMsg, setPasswordMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const newPasswordId = useId();
+  const confirmPasswordId = useId();
+
+  async function handleChangePassword(e: FormEvent) {
+    e.preventDefault();
+    setPasswordMsg(null);
+    if (newPassword.length < 8) {
+      setPasswordMsg({ kind: 'err', text: 'Kata sandi baru minimal 8 karakter.' });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordMsg({ kind: 'err', text: 'Konfirmasi kata sandi tidak cocok.' });
+      return;
+    }
+    setPasswordPending(true);
+    try {
+      const { error } = await updateUserPassword(newPassword);
+      if (error) {
+        setPasswordMsg({ kind: 'err', text: error });
+        return;
+      }
+      setNewPassword('');
+      setConfirmPassword('');
+      setPasswordMsg({ kind: 'ok', text: 'Kata sandi akun berhasil diperbarui.' });
+    } finally {
+      setPasswordPending(false);
+    }
+  }
 
   async function handleManualCheckUpdate() {
     if (checkingUpdate) return;
@@ -885,6 +918,68 @@ export function ProfilePage({ me }: { me: MeResponse }) {
                 {data.security.device_platforms.web} Web
               </p>
             </div>
+          </section>
+
+          {/* Ubah Kata Sandi */}
+          <section className="rounded-lg border border-border bg-surface p-5 space-y-4">
+            <div className="flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-accent" aria-hidden="true" />
+              <h3 className="font-display text-base font-bold text-text-primary">
+                Ubah Kata Sandi
+              </h3>
+            </div>
+            <form onSubmit={handleChangePassword} className="space-y-3">
+              <div>
+                <label htmlFor={newPasswordId} className="mb-1 block text-xs font-medium text-text-secondary">
+                  Kata Sandi Baru
+                </label>
+                <input
+                  id={newPasswordId}
+                  type="password"
+                  autoComplete="new-password"
+                  value={newPassword}
+                  placeholder="Minimal 8 karakter"
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm text-text-primary"
+                />
+              </div>
+              <div>
+                <label htmlFor={confirmPasswordId} className="mb-1 block text-xs font-medium text-text-secondary">
+                  Ulangi Kata Sandi Baru
+                </label>
+                <input
+                  id={confirmPasswordId}
+                  type="password"
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  placeholder="Ketik ulang kata sandi baru"
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  className="w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm text-text-primary"
+                />
+              </div>
+
+              {passwordMsg ? (
+                <p
+                  role="status"
+                  className={`flex items-center gap-1.5 text-xs font-medium ${
+                    passwordMsg.kind === 'ok' ? 'text-success' : 'text-danger'
+                  }`}
+                >
+                  {passwordMsg.kind === 'ok' ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  ) : null}
+                  {passwordMsg.text}
+                </p>
+              ) : null}
+
+              <button
+                type="submit"
+                disabled={passwordPending}
+                className="inline-flex h-10 w-full items-center justify-center rounded-md border border-border-strong bg-surface-subtle px-4 text-sm font-semibold text-text-primary hover:border-accent disabled:opacity-60"
+              >
+                {passwordPending ? 'Memperbarui...' : 'Perbarui Kata Sandi'}
+              </button>
+            </form>
           </section>
 
           {/* Data Wajah (Absensi) */}

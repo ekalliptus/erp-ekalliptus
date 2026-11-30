@@ -3051,29 +3051,27 @@ void main() {
 }
 
 class _FakeActivationAuthService extends AuthService {
-  String? signedUpName;
-  String? signedUpEmail;
-  String? signedUpPassword;
+  String? signedInEmail;
+  String? signedInPassword;
 
   @override
   Future<AuthSessionSnapshot?> restoreSession() async => null;
 
   @override
-  Future<AuthSessionSnapshot> signUpEmail({
-    required String name,
+  Future<AuthSessionSnapshot> signInEmail({
     required String email,
     required String password,
   }) async {
-    signedUpName = name;
-    signedUpEmail = email;
-    signedUpPassword = password;
+    signedInEmail = email;
+    signedInPassword = password;
     return AuthSessionSnapshot(jwt: 'fake-jwt', email: email);
   }
 }
 
 class _FakeActivationApiClient extends ApiClient {
   String? lastPreviewCode;
-  String? claimedCode;
+  String? activatedCode;
+  String? activatedPassword;
   String? updatedUsername;
 
   _FakeActivationApiClient({required AuthService auth}) : super(auth: auth);
@@ -3114,14 +3112,18 @@ class _FakeActivationApiClient extends ApiClient {
   }
 
   @override
-  Future<void> claimAccount(String code) async {
-    claimedCode = code;
-  }
-
-  @override
-  Future<String?> setUsername(String username) async {
+  Future<Map<String, dynamic>> activateAccount({
+    required String code,
+    required String password,
+    String? username,
+  }) async {
+    activatedCode = code;
+    activatedPassword = password;
     updatedUsername = username;
-    return username;
+    return {
+      'activated': true,
+      'email': code == 'EK-AB12CD34EF' ? 'sofi@ekalliptus.com' : 'budi@ekalliptus.com',
+    };
   }
 }
 
@@ -3267,9 +3269,8 @@ void registerActivationFlowTests() {
         await tester.tap(find.text('Aktifkan & Masuk'));
         await tester.pumpAndSettle();
 
-        expect(fakeAuth.signedUpEmail, 'sofi@ekalliptus.com');
-        expect(fakeAuth.signedUpName, 'Sofi');
-        expect(fakeApi.claimedCode, 'EK-AB12CD34EF');
+        expect(fakeApi.activatedCode, 'EK-AB12CD34EF');
+        expect(fakeAuth.signedInEmail, 'sofi@ekalliptus.com');
         expect(fakeApi.updatedUsername, isNull);
         expect(find.text('Memproses sesi...'), findsNothing);
         expect(find.textContaining('gagal'), findsNothing);
@@ -3321,8 +3322,8 @@ void registerActivationFlowTests() {
       await tester.tap(find.text('Aktifkan & Masuk'));
       await tester.pumpAndSettle();
 
-      expect(fakeAuth.signedUpEmail, 'budi@ekalliptus.com');
-      expect(fakeApi.claimedCode, 'EK-NOUSER1234');
+      expect(fakeApi.activatedCode, 'EK-NOUSER1234');
+      expect(fakeAuth.signedInEmail, 'budi@ekalliptus.com');
       expect(fakeApi.updatedUsername, isNull);
       expect(authenticated, isTrue);
       expect(tester.takeException(), isNull);

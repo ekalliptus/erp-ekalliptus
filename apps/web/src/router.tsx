@@ -95,7 +95,7 @@ function AuthenticatedFrame({
         <ErrorState
           message={
             isMissingEmployee
-              ? 'Email akun Neon Auth Anda belum terdaftar di tabel karyawan MyEkalliptus. Hubungi administrator (alul@ekalliptus.com).'
+              ? 'Akun login Anda belum terdaftar di tabel karyawan MyEkalliptus. Hubungi administrator (alul@ekalliptus.com).'
               : err instanceof Error
                 ? err.message
                 : 'Gagal memuat sesi ERP.'

@@ -1,47 +1,98 @@
-import { createAuthClient } from '@neon/auth';
-import { BetterAuthReactAdapter } from '@neon/auth/react/adapters';
+import { createClient, type Session, type User } from '@supabase/supabase-js';
+import { useSyncExternalStore } from 'react';
 
-const neonAuthUrl = import.meta.env.VITE_NEON_AUTH_URL;
-if (!neonAuthUrl) {
-  throw new Error('VITE_NEON_AUTH_URL belum dikonfigurasi pada environment.');
+const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
+const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+
+if (!supabaseUrl || !supabaseAnonKey) {
+  throw new Error('VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY belum dikonfigurasi pada environment.');
 }
 
-export const authClient = createAuthClient(neonAuthUrl, {
-  adapter: BetterAuthReactAdapter(),
+export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+  auth: {
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: false,
+  },
 });
+
+interface SessionStoreSnapshot {
+  data: { user: User; session: Session } | null;
+  isPending: boolean;
+}
+
+let storeSnapshot: SessionStoreSnapshot = {
+  data: null,
+  isPending: true,
+};
+const listeners = new Set<() => void>();
+let initStarted = false;
+
+function emitSnapshot(session: Session | null, isPending: boolean) {
+  storeSnapshot = {
+    data: session?.user ? { user: session.user, session } : null,
+    isPending,
+  };
+  for (const listener of listeners) {
+    listener();
+  }
+}
 
 let cachedToken: string | null = null;
 let cachedExpMs = 0;
 
-function readJwtExpiryMs(jwt: string): number {
-  try {
-    const parts = jwt.split('.');
-    if (parts.length < 2) return 0;
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const json = atob(base64);
-    const payload = JSON.parse(json) as { exp?: number };
-    return typeof payload.exp === 'number' ? payload.exp * 1000 : 0;
-  } catch {
-    return 0;
+function syncTokenCache(session: Session | null): void {
+  if (!session?.access_token) {
+    cachedToken = null;
+    cachedExpMs = 0;
+    return;
   }
+  cachedToken = session.access_token;
+  cachedExpMs = typeof session.expires_at === 'number' ? session.expires_at * 1000 : Date.now() + 10 * 60_000;
+}
+
+function ensureAuthSubscription(): void {
+  if (initStarted) return;
+  initStarted = true;
+
+  void supabase.auth
+    .getSession()
+    .then(({ data }) => {
+      syncTokenCache(data.session ?? null);
+      emitSnapshot(data.session ?? null, false);
+    })
+    .catch(() => {
+      emitSnapshot(null, false);
+    });
+
+  supabase.auth.onAuthStateChange((_event, session) => {
+    syncTokenCache(session ?? null);
+    emitSnapshot(session ?? null, false);
+  });
+}
+
+async function refetchSession(): Promise<void> {
+  const { data } = await supabase.auth.getSession();
+  syncTokenCache(data.session ?? null);
+  emitSnapshot(data.session ?? null, false);
+}
+
+function subscribeSession(listener: () => void): () => void {
+  ensureAuthSubscription();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function getSessionSnapshot(): SessionStoreSnapshot {
+  ensureAuthSubscription();
+  return storeSnapshot;
 }
 
 export function clearAccessTokenCache(): void {
   cachedToken = null;
   cachedExpMs = 0;
-}
-
-type SessionLikeClient = typeof authClient & {
-  getSession: (opts?: {
-    fetchOptions?: { headers?: Record<string, string> };
-  }) => Promise<{ data?: { session?: { token?: string }; token?: string } | null }>;
-  token: (opts?: {
-    fetchOptions?: { headers?: Record<string, string> };
-  }) => Promise<{ data?: { token?: string; session?: { token?: string } } | null }>;
-};
-
-function isJwtString(val: string | null | undefined): val is string {
-  return typeof val === 'string' && val.split('.').length === 3;
 }
 
 export async function getAccessToken(forceRefresh = false): Promise<string | null> {
@@ -50,51 +101,71 @@ export async function getAccessToken(forceRefresh = false): Promise<string | nul
     return cachedToken;
   }
 
-  const client = authClient as unknown as SessionLikeClient;
-
-  // @neon/auth caches GET /get-session and injects the `set-auth-jwt` JWT into `data.session.token`.
-  const sessionRes = await client.getSession(
-    forceRefresh ? { fetchOptions: { headers: { 'X-Force-Fetch': 'true' } } } : undefined,
-  );
-  const sessionObj = sessionRes?.data as {
-    session?: { token?: string };
-    token?: string;
-  } | null;
-  const sessionCandidate = sessionObj?.session?.token ?? sessionObj?.token ?? null;
-
-  let token = isJwtString(sessionCandidate) ? sessionCandidate : null;
-
-  if (!token) {
-    const tokenRes = await client.token({
-      fetchOptions: { headers: { 'X-Force-Fetch': 'true' } },
-    });
-    const tokObj = tokenRes?.data as {
-      token?: string;
-      session?: { token?: string };
-    } | null;
-    const directCandidate = tokObj?.token ?? tokObj?.session?.token ?? null;
-    if (isJwtString(directCandidate)) {
-      token = directCandidate;
+  if (forceRefresh) {
+    const { data, error } = await supabase.auth.refreshSession();
+    if (!error && data.session?.access_token) {
+      syncTokenCache(data.session);
+      emitSnapshot(data.session, false);
+      return data.session.access_token;
     }
   }
 
-  if (!token) {
-    const rawRes = await fetch(`${neonAuthUrl.replace(/\/+$/, '')}/get-session`, {
-      method: 'GET',
-      credentials: 'include',
-    }).catch(() => null);
-    const hdrJwt = rawRes?.headers.get('set-auth-jwt') ?? null;
-    if (isJwtString(hdrJwt)) {
-      token = hdrJwt;
+  const { data } = await supabase.auth.getSession();
+  const session = data.session;
+  if (session?.access_token) {
+    const expMs = typeof session.expires_at === 'number' ? session.expires_at * 1000 : 0;
+    if (!expMs || expMs - now > 60_000) {
+      syncTokenCache(session);
+      return session.access_token;
+    }
+    const refreshed = await supabase.auth.refreshSession();
+    if (!refreshed.error && refreshed.data.session?.access_token) {
+      syncTokenCache(refreshed.data.session);
+      emitSnapshot(refreshed.data.session, false);
+      return refreshed.data.session.access_token;
     }
   }
 
-  if (!token) {
-    clearAccessTokenCache();
-    return null;
-  }
-
-  cachedToken = token;
-  cachedExpMs = readJwtExpiryMs(token) || now + 10 * 60_000;
-  return cachedToken;
+  clearAccessTokenCache();
+  return null;
 }
+
+export async function updateUserPassword(newPassword: string): Promise<{ error: string | null }> {
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  return { error: error ? error.message : null };
+}
+
+export const authClient = {
+  useSession() {
+    const snap = useSyncExternalStore(subscribeSession, getSessionSnapshot, getSessionSnapshot);
+    return {
+      data: snap.data,
+      isPending: snap.isPending,
+      refetch: refetchSession,
+    };
+  },
+  signIn: {
+    async email(params: { email: string; password: string }) {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: params.email.trim().toLowerCase(),
+        password: params.password,
+      });
+      if (data.session) {
+        syncTokenCache(data.session);
+        emitSnapshot(data.session, false);
+      }
+      return {
+        data: data.session ? { user: data.user, session: data.session } : null,
+        error: error ? { message: error.message } : null,
+      };
+    },
+  },
+  async signOut() {
+    try {
+      await supabase.auth.signOut();
+    } finally {
+      clearAccessTokenCache();
+      emitSnapshot(null, false);
+    }
+  },
+};

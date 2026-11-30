@@ -286,6 +286,12 @@ export const claimAccountSchema = z.object({
   code: z.string().trim().min(6).max(32),
 });
 
+export const activateAccountSchema = z.object({
+  code: z.string().trim().min(6).max(32),
+  password: z.string().min(8).max(128),
+  username: usernameBase.optional().nullable(),
+});
+
 export const createEmployeeSchema = z.object({
   employee_code: z.string().trim().min(2).max(32),
   full_name: z.string().trim().min(2).max(120),

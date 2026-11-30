@@ -9,7 +9,6 @@ function resolveSecretKey(secretOverride?: string): Buffer {
     secretOverride ||
     process.env.AI_ENCRYPTION_KEY ||
     process.env.ERP_REALTIME_SECRET ||
-    process.env.NEON_REALTIME_SECRET ||
     process.env.DATABASE_URL;
   if (!raw || raw.trim().length === 0) {
     throw new Error('AI encryption secret is not configured in environment.');

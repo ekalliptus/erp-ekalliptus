@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import { claimAccountSchema, setUsernameSchema, usernameLookupSchema } from '@ekalliptus/contracts';
+import {
+  activateAccountSchema,
+  claimAccountSchema,
+  setUsernameSchema,
+  usernameLookupSchema,
+} from '@ekalliptus/contracts';
 import {
   attendances,
   employees,
@@ -13,6 +18,7 @@ import { and, eq, isNull, lte, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { getDb, jsonSafe } from './db.js';
+import { writeAuditLog } from './middleware/audit.js';
 import { checkRateLimit, clientIp } from './services/rate-limit.js';
 import {
   consumePendingNotificationHint,
@@ -20,6 +26,7 @@ import {
 } from './services/notify.js';
 import { resolveMeKpiScopes } from './services/security-policy.js';
 import { createPresignedDownloadUrl } from './services/storage.js';
+import { ensureConfirmedSupabaseUser } from './services/supabase-admin.js';
 import { createAuthMiddleware, extractBearerToken, verifyAuthToken } from './middleware/auth.js';
 import { aiPlugin, publicAiPlugin } from './modules/ai.js';
 import { appReleasesPlugin } from './modules/app-releases.js';
@@ -61,16 +68,18 @@ app.get('/api/health', (c) => {
   return c.json({
     status: 'ok',
     service: 'ekalliptus-erpapi',
-    branch: process.env.NEON_BRANCH || 'production',
-    realtime_configured: Boolean(process.env.NEON_REALTIME_SECRET || process.env.ERP_REALTIME_SECRET),
-    notifications_configured: Boolean(process.env.FCM_SERVICE_ACCOUNT_JSON),
+    runtime: 'node-vps',
+    auth_configured: Boolean(process.env.SUPABASE_JWT_SECRET),
+    storage_configured: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY),
+    realtime_mode: 'sse-pg-notify',
+    notifications_configured: Boolean(
+      process.env.FCM_SERVICE_ACCOUNT_JSON || process.env.FCM_SERVICE_ACCOUNT_PATH,
+    ),
     timestamp: new Date().toISOString(),
   });
 });
 
-// Lookup username ke email untuk login. Endpoint publik (di luar guard auth)
-// karena dipakai sebelum sesi ada; catatan: tanpa rate limit khusus, bergantung
-// pada proteksi level Neon Functions.
+// Lookup username ke email untuk login (endpoint publik dengan rate limit per IP).
 app.post('/api/auth/username-lookup', async (c) => {
   if (!checkRateLimit('lookup:' + clientIp(c), 10, 60_000)) {
     return c.json({ error: 'Terlalu banyak percobaan. Coba lagi sebentar.' }, 429);
@@ -139,9 +148,101 @@ app.post('/api/auth/claim-preview', async (c) => {
 });
 
 
-// Klaim karyawan dengan kode aktivasi dari HR/owner. JWT tetap wajib supaya
-// penautan terjadi pada akun Neon Auth yang benar; kode membuktikan
-// legitimasi di luar sistem (tidak ada auto-link email).
+// Aktivasi akun karyawan pertama kali: verifikasi kode aktivasi dari HR/owner,
+// buat user terkonfirmasi di Supabase Auth Admin API, dan tautkan ke karyawan.
+app.post('/api/auth/activate-account', async (c) => {
+  if (!checkRateLimit('activate:' + clientIp(c), 5, 60_000)) {
+    return c.json({ error: 'Terlalu banyak percobaan aktivasi. Coba lagi sebentar.' }, 429);
+  }
+  const body = await c.req.json().catch(() => null);
+  const parsed = activateAccountSchema.safeParse(body);
+  if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+
+  const normalizedCode = parsed.data.code.trim().toUpperCase();
+  const codeHash = crypto.createHash('sha256').update(normalizedCode).digest('hex');
+  const db = getDb();
+
+  const [emp] = await db
+    .select()
+    .from(employees)
+    .where(eq(employees.claim_code_hash, codeHash))
+    .limit(1);
+
+  if (!emp) {
+    return c.json({ error: 'Kode aktivasi tidak ditemukan atau sudah digunakan.' }, 404);
+  }
+  if (emp.auth_user_id) {
+    return c.json({ error: 'Akun karyawan ini sudah aktif dan tertaut.' }, 409);
+  }
+  if (!emp.is_active) {
+    return c.json({ error: 'Akun karyawan ini sedang dinonaktifkan. Hubungi owner/HR.' }, 403);
+  }
+
+  const nextUsername =
+    !emp.username && parsed.data.username ? parsed.data.username.trim().toLowerCase() : null;
+  if (nextUsername) {
+    const [dup] = await db
+      .select({ id: employees.id })
+      .from(employees)
+      .where(sql`lower(${employees.username}) = ${nextUsername}`)
+      .limit(1);
+    if (dup) {
+      return c.json({ error: 'Username sudah dipakai karyawan lain.' }, 409);
+    }
+  }
+
+  const supaUser = await ensureConfirmedSupabaseUser({
+    email: emp.email,
+    password: parsed.data.password,
+    fullName: emp.full_name,
+    employeeCode: emp.employee_code,
+  });
+
+  const [claimed] = await db.transaction(async (tx) => {
+    const updatePatch: Partial<typeof employees.$inferInsert> = {
+      auth_user_id: supaUser.id,
+      claim_code_hash: null,
+      ...(nextUsername ? { username: nextUsername } : {}),
+    };
+    const [row] = await tx
+      .update(employees)
+      .set(updatePatch)
+      .where(and(eq(employees.id, emp.id), isNull(employees.auth_user_id)))
+      .returning({
+        id: employees.id,
+        email: employees.email,
+        employee_code: employees.employee_code,
+      });
+    if (!row) {
+      return [];
+    }
+    await writeAuditLog(tx, {
+      actorId: row.id,
+      platform: c.req.header('x-platform') === 'flutter' ? 'flutter' : 'web',
+      module: 'auth',
+      action: 'activate_account',
+      entityId: row.id,
+      afterData: {
+        employee_code: row.employee_code,
+        username_set: Boolean(nextUsername),
+      },
+    });
+    return [row];
+  });
+
+  if (!claimed) {
+    return c.json({ error: 'Akun karyawan ini sudah diklaim.' }, 409);
+  }
+
+  return c.json({
+    activated: true,
+    email: claimed.email,
+    employee_id: claimed.id,
+    employee_code: claimed.employee_code,
+  });
+});
+
+// Klaim karyawan dengan kode aktivasi dari HR/owner untuk user Supabase Auth yang sudah punya sesi JWT.
 app.post('/api/auth/claim', async (c) => {
   if (!checkRateLimit('claim:' + clientIp(c), 5, 60_000)) {
     return c.json({ error: 'Terlalu banyak percobaan. Coba lagi sebentar.' }, 429);
@@ -193,6 +294,7 @@ app.use('/api/*', async (c, next) => {
     c.req.path === '/api/realtime/events' ||
     c.req.path === '/api/auth/username-lookup' ||
     c.req.path === '/api/auth/claim-preview' ||
+    c.req.path === '/api/auth/activate-account' ||
     c.req.path === '/api/auth/claim' ||
     c.req.path.startsWith('/api/print-agent/') ||
     (c.req.path === '/api/public/ai/consult-config' && c.req.method === 'GET') ||

@@ -7,7 +7,6 @@ import type {
   PortfolioPriceType,
   RoleCode,
 } from '@ekalliptus/contracts';
-import type { SealedLiveQuery } from '@neon/realtime/client';
 import { WEB_APP_BUILD_NUMBER, WEB_APP_VERSION } from './appVersion.ts';
 import { clearAccessTokenCache, getAccessToken } from './auth.ts';
 
@@ -1783,7 +1782,7 @@ export const erpApi = {
 
   realtime: {
     seal: (feed: RealtimeFeed) =>
-      apiFetch<SealedLiveQuery<Record<string, unknown>>>('/api/realtime/seal', {
+      apiFetch<{ mode: string; channel: string; stream_path: string }>('/api/realtime/seal', {
         method: 'POST',
         body: JSON.stringify({ feed }),
       }),
@@ -1818,6 +1817,16 @@ export const erpApi = {
       publicApiFetch<ClaimPreviewResponse>('/api/auth/claim-preview', {
         method: 'POST',
         body: JSON.stringify({ code: code.trim().toUpperCase() }),
+      }),
+    activateAccount: (body: { code: string; password: string; username?: string }) =>
+      publicApiFetch<{
+        activated: boolean;
+        email: string;
+        employee_id: string;
+        employee_code: string;
+      }>('/api/auth/activate-account', {
+        method: 'POST',
+        body: JSON.stringify(body),
       }),
     claimAccount: (code: string) =>
       apiFetch<{ claimed: boolean; employee_code: string }>('/api/auth/claim', {
@@ -1927,7 +1936,7 @@ export async function uploadFileViaPresign(
     body: file,
   });
   if (!putRes.ok) {
-    throw new Error(`Upload ke Neon Object Storage gagal (HTTP ${putRes.status}).`);
+    throw new Error(`Upload file ke storage gagal (HTTP ${putRes.status}).`);
   }
   return presign.object_key;
 }

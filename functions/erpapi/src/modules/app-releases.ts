@@ -13,6 +13,7 @@ import {
   dispatchPendingNotifications,
   notifyAppReleaseInTx,
 } from '../services/notify.js';
+import { resolvePublicOrigin } from '../services/public-origin.js';
 import { createPresignedDownloadUrl } from '../services/storage.js';
 import type { AppEnv } from '../types.js';
 import type { ErpModulePlugin } from './plugin.js';
@@ -37,12 +38,10 @@ function resolvePublicDownloadUrl(
   release: typeof app_releases.$inferSelect,
 ): string | null {
   if (release.platform === 'android' && release.file_object_key) {
-    try {
-      const origin = new URL(c.req.url).origin;
-      return `${origin}/api/app/download/android?build=${release.build_number}`;
-    } catch {
-      return `/api/app/download/android?build=${release.build_number}`;
-    }
+    const origin = resolvePublicOrigin(c);
+    return origin
+      ? `${origin}/api/app/download/android?build=${release.build_number}`
+      : `/api/app/download/android?build=${release.build_number}`;
   }
   return release.download_url ?? null;
 }

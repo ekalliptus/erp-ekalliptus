@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { importPKCS8, SignJWT } from 'jose';
 
 const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
@@ -21,7 +22,14 @@ let cachedAccessToken: CachedToken | null = null;
 function resolveServiceAccount(): ServiceAccount | null {
   if (cachedAccount !== undefined) return cachedAccount;
   cachedAccount = null;
-  const raw = process.env.FCM_SERVICE_ACCOUNT_JSON;
+  let raw = process.env.FCM_SERVICE_ACCOUNT_JSON;
+  if ((!raw || raw.trim() === '') && process.env.FCM_SERVICE_ACCOUNT_PATH) {
+    try {
+      raw = fs.readFileSync(process.env.FCM_SERVICE_ACCOUNT_PATH, 'utf8');
+    } catch {
+      raw = undefined;
+    }
+  }
   if (!raw || raw.trim() === '') return null;
   try {
     const parsed = JSON.parse(raw) as {

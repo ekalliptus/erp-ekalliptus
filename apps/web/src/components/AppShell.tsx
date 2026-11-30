@@ -1,6 +1,5 @@
 import { hasPermission } from '@ekalliptus/contracts';
 import { useQueryClient, type QueryKey } from '@tanstack/react-query';
-import { RealtimeProvider } from '@neon/realtime-react';
 import { Link, useRouterState } from '@tanstack/react-router';
 import {
   Boxes,
@@ -25,7 +24,7 @@ import { Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode }
 import type { MeResponse, RealtimeFeed } from '../lib/api.ts';
 import { authClient, clearAccessTokenCache } from '../lib/auth.ts';
 import { lazyWithRetry } from '../lib/lazyWithRetry.ts';
-import { ErpRealtimeSubscriber, realtimeClient, type LiveFeedStatus } from '../lib/realtime.tsx';
+import { ErpRealtimeSubscriber, type LiveFeedStatus } from '../lib/realtime.tsx';
 import {
   AppVersionWatcher,
   DownloadAppButton,
@@ -325,7 +324,6 @@ export function AppShell({
   };
 
   return (
-    <RealtimeProvider client={realtimeClient}>
       <div className="flex min-h-screen bg-canvas text-text-primary">
         <ErpRealtimeSubscriber
           feed="erp:finance"
@@ -582,7 +580,7 @@ export function AppShell({
             </button>
 
             <div
-              title={liveStatus.errorMessage || `Neon Realtime (${primaryRealtimeFeed})`}
+              title={liveStatus.errorMessage || `Realtime Live (${primaryRealtimeFeed})`}
               className="hidden items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-1 text-xs font-medium text-text-primary md:inline-flex"
             >
               <Radio
@@ -733,6 +731,5 @@ export function AppShell({
 
       <AppVersionWatcher isOwner={me.role === 'owner'} />
       </div>
-    </RealtimeProvider>
   );
 }

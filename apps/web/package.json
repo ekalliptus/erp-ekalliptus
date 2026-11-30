@@ -10,10 +10,7 @@
   },
   "dependencies": {
     "@ekalliptus/contracts": "*",
-    "@neon/auth": "^0.8.2",
-    "@neon/realtime": "^0.2.1",
-    "@neon/realtime-drizzle": "^0.2.0",
-    "@neon/realtime-react": "^0.2.0",
+    "@supabase/supabase-js": "^2.49.4",
     "@tanstack/react-query": "^5.75.0",
     "@tanstack/react-router": "^1.120.0",
     "@tanstack/react-table": "^8.21.3",
