@@ -992,3 +992,15 @@ export const printAgentOutboxAckSchema = z.object({
   status: z.enum(['sent', 'failed']),
   error_message: z.string().trim().max(500).optional().nullable(),
 });
+
+export const SYSTEM_RESET_CONFIRM_PHRASE = 'RESET SEMUA DATA' as const;
+
+export const resetSystemDataSchema = z.object({
+  confirm_phrase: z
+    .string()
+    .trim()
+    .transform((v) => v.toUpperCase())
+    .refine((v) => v === SYSTEM_RESET_CONFIRM_PHRASE, {
+      message: `Ketik persis "${SYSTEM_RESET_CONFIRM_PHRASE}" untuk mengonfirmasi reset data.`,
+    }),
+});

@@ -704,6 +704,27 @@ export interface AuditLogRow {
   created_at: string;
 }
 
+export interface SystemResetPreviewResponse {
+  counts: Record<string, number>;
+  total_rows: number;
+  accounts_to_zero: number;
+  preserved_summary: {
+    portfolio_projects: number;
+    app_releases: number;
+    employees: number;
+    ai_feature_configs: number;
+    print_devices: number;
+  };
+}
+
+export interface SystemResetResultResponse {
+  ok: boolean;
+  deleted_counts: Record<string, number>;
+  total_deleted: number;
+  accounts_zeroed: number;
+  storage_objects_deleted: number;
+}
+
 export type RealtimeFeed =
   | 'erp:finance'
   | 'erp:inventory'
@@ -1533,6 +1554,12 @@ export const erpApi = {
       const qs = moduleFilter ? `?module=${encodeURIComponent(moduleFilter)}` : '';
       return apiFetch<{ audit_logs: AuditLogRow[] }>(`/api/rbac/audit-logs${qs}`);
     },
+    resetDataPreview: () => apiFetch<SystemResetPreviewResponse>('/api/rbac/system/reset-preview'),
+    resetAllData: (confirm_phrase: string) =>
+      apiFetch<SystemResetResultResponse>('/api/rbac/system/reset-data', {
+        method: 'POST',
+        body: JSON.stringify({ confirm_phrase }),
+      }),
   },
 
   storage: {

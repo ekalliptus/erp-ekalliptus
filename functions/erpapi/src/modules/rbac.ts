@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   createEmployeeSchema,
+  resetSystemDataSchema,
   updateEmployeeSchema,
   updateRolePermissionsSchema,
 } from '@ekalliptus/contracts';
@@ -25,6 +26,12 @@ import { Hono } from 'hono';
 import { getDb, jsonSafe } from '../db.js';
 import { writeAuditLog } from '../middleware/audit.js';
 import { requirePermission } from '../middleware/rbac.js';
+import { checkRateLimit } from '../services/rate-limit.js';
+import {
+  executeOperationalSystemReset,
+  getSystemResetPreview,
+  isOwnerAllowedForSystemReset,
+} from '../services/system-reset.js';
 import type { AppEnv } from '../types.js';
 import type { ErpModulePlugin } from './plugin.js';
 
@@ -712,6 +719,43 @@ router.get('/audit-logs', requirePermission('audit', 'view'), async (c) => {
     .limit(limit);
 
   return c.json({ audit_logs: jsonSafe(rows) });
+});
+
+router.get('/system/reset-preview', requirePermission('rbac', 'delete'), async (c) => {
+  const auth = c.get('auth');
+  if (!isOwnerAllowedForSystemReset(auth.roleCode)) {
+    return c.json(
+      { error: 'Forbidden: hanya role Owner yang dapat mengakses reset data sistem.' },
+      403,
+    );
+  }
+  const preview = await getSystemResetPreview(getDb());
+  return c.json(preview);
+});
+
+router.post('/system/reset-data', requirePermission('rbac', 'delete'), async (c) => {
+  const auth = c.get('auth');
+  if (!isOwnerAllowedForSystemReset(auth.roleCode)) {
+    return c.json(
+      { error: 'Forbidden: hanya role Owner yang dapat mereset data sistem.' },
+      403,
+    );
+  }
+  if (!checkRateLimit(`system-reset:${auth.employee.id}`, 3, 60_000)) {
+    return c.json({ error: 'Terlalu banyak permintaan reset. Coba lagi dalam 1 menit.' }, 429);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = resetSystemDataSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  const result = await executeOperationalSystemReset(getDb(), {
+    employeeId: auth.employee.id,
+    platform: auth.platform,
+  });
+  return c.json(result);
 });
 
 export const rbacPlugin: ErpModulePlugin = {

@@ -32,6 +32,7 @@ import {
   DownloadAppButton,
 } from '../components/AppVersionWidgets.tsx';
 import { FaceVerificationModal } from '../components/FaceVerificationModal.tsx';
+import { ResetAllDataControl } from '../components/ResetAllDataControl.tsx';
 import { ModulePageSkeleton } from '../components/Skeleton.tsx';
 import { EmptyState, ErrorState } from '../components/StateViews.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
@@ -162,6 +163,7 @@ export function ProfilePage({ me }: { me: MeResponse }) {
   const [faceModalOpen, setFaceModalOpen] = useState(false);
   const [confirmDeleteFace, setConfirmDeleteFace] = useState(false);
   const [faceMsg, setFaceMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [resetMsg, setResetMsg] = useState<string | null>(null);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passwordPending, setPasswordPending] = useState(false);
@@ -535,6 +537,27 @@ export function ProfilePage({ me }: { me: MeResponse }) {
                 )}
               </div>
             </div>
+
+            {resetMsg ? (
+              <div
+                role="status"
+                data-testid="owner-reset-status"
+                className="flex items-center gap-2 rounded-md border border-[#BBF7D0] bg-success-soft px-3.5 py-2.5 text-xs font-medium text-[#14532D] dark:border-[#14532D] dark:text-[#86EFAC]"
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{resetMsg}</span>
+              </div>
+            ) : null}
+
+            <ResetAllDataControl
+              me={me}
+              variant="card"
+              onCompleted={(res) => {
+                setResetMsg(
+                  `Reset data operasional selesai: ${res.total_deleted} baris transaksi dihapus, ${res.accounts_zeroed} akun kas dikembalikan ke Rp 0, dan ${res.storage_objects_deleted} file lampiran dibersihkan.`,
+                );
+              }}
+            />
           </div>
         ) : null}
 

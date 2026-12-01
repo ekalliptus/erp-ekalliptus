@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { DataTable } from '../components/DataTable.tsx';
+import { ResetAllDataControl } from '../components/ResetAllDataControl.tsx';
 import { TableSkeleton } from '../components/Skeleton.tsx';
 import { SlideOver } from '../components/SlideOver.tsx';
 import { EmptyState, ErrorState } from '../components/StateViews.tsx';
@@ -574,29 +575,43 @@ export function RbacPage({ me }: { me: MeResponse }) {
             Tambah, ubah, aktifkan/nonaktifkan, hapus user, terbitkan kode aktivasi, dan atur matriks 6x6 role
           </p>
         </div>
-        {canCreate ? (
-          <button
-            type="button"
-            onClick={() => {
-              setFormError(null);
-              setEmpCode(suggestNextEmployeeCode(employees));
-              setEmpName('');
-              setEmpEmail('');
-              setEmpUsername('');
-              setEmpPhone('');
-              setEmpRoleId(
-                assignableRoles.find((r) => r.code === 'staff')?.id ?? assignableRoles[0]?.id ?? '',
-              );
-              setEmpSalary('5000000');
-              setIssueClaimOnCreate(true);
-              setEmpDrawerOpen(true);
-            }}
-            className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-md bg-accent px-3.5 text-xs font-semibold text-on-accent hover:bg-accent-hover"
-          >
-            <UserPlus className="h-4 w-4" aria-hidden="true" />
-            Tambah Karyawan
-          </button>
-        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {isOwner ? (
+            <ResetAllDataControl
+              me={me}
+              variant="button"
+              onCompleted={(res) => {
+                setFeedback({
+                  kind: 'success',
+                  text: `Reset data operasional selesai: ${res.total_deleted} baris transaksi dihapus dan ${res.accounts_zeroed} saldo akun kas dikembalikan ke Rp 0.`,
+                });
+              }}
+            />
+          ) : null}
+          {canCreate ? (
+            <button
+              type="button"
+              onClick={() => {
+                setFormError(null);
+                setEmpCode(suggestNextEmployeeCode(employees));
+                setEmpName('');
+                setEmpEmail('');
+                setEmpUsername('');
+                setEmpPhone('');
+                setEmpRoleId(
+                  assignableRoles.find((r) => r.code === 'staff')?.id ?? assignableRoles[0]?.id ?? '',
+                );
+                setEmpSalary('5000000');
+                setIssueClaimOnCreate(true);
+                setEmpDrawerOpen(true);
+              }}
+              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-md bg-accent px-3.5 text-xs font-semibold text-on-accent hover:bg-accent-hover"
+            >
+              <UserPlus className="h-4 w-4" aria-hidden="true" />
+              Tambah Karyawan
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {feedback ? (
