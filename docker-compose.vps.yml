@@ -32,6 +32,40 @@ services:
       retries: 3
       start_period: 10s
 
+  erpapi-rust:
+    image: ghcr.io/ekalliptus/erpapi-rust:latest
+    container_name: ekalliptus-erpapi-rust
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4101:4101"
+    env_file:
+      - .env
+    environment:
+      APP_NAME: "Ekalliptus ERP API"
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_URL: "https://erp-api.ekalliptus.com"
+      DB_CONNECTION: postgres
+      SESSION_DRIVER: memory
+      CACHE_STORE: memory
+      QUEUE_CONNECTION: sync
+      LOG_CHANNEL: stderr
+      LOG_LEVEL: info
+      SERVER_HOST: "0.0.0.0"
+      SERVER_PORT: "4101"
+      SERVER_MAX_CONNECTIONS: "1024"
+    mem_limit: 96m
+    volumes:
+      - ./.secrets:/app/.secrets:ro
+    networks:
+      - supabase_default
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4101/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 networks:
   supabase_default:
     external: true

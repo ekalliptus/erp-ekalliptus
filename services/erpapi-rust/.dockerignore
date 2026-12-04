@@ -1,0 +1,9 @@
+target/
+.env
+.env.*
+!.env.example
+.cargo/config.local.toml
+.agents/
+storage/logs/*.log
+storage/app/*
+*.pdb

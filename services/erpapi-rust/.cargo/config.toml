@@ -1,0 +1,8 @@
+include = [{ path = "config.local.toml", optional = true }]
+
+[build]
+build-dir = "{cargo-cache-home}/build/laravel-rust"
+
+# Database tests each get a copy of the schema; making the copies in parallel overwhelms the small test server...
+[env]
+RUST_TEST_THREADS = "1"

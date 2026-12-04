@@ -1,0 +1,335 @@
+mod support;
+
+use app::models::print_device::hash_agent_token;
+use laravel::db;
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+
+const JOBS: &str = "/api/print-agent/jobs";
+const INGEST: &str = "/api/print-agent/jobs/ingest";
+const HEADER: &str = "x-print-agent-token";
+const TOKEN: &str = "dummy-print-agent-token-a";
+const OTHER_TOKEN: &str = "dummy-print-agent-token-b";
+const DEVICE: &str = "11111111-1111-4111-8111-111111111101";
+const OTHER: &str = "11111111-1111-4111-8111-111111111102";
+const JOB: &str = "22222222-2222-4222-8222-222222222201";
+const APPROVER: &str = "33333333-3333-4333-8333-333333333301";
+const ACCOUNT: &str = "44444444-4444-4444-8444-444444444401";
+
+async fn device(id: &str, token: &str) -> laravel::Result<()> {
+    let hash = hash_agent_token(token);
+    db::query!(
+        "INSERT INTO print_devices (id, device_name, agent_token_hash) VALUES ({id}::uuid, 'Test bridge', {hash})"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
+async fn approvers() -> laravel::Result<()> {
+    db::query!("INSERT INTO roles (code, name) VALUES ('printer_test', 'Print')")
+        .insert()
+        .await?;
+    db::query!("INSERT INTO permissions (module, action) VALUES ('printer', 'approve')")
+        .insert()
+        .await?;
+    db::query!("INSERT INTO role_permissions (role_id, permission_id) SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'printer_test' AND p.module = 'printer' AND p.action = 'approve'").insert().await?;
+    for (id, name) in [
+        (APPROVER, "approver"),
+        ("33333333-3333-4333-8333-333333333302", "other-approver"),
+    ] {
+        let email = format!("{name}@example.test");
+        db::query!("INSERT INTO employees (id, role_id, auth_user_id, employee_code, full_name, email) SELECT {id}::uuid, id, {name}, {name}, {name}, {email} FROM roles WHERE code = 'printer_test'").insert().await?;
+    }
+    Ok(())
+}
+
+fn document() -> Value {
+    json!({"wa_message_id":" msg-1 ", "wa_chat_id":" test@c.us ", "customer_name":" Ana ",
+        "file_name":" doc.pdf ", "file_mime":"application/pdf", "file_size_bytes":"1024",
+        "file_object_key":"print-jobs/test/doc.pdf", "detected_page_count":2})
+}
+
+async fn printing_job() -> laravel::Result<()> {
+    device(DEVICE, TOKEN).await?;
+    db::query!(
+        "INSERT INTO print_jobs (id, job_code, device_id, wa_chat_id, file_name, file_mime,
+        file_size_bytes, file_object_key, status, ipp_job_id, total_price)
+        VALUES ({JOB}::uuid, 'PRT-TEST', {DEVICE}::uuid, 'test@c.us', 'doc.pdf', 'application/pdf',
+        1024, 'print-jobs/test/doc.pdf', 'printing', 17, 2500)"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
+#[laravel::test(app = support::with_database)]
+async fn ingest_prices_once_and_returns_duplicates_only_to_the_owner(app: Application) -> laravel::Result<()> {
+    device(DEVICE, TOKEN).await?;
+    device(OTHER, OTHER_TOKEN).await?;
+    approvers().await?;
+    db::query!("INSERT INTO print_pricing_rules (paper_size, color_mode, price_per_page) VALUES ('a4','color',1600)")
+        .insert()
+        .await?;
+    let created = app.post(INGEST).header(HEADER, TOKEN).json(document()).await;
+    created
+        .assert_created()
+        .assert_json(json!({"deduplicated":false, "job":{
+        "source":"whatsapp", "device_id":DEVICE, "status":"pending_approval", "wa_message_id":"msg-1",
+        "wa_chat_id":"test@c.us", "customer_name":"Ana", "file_name":"doc.pdf", "file_size_bytes":"1024",
+        "paper_size":"a4", "color_mode":"color", "copies":1, "duplex":false, "pages_to_print":2,
+        "unit_price_per_page":"1600", "discount_amount":"0", "total_price":"3200"}}));
+    let job = &created.json()["job"];
+    let mut retry = document();
+    retry["file_name"] = json!("retry.pdf");
+    app.post(INGEST)
+        .header(HEADER, TOKEN)
+        .json(retry)
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({"deduplicated":true,"job":job}));
+    let denied = app.post(INGEST).header(HEADER, OTHER_TOKEN).json(document()).await;
+    denied.assert_status(409).assert_json_missing_path("job");
+    assert!(!denied.text().contains(job["id"].as_str().unwrap()));
+
+    app.assert_database_count("print_jobs", 1).await;
+    app.assert_database_count("print_wa_outbox", 1).await;
+    app.assert_database_has(
+        "print_wa_outbox",
+        json!({"job_id":job["id"], "device_id":DEVICE,"kind":"received","status":"pending"}),
+    )
+    .await;
+    app.assert_database_count("notifications", 2).await;
+    app.assert_database_has("notifications", json!({"recipient_auth_user_id":"approver", "actor_employee_id":null,"event_type":"print_job_received","entity_id":job["id"]})).await;
+    app.assert_database_count("audit_logs", 1).await;
+    app.assert_database_has("audit_logs", json!({"actor_id":null,"platform":"system","module":"printer","action":"ingest_whatsapp_job","entity_id":job["id"]})).await;
+    app.assert_database_count("erp_events", 1).await;
+    app.assert_database_has(
+        "erp_events",
+        json!({"channel":"erp:printer","event_type":"job_ingested","payload":{
+        "job_id":job["id"],"job_code":job["job_code"],"source":"whatsapp","customer_name":"Ana"}}),
+    )
+    .await;
+    Ok(())
+}
+
+#[laravel::test(app = support::with_database)]
+async fn ingest_validates_before_creating_a_job(app: Application) -> laravel::Result<()> {
+    app.post(INGEST).json(document()).await.assert_unauthorized();
+    device(DEVICE, TOKEN).await?;
+    for (key, value) in [
+        ("wa_message_id", json!(" ")),
+        ("wa_chat_id", json!("xy")),
+        ("file_size_bytes", json!("-1")),
+        ("detected_page_count", json!(2001)),
+        ("customer_note", json!(false)),
+    ] {
+        let mut body = document();
+        body[key] = value;
+        let r = app.post(INGEST).header(HEADER, TOKEN).json(body).await;
+        r.assert_bad_request();
+        assert!(r.json()["error"]["fieldErrors"][key][0].is_string());
+    }
+    for (key, value, message) in [
+        (
+            "file_size_bytes",
+            json!(26_214_401),
+            "Ukuran file melebihi batas 25 MB.",
+        ),
+        (
+            "file_object_key",
+            json!("print-jobs/../bad.pdf"),
+            "file_object_key tidak valid.",
+        ),
+    ] {
+        let mut body = document();
+        body[key] = value;
+        app.post(INGEST)
+            .header(HEADER, TOKEN)
+            .json(body)
+            .await
+            .assert_bad_request()
+            .assert_exact_json(json!({"error":message}));
+    }
+    app.assert_database_count("print_jobs", 0).await;
+    let mut body = document();
+    body.as_object_mut().unwrap().remove("detected_page_count");
+    body["file_size_bytes"] = json!(26_214_400);
+    app.post(INGEST)
+        .header(HEADER, TOKEN)
+        .json(body)
+        .await
+        .assert_created()
+        .assert_json(json!({"job":{"pages_to_print":1,"total_price":"1500"}}));
+    Ok(())
+}
+
+#[laravel::test(app = support::with_database)]
+async fn result_requires_a_valid_report_and_an_owned_printing_job(app: Application) -> laravel::Result<()> {
+    let path = format!("{JOBS}/{JOB}/result");
+    let report = json!({"status":"printed"});
+    app.post(&path).json(&report).await.assert_unauthorized();
+    device(OTHER, OTHER_TOKEN).await?;
+    app.post(format!("{JOBS}/bad-id/result"))
+        .header(HEADER, OTHER_TOKEN)
+        .json(&report)
+        .await
+        .assert_bad_request()
+        .assert_exact_json(json!({"error":"ID print job tidak valid."}));
+    app.post(&path)
+        .header(HEADER, OTHER_TOKEN)
+        .json(&report)
+        .await
+        .assert_not_found();
+    printing_job().await?;
+    for (key, value) in [
+        ("status", json!("queued")),
+        ("ipp_job_id", json!(-1)),
+        ("rendered_pages", json!(0)),
+        ("error_message", json!("x".repeat(501))),
+        ("dry_run", json!(null)),
+    ] {
+        let mut body = report.clone();
+        body[key] = value;
+        let r = app.post(&path).header(HEADER, TOKEN).json(body).await;
+        r.assert_bad_request();
+        assert!(r.json()["error"]["fieldErrors"][key][0].is_string());
+    }
+    app.post(&path)
+        .header(HEADER, OTHER_TOKEN)
+        .json(&report)
+        .await
+        .assert_forbidden();
+    db::query!("UPDATE print_jobs SET device_id = NULL WHERE id = {JOB}::uuid")
+        .update()
+        .await?;
+    app.post(&path)
+        .header(HEADER, TOKEN)
+        .json(&report)
+        .await
+        .assert_forbidden();
+    db::query!("UPDATE print_jobs SET status = 'queued', device_id = {DEVICE}::uuid WHERE id = {JOB}::uuid")
+        .update()
+        .await?;
+    app.post(&path)
+        .header(HEADER, TOKEN)
+        .json(&report)
+        .await
+        .assert_status(409);
+    app.assert_database_has("print_jobs", json!({"id":JOB,"status":"queued","printed_at":null}))
+        .await;
+    app.assert_database_count("erp_events", 0).await;
+    app.assert_database_count("audit_logs", 0).await;
+    app.assert_database_count("print_wa_outbox", 0).await;
+    Ok(())
+}
+
+#[laravel::test(app = support::with_database)]
+async fn failed_result_clears_explicit_null_ipp_and_notifies_only_its_approver(
+    app: Application,
+) -> laravel::Result<()> {
+    printing_job().await?;
+    approvers().await?;
+    db::query!("UPDATE print_jobs SET approved_by = {APPROVER}::uuid WHERE id = {JOB}::uuid")
+        .update()
+        .await?;
+    let message = "Printer menolak atau gagal memproses job.";
+    app.post(format!("{JOBS}/{JOB}/result")).header(HEADER,TOKEN)
+        .json(json!({"status":"failed","error_message":"  ","ipp_job_id":null,"dry_run":true,"rendered_pages":null})).await
+        .assert_ok().assert_json(json!({"finance_transaction":null,"job":{"id":JOB,"status":"failed","ipp_job_id":null,"printed_at":null,"error_message":message}}));
+    app.assert_database_has(
+        "print_wa_outbox",
+        json!({"kind":"failed","device_id":DEVICE,"job_id":JOB}),
+    )
+    .await;
+    app.assert_database_count("notifications", 1).await;
+    app.assert_database_has(
+        "notifications",
+        json!({"recipient_auth_user_id":"approver","event_type":"print_job_failed","entity_id":JOB}),
+    )
+    .await;
+    app.assert_database_has("erp_events",json!({"channel":"erp:printer","event_type":"job_failed","payload":{"job_code":"PRT-TEST","job_id":JOB,"total_price":"2500","status":"failed"}})).await;
+    app.assert_database_has("audit_logs",json!({"module":"printer","platform":"system","action":"complete_job_failed","before_data":{"status":"printing"},"after_data":{"status":"failed","dry_run":true,"ipp_job_id":null,"error_message":message,"finance_transaction_id":null}})).await;
+    Ok(())
+}
+
+#[laravel::test(app = support::with_database)]
+async fn finance_error_preserves_claim_for_retry_and_success_posts_income_once(
+    app: Application,
+) -> laravel::Result<()> {
+    printing_job().await?;
+    approvers().await?;
+    db::query!(
+        "INSERT INTO finance_accounts (id,name,type,balance,is_active) VALUES ({ACCOUNT}::uuid,'Kas','cash',100,false)"
+    )
+    .insert()
+    .await?;
+    db::query!("INSERT INTO finance_categories (name,kind) VALUES ('Jasa Cetak & Print','income')")
+        .insert()
+        .await?;
+    db::query!("UPDATE print_jobs SET approved_by = {APPROVER}::uuid, finance_account_id = {ACCOUNT}::uuid WHERE id = {JOB}::uuid").update().await?;
+    let path = format!("{JOBS}/{JOB}/result");
+    app.post(&path)
+        .header(HEADER, TOKEN)
+        .json(json!({"status":"printed","ipp_job_id":88}))
+        .await
+        .assert_bad_request()
+        .assert_exact_json(json!({"error":"Akun kas \"Kas\" sedang nonaktif."}));
+    app.assert_database_has(
+        "print_jobs",
+        json!({"id":JOB,"status":"printing","printed_at":null,"ipp_job_id":17,"finance_transaction_id":null}),
+    )
+    .await;
+    for table in [
+        "notifications",
+        "audit_logs",
+        "erp_events",
+        "print_wa_outbox",
+        "finance_transactions",
+    ] {
+        app.assert_database_count(table, 0).await;
+    }
+    db::query!("UPDATE finance_accounts SET is_active = true WHERE id = {ACCOUNT}::uuid")
+        .update()
+        .await?;
+    let done = app
+        .post(&path)
+        .header(HEADER, TOKEN)
+        .json(json!({"status":"printed"}))
+        .await;
+    done.assert_ok().assert_json(json!({"job":{"status":"printed","error_message":null,"ipp_job_id":17},
+        "finance_transaction":{"reference_type":"print_job","reference_id":JOB,"amount":"2500","created_by":APPROVER,"account_id":ACCOUNT}}));
+    let response = done.json();
+    assert!(response["job"]["printed_at"].is_string());
+    assert!(response["finance_transaction"]["id"].is_string());
+    assert_eq!(
+        response["job"]["finance_transaction_id"],
+        response["finance_transaction"]["id"]
+    );
+    app.post(&path)
+        .header(HEADER, TOKEN)
+        .json(json!({"status":"failed"}))
+        .await
+        .assert_status(409);
+    app.assert_database_has("finance_accounts", json!({"id":ACCOUNT,"balance":2600}))
+        .await;
+    app.assert_database_count("finance_transactions", 1).await;
+    app.assert_database_has(
+        "erp_events",
+        json!({"event_type":"job_printed","channel":"erp:printer"}),
+    )
+    .await;
+    app.assert_database_has(
+        "audit_logs",
+        json!({"platform":"system","action":"complete_job_printed","entity_id":JOB}),
+    )
+    .await;
+    app.assert_database_has(
+        "notifications",
+        json!({"recipient_auth_user_id":"approver","event_type":"print_job_printed","entity_id":JOB}),
+    )
+    .await;
+    app.assert_database_has("print_wa_outbox", json!({"kind":"printed","job_id":JOB}))
+        .await;
+    Ok(())
+}

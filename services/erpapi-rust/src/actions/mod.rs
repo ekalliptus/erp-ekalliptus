@@ -1,0 +1,11 @@
+pub mod ai_crypto;
+pub mod ai_provider;
+pub mod finance;
+pub mod finance_pdf;
+pub mod notifications;
+pub mod print_jobs;
+pub mod rate_limit;
+pub mod realtime;
+pub mod supabase_admin;
+pub mod system_reset;
+pub mod web_fetch;

@@ -1,0 +1,93 @@
+name: erpapi-rust
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "services/erpapi-rust/**"
+      - ".github/workflows/erpapi-rust.yml"
+      - "docker-compose.vps.yml"
+  pull_request:
+    paths:
+      - "services/erpapi-rust/**"
+      - ".github/workflows/erpapi-rust.yml"
+      - "docker-compose.vps.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/erpapi-rust -> target
+
+      - name: Check formatting
+        working-directory: services/erpapi-rust
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        working-directory: services/erpapi-rust
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run full test suite
+        working-directory: services/erpapi-rust
+        env:
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+        run: cargo test --locked --no-fail-fast
+
+  build-image:
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: services/erpapi-rust
+          file: services/erpapi-rust/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/ekalliptus/erpapi-rust:latest
+            ghcr.io/ekalliptus/erpapi-rust:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/ekalliptus/erp-ekalliptus
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
