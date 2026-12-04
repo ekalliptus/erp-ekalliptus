@@ -9,3 +9,4 @@ pub mod realtime;
 pub mod supabase_admin;
 pub mod system_reset;
 pub mod web_fetch;
+pub mod web_supabase;

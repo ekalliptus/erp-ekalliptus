@@ -54,6 +54,18 @@ pub struct Portfolio {
     pub cloudflare_browser_token: Option<String>,
 }
 
+#[derive(Clone, Section)]
+pub struct WebSite {
+    #[env("WEB_SUPABASE_URL")]
+    pub supabase_url: Option<String>,
+    #[env("WEB_SUPABASE_SERVICE_ROLE_KEY")]
+    pub supabase_service_role_key: Option<String>,
+    #[env("WEB_SUPABASE_ANON_KEY")]
+    pub supabase_anon_key: Option<String>,
+    #[env("WEB_ALLOWED_ORIGINS")]
+    pub allowed_origins: Option<String>,
+}
+
 impl Supabase {
     pub fn session_secret(&self) -> Option<String> {
         self.jwt_secret.clone()

@@ -18,17 +18,15 @@ use crate::actions::rate_limit::{check_rate_limit, client_ip};
 const HANDOFF_REPLY: &str =
     "Baik, Anda bisa langsung melanjutkan konsultasi bersama admin Ekalliptus melalui WhatsApp di bawah ini.";
 
-/// `GET /api/public/ai/consult-config`: public endpoint exposing eBot widget status, name, greeting, and handoff phrases.
-pub async fn consult_config(request: Request) -> laravel::Result<Response> {
-    let ip = client_ip(&request);
-    if !check_rate_limit(&format!("pub-ai-cfg:{ip}"), 120, 60_000).await? {
-        return Ok((
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": "Terlalu banyak permintaan. Coba lagi sebentar." })),
-        )
-            .into_response());
-    }
+pub(crate) struct ConsultConfigSummary {
+    pub enabled: bool,
+    pub configured: bool,
+    pub assistant_name: String,
+    pub greeting_message: String,
+    pub handoff_phrases: Value,
+}
 
+pub(crate) async fn fetch_consult_config_summary() -> laravel::Result<ConsultConfigSummary> {
     let rows = ensure_ai_default_rows().await?;
     let consult = rows.into_iter().find(|r| r.feature_key == "consult");
     let configured = consult
@@ -40,19 +38,43 @@ pub async fn consult_config(request: Request) -> laravel::Result<Response> {
         .filter(|c| c.handoff_phrases.is_array())
         .map_or_else(|| json!(DEFAULT_CONSULT_HANDOFF_PHRASES), |c| c.handoff_phrases.clone());
 
-    let mut response = Json(json!({
-        "enabled": consult.as_ref().is_some_and(|c| c.is_enabled),
-        "configured": configured,
-        "assistant_name": consult
+    Ok(ConsultConfigSummary {
+        enabled: consult.as_ref().is_some_and(|c| c.is_enabled),
+        configured,
+        assistant_name: consult
             .as_ref()
             .map(|c| c.assistant_name.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("eBot"),
-        "greeting_message": consult
+            .unwrap_or("eBot")
+            .to_owned(),
+        greeting_message: consult
             .as_ref()
             .map(|c| c.greeting_message.as_str())
-            .unwrap_or(""),
-        "handoff_phrases": handoff_phrases,
+            .unwrap_or("")
+            .to_owned(),
+        handoff_phrases,
+    })
+}
+
+/// `GET /api/public/ai/consult-config`: public endpoint exposing eBot widget status, name, greeting, and handoff phrases.
+pub async fn consult_config(request: Request) -> laravel::Result<Response> {
+    let ip = client_ip(&request);
+    if !check_rate_limit(&format!("pub-ai-cfg:{ip}"), 120, 60_000).await? {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Terlalu banyak permintaan. Coba lagi sebentar." })),
+        )
+            .into_response());
+    }
+
+    let summary = fetch_consult_config_summary().await?;
+
+    let mut response = Json(json!({
+        "enabled": summary.enabled,
+        "configured": summary.configured,
+        "assistant_name": summary.assistant_name,
+        "greeting_message": summary.greeting_message,
+        "handoff_phrases": summary.handoff_phrases,
     }))
     .into_response();
     response.headers_mut().insert(
@@ -83,35 +105,37 @@ pub async fn consult(request: Request) -> laravel::Result<Response> {
             .into_response());
     };
 
+    let payload = execute_public_consult(parsed.messages, parsed.locale).await?;
+    Ok(Json(payload).into_response())
+}
+
+pub(crate) async fn execute_public_consult(messages: Vec<AiChatMessage>, locale: String) -> laravel::Result<Value> {
     let rows = ensure_ai_default_rows().await?;
     let by_key: HashMap<String, AiConfigRow> = rows.into_iter().map(|r| (r.feature_key.clone(), r)).collect();
     let Some(eff) = resolve_effective_execution_config(&by_key, "consult") else {
-        return Ok(Json(json!({
+        return Ok(json!({
             "enabled": false,
             "configured": false,
             "reply": DEFAULT_CONSULT_FALLBACKS[0],
             "handoff": false,
             "fallback_used": true,
-        }))
-        .into_response());
+        }));
     };
 
     let fallbacks = eff.config_row.fallback_messages_vec();
     let handoff_phrases = eff.config_row.handoff_phrases_vec();
 
     if !eff.is_enabled {
-        return Ok(Json(json!({
+        return Ok(json!({
             "enabled": false,
             "configured": false,
             "reply": pick_fallback_message(&fallbacks),
             "handoff": false,
             "fallback_used": true,
-        }))
-        .into_response());
+        }));
     }
 
-    let last_text = parsed
-        .messages
+    let last_text = messages
         .iter()
         .rev()
         .find(|m| m.role == "user")
@@ -139,25 +163,23 @@ pub async fn consult(request: Request) -> laravel::Result<Response> {
         })
         .await;
 
-        return Ok(Json(json!({
+        return Ok(json!({
             "enabled": true,
             "configured": true,
             "reply": HANDOFF_REPLY,
             "handoff": true,
             "fallback_used": false,
-        }))
-        .into_response());
+        }));
     }
 
     let (Some(endpoint), Some(api_key)) = (eff.endpoint.as_deref(), eff.api_key.as_deref()) else {
-        return Ok(Json(json!({
+        return Ok(json!({
             "enabled": true,
             "configured": false,
             "reply": pick_fallback_message(&fallbacks),
             "handoff": false,
             "fallback_used": true,
-        }))
-        .into_response());
+        }));
     };
 
     let mut system_parts = vec![if eff.config_row.system_prompt.is_empty() {
@@ -165,29 +187,29 @@ pub async fn consult(request: Request) -> laravel::Result<Response> {
     } else {
         eff.config_row.system_prompt.clone()
     }];
-    if parsed.locale != "id" {
+    if locale != "id" {
         system_parts.push(format!(
             "Bahasa antarmuka pengunjung saat ini: \"{}\". Jawab mengikuti bahasa yang dipakai pengguna dengan ramah dan jelas.",
-            parsed.locale
+            locale
         ));
     }
     if !eff.config_row.extra_instructions.trim().is_empty() {
         system_parts.push(eff.config_row.extra_instructions.trim().to_owned());
     }
 
-    let mut messages = Vec::with_capacity(1 + parsed.messages.len());
-    messages.push(AiChatMessage {
+    let mut full_messages = Vec::with_capacity(1 + messages.len());
+    full_messages.push(AiChatMessage {
         role: "system".to_owned(),
         content: system_parts.join("\n\n"),
     });
-    messages.extend(parsed.messages);
+    full_messages.extend(messages);
 
     let completion = call_ai_chat_completion(AiChatCompletionRequest {
         provider: &eff.provider,
         endpoint,
         api_key,
         model: &eff.model,
-        messages: &messages,
+        messages: &full_messages,
         temperature: eff.config_row.temperature(),
         max_tokens: eff.config_row.max_tokens,
         timeout_ms: Some(25_000),
@@ -211,14 +233,13 @@ pub async fn consult(request: Request) -> laravel::Result<Response> {
             })
             .await;
 
-            Ok(Json(json!({
+            Ok(json!({
                 "enabled": true,
                 "configured": true,
                 "reply": pick_fallback_message(&fallbacks),
                 "handoff": false,
                 "fallback_used": true,
             }))
-            .into_response())
         }
         AiCompletionResult::Ok {
             content,
@@ -241,14 +262,13 @@ pub async fn consult(request: Request) -> laravel::Result<Response> {
             })
             .await;
 
-            Ok(Json(json!({
+            Ok(json!({
                 "enabled": true,
                 "configured": true,
                 "reply": content.replace('\u{2014}', ", "),
                 "handoff": false,
                 "fallback_used": false,
             }))
-            .into_response())
         }
     }
 }

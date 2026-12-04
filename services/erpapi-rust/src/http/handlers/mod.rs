@@ -48,4 +48,5 @@ pub mod rbac_lists;
 pub mod rbac_roles;
 pub mod rbac_system_reset;
 pub mod realtime;
+pub mod site_public;
 pub mod storage;
