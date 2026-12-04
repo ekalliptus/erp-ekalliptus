@@ -1,5 +1,5 @@
 import { createClient, type Session, type User } from '@supabase/supabase-js';
-import { useSyncExternalStore } from 'react';
+import { computed, shallowRef } from 'vue';
 
 const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
 const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
@@ -16,26 +16,22 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   },
 });
 
-interface SessionStoreSnapshot {
+export interface SessionStoreSnapshot {
   data: { user: User; session: Session } | null;
   isPending: boolean;
 }
 
-let storeSnapshot: SessionStoreSnapshot = {
+const storeSnapshot = shallowRef<SessionStoreSnapshot>({
   data: null,
   isPending: true,
-};
-const listeners = new Set<() => void>();
+});
 let initStarted = false;
 
-function emitSnapshot(session: Session | null, isPending: boolean) {
-  storeSnapshot = {
+function emitSnapshot(session: Session | null, isPending: boolean): void {
+  storeSnapshot.value = {
     data: session?.user ? { user: session.user, session } : null,
     isPending,
   };
-  for (const listener of listeners) {
-    listener();
-  }
 }
 
 let cachedToken: string | null = null;
@@ -75,19 +71,6 @@ async function refetchSession(): Promise<void> {
   const { data } = await supabase.auth.getSession();
   syncTokenCache(data.session ?? null);
   emitSnapshot(data.session ?? null, false);
-}
-
-function subscribeSession(listener: () => void): () => void {
-  ensureAuthSubscription();
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-function getSessionSnapshot(): SessionStoreSnapshot {
-  ensureAuthSubscription();
-  return storeSnapshot;
 }
 
 export function clearAccessTokenCache(): void {
@@ -137,10 +120,10 @@ export async function updateUserPassword(newPassword: string): Promise<{ error: 
 
 export const authClient = {
   useSession() {
-    const snap = useSyncExternalStore(subscribeSession, getSessionSnapshot, getSessionSnapshot);
+    ensureAuthSubscription();
     return {
-      data: snap.data,
-      isPending: snap.isPending,
+      data: computed(() => storeSnapshot.value.data),
+      isPending: computed(() => storeSnapshot.value.isPending),
       refetch: refetchSession,
     };
   },

@@ -1,4 +1,4 @@
-import { lazy, type ComponentType, type LazyExoticComponent } from 'react';
+import { defineAsyncComponent, type Component } from 'vue';
 
 const CHUNK_RELOAD_STORAGE_KEY = 'ekalliptus_chunk_reload_at';
 const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
@@ -50,10 +50,8 @@ export function clearStaleChunkReloadFlag(): void {
   }
 }
 
-export function lazyWithRetry<T extends ComponentType<any>>(
-  importer: () => Promise<{ default: T }>,
-): LazyExoticComponent<T> {
-  return lazy(async () => {
+export function lazyRoute<T extends Component>(importer: () => Promise<{ default: T }>) {
+  return async (): Promise<{ default: T }> => {
     try {
       const mod = await importer();
       clearStaleChunkReloadFlag();
@@ -64,7 +62,11 @@ export function lazyWithRetry<T extends ComponentType<any>>(
       }
       throw err;
     }
-  });
+  };
+}
+
+export function lazyComponent<T extends Component>(importer: () => Promise<{ default: T }>): T {
+  return defineAsyncComponent(lazyRoute(importer)) as unknown as T;
 }
 
 export function installGlobalChunkErrorRecovery(): void {
