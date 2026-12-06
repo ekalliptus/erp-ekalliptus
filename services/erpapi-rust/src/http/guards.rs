@@ -14,7 +14,7 @@ use crate::config::services::Supabase;
 use crate::models::{Employee, Role};
 
 /// The modules an owner can do everything in, whether or not `role_permissions` has rows for it.
-const OWNER_MODULES: [&str; 3] = ["portfolio", "ai", "printer"];
+const OWNER_MODULES: [&str; 4] = ["portfolio", "blog", "ai", "printer"];
 const ACTIONS: [&str; 6] = ["view", "create", "update", "delete", "approve", "export"];
 
 /// An employee signed in through Supabase Auth, with what the ERP lets their role do.

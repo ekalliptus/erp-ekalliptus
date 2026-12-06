@@ -6,6 +6,7 @@ import {
   Briefcase,
   Cpu,
   FileSpreadsheet,
+  FileText,
   Fingerprint,
   LayoutDashboard,
   Printer,
@@ -112,6 +113,16 @@ const items = computed<PaletteItem[]>(() => {
       hint: 'Upload & kelola katalog project untuk web ekalliptus.com',
       path: '/portfolio',
       icon: Briefcase,
+    });
+  }
+  if (hasPermission(perms, 'blog', 'view')) {
+    list.push({
+      id: 'nav-blog',
+      group: 'Navigasi',
+      label: 'Blog & Artikel',
+      hint: 'Tulis, edit rich HTML, & publikasikan artikel ekalliptus.com/id/blog',
+      path: '/blog',
+      icon: FileText,
     });
   }
   if (hasPermission(perms, 'printer', 'view')) {

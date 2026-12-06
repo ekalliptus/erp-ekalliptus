@@ -5,6 +5,7 @@ export type ModuleSkeletonVariant =
   | 'attendance'
   | 'payroll'
   | 'portfolio'
+  | 'blog'
   | 'printer'
   | 'ai'
   | 'rbac'

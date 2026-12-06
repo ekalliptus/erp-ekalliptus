@@ -6,8 +6,8 @@ use laravel::time::ToSpan;
 use crate::http::agent_auth::AgentTokens;
 use crate::http::guards::{SupabaseSessions, SupabaseSseSessions};
 use crate::http::handlers::{
-    agent_jobs, agent_queue, agent_storage, agent_sync, ai_admin, ai_public, app_releases, auth_onboarding,
-    finance_accounts, finance_obligations, finance_pos, finance_transactions, health, inventory_catalog,
+    agent_jobs, agent_queue, agent_storage, agent_sync, ai_admin, ai_public, app_releases, auth_onboarding, blog_admin,
+    blog_public, finance_accounts, finance_obligations, finance_pos, finance_transactions, health, inventory_catalog,
     inventory_operations, me, notifications, portfolio_admin, portfolio_public, print_device_tokens,
     print_device_whatsapp, print_devices, print_job_approvals, print_job_files, print_job_finances, print_job_options,
     print_job_rejections, print_job_reprints, print_jobs, print_pricing, profile, rbac_employees,
@@ -38,6 +38,12 @@ pub fn routes(route: &mut Router) {
         route.get("/", portfolio_public::index);
         route.get("/media/{projectId}/{slot}", portfolio_public::media);
         route.get("/{slug}", portfolio_public::show);
+    });
+    // Registered with /media before /{slug} so media requests never collide with article slugs.
+    route.prefix("/public/blog").group(|route| {
+        route.get("/", blog_public::index);
+        route.get("/media/{postId}", blog_public::media);
+        route.get("/{slug}", blog_public::show);
     });
     route.prefix("/app").group(|route| {
         route.get("/version", app_releases::version);
@@ -340,6 +346,23 @@ pub fn routes(route: &mut Router) {
                 route
                     .delete("/{id}", portfolio_admin::destroy)
                     .middleware(require_permission("portfolio:delete"));
+            });
+            route.prefix("/blog").group(|route| {
+                route
+                    .get("/", blog_admin::index)
+                    .middleware(require_permission("blog:view"));
+                route
+                    .get("/{id}", blog_admin::show)
+                    .middleware(require_permission("blog:view"));
+                route
+                    .post("/", blog_admin::store)
+                    .middleware(require_permission("blog:create"));
+                route
+                    .patch("/{id}", blog_admin::update)
+                    .middleware(require_permission("blog:update"));
+                route
+                    .delete("/{id}", blog_admin::destroy)
+                    .middleware(require_permission("blog:delete"));
             });
             route.prefix("/storage").group(|route| {
                 use crate::http::handlers::storage;

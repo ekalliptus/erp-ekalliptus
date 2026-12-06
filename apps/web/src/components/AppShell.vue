@@ -7,6 +7,7 @@ import {
   Command,
   Cpu,
   FileSpreadsheet,
+  FileText,
   Fingerprint,
   LayoutDashboard,
   LogOut,
@@ -44,6 +45,7 @@ interface NavEntry {
     | '/attendance'
     | '/payroll'
     | '/portfolio'
+    | '/blog'
     | '/printer'
     | '/ai'
     | '/rbac'
@@ -58,6 +60,7 @@ interface NavEntry {
     | 'attendance'
     | 'payroll'
     | 'portfolio'
+    | 'blog'
     | 'printer'
     | 'ai'
     | 'rbac'
@@ -88,6 +91,13 @@ const NAV_ENTRIES: NavEntry[] = [
     group: 'Operasional',
     icon: Briefcase,
     module: 'portfolio',
+  },
+  {
+    to: '/blog',
+    label: 'Blog & Artikel',
+    group: 'Operasional',
+    icon: FileText,
+    module: 'blog',
   },
   {
     to: '/printer',

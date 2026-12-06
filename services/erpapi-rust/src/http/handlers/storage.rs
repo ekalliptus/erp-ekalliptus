@@ -11,13 +11,14 @@ use crate::actions::finance::parse_required_enum;
 use crate::http::guards::AuthenticatedEmployee;
 use crate::models::print_device::parse_uuid;
 
-const UPLOAD_CATEGORIES: [&str; 7] = [
+const UPLOAD_CATEGORIES: [&str; 8] = [
     "receipt",
     "selfie",
     "product",
     "avatar",
     "release",
     "portfolio",
+    "blog",
     "print-jobs",
 ];
 const PORTFOLIO_IMAGE_MIMES: [&str; 4] = ["image/webp", "image/png", "image/jpeg", "image/avif"];
@@ -65,6 +66,17 @@ pub async fn presign_upload(
         if !is_allowed_portfolio_image_mime(&content_type) {
             return Ok(invalid(json!(
                 "Format gambar portofolio hanya mendukung WEBP, PNG, JPG, atau AVIF."
+            )));
+        }
+    }
+    if category == "blog" {
+        let allowed = user.permissions.contains("blog:create") || user.permissions.contains("blog:update");
+        if !allowed {
+            return Ok(forbidden("Forbidden: Anda tidak memiliki izin mengunggah media blog."));
+        }
+        if !is_allowed_portfolio_image_mime(&content_type) {
+            return Ok(invalid(json!(
+                "Format gambar blog hanya mendukung WEBP, PNG, JPG, atau AVIF."
             )));
         }
     }
@@ -214,6 +226,7 @@ pub(crate) async fn authorize_storage_download(user: &AuthenticatedEmployee, key
         "invoices" => Ok(segments.len() >= 2 && user.permissions.contains("finance:view")),
         "product" => Ok(segments.len() >= 2 && user.permissions.contains("inventory:view")),
         "portfolio" => Ok(segments.len() >= 3 && user.permissions.contains("portfolio:view")),
+        "blog" => Ok(segments.len() >= 3 && user.permissions.contains("blog:view")),
         "print-jobs" => Ok(segments.len() >= 2 && user.permissions.contains("printer:view")),
         _ => Ok(false),
     }

@@ -6,6 +6,7 @@ export const ERP_MODULES = [
   'rbac',
   'audit',
   'portfolio',
+  'blog',
   'ai',
   'printer',
 ] as const;

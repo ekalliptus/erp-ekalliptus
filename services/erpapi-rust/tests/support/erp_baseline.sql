@@ -618,4 +618,35 @@ CREATE INDEX "print_jobs_status_created_idx" ON "print_jobs" USING btree ("statu
 CREATE UNIQUE INDEX "print_jobs_wa_message_uq" ON "print_jobs" USING btree ("wa_message_id") WHERE wa_message_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "print_wa_outbox_device_status_idx" ON "print_wa_outbox" USING btree ("device_id","status","created_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "print_wa_outbox_job_kind_uq" ON "print_wa_outbox" USING btree ("job_id","kind") WHERE job_id IS NOT NULL;--> statement-breakpoint
-CREATE INDEX "stock_movements_item_created_idx" ON "stock_movements" USING btree ("item_id","created_at" DESC NULLS LAST);
+CREATE INDEX "stock_movements_item_created_idx" ON "stock_movements" USING btree ("item_id","created_at" DESC NULLS LAST);--> statement-breakpoint
+CREATE TABLE "blog_posts" (
+	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"slug" text NOT NULL,
+	"locale" text DEFAULT 'id' NOT NULL,
+	"title" text NOT NULL,
+	"description" text DEFAULT '' NOT NULL,
+	"body_html" text DEFAULT '' NOT NULL,
+	"publish_date" timestamp with time zone DEFAULT now() NOT NULL,
+	"update_date" timestamp with time zone,
+	"category" text DEFAULT 'Web Development' NOT NULL,
+	"tags" jsonb DEFAULT '[]'::jsonb NOT NULL,
+	"author" text DEFAULT 'Ekalliptus Digital' NOT NULL,
+	"image_key" text,
+	"image" text,
+	"image_alt" text,
+	"featured" boolean DEFAULT false NOT NULL,
+	"seo_meta_title" text,
+	"seo_meta_description" text,
+	"seo_noindex" boolean DEFAULT false NOT NULL,
+	"status" text DEFAULT 'draft' NOT NULL,
+	"created_by" uuid,
+	"updated_by" uuid,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "blog_posts_slug_unique" UNIQUE("slug"),
+	CONSTRAINT "blog_posts_status_chk" CHECK ("status" IN ('draft', 'published')),
+	CONSTRAINT "blog_posts_locale_chk" CHECK ("locale" IN ('id', 'en'))
+);--> statement-breakpoint
+CREATE INDEX "blog_posts_pub_locale_idx" ON "blog_posts" USING btree ("status","locale","seo_noindex","publish_date" DESC NULLS LAST);--> statement-breakpoint
+CREATE INDEX "blog_posts_category_idx" ON "blog_posts" USING btree ("category");--> statement-breakpoint
+CREATE INDEX "blog_posts_tags_gin_idx" ON "blog_posts" USING gin ("tags");

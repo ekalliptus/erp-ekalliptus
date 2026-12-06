@@ -841,6 +841,56 @@ export interface CreatePortfolioPayload {
 
 export type UpdatePortfolioPayload = Partial<CreatePortfolioPayload>;
 
+export type BlogPostStatus = 'draft' | 'published';
+
+export interface BlogPostRow {
+  id: string;
+  slug: string;
+  locale: 'id' | 'en';
+  title: string;
+  description: string;
+  body_html: string;
+  publish_date: string;
+  update_date: string | null;
+  category: string;
+  tags: string[];
+  author: string;
+  image_key: string | null;
+  image: string | null;
+  image_alt: string | null;
+  featured: boolean;
+  seo_meta_title: string | null;
+  seo_meta_description: string | null;
+  seo_noindex: boolean;
+  status: BlogPostStatus;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+  image_preview_url: string | null;
+  public_url: string;
+}
+
+export interface BlogPostUpsertPayload {
+  title: string;
+  slug?: string;
+  locale?: 'id' | 'en';
+  description?: string;
+  body_html?: string;
+  publish_date?: string;
+  category?: string;
+  tags?: string[];
+  author?: string;
+  image_key?: string | null;
+  image?: string | null;
+  image_alt?: string | null;
+  featured?: boolean;
+  seo_meta_title?: string | null;
+  seo_meta_description?: string | null;
+  seo_noindex?: boolean;
+  status?: BlogPostStatus;
+}
+
 export interface CapturePortfolioDemoResponse {
   demo_url: string;
   hostname: string;
@@ -1564,7 +1614,15 @@ export const erpApi = {
 
   storage: {
     presignUpload: (body: {
-      category: 'receipt' | 'selfie' | 'product' | 'avatar' | 'release' | 'portfolio' | 'print-jobs';
+      category:
+        | 'receipt'
+        | 'selfie'
+        | 'product'
+        | 'avatar'
+        | 'release'
+        | 'portfolio'
+        | 'blog'
+        | 'print-jobs';
       filename: string;
       content_type: string;
     }) =>
@@ -1611,6 +1669,32 @@ export const erpApi = {
       apiFetch<CapturePortfolioDemoResponse>('/api/portfolio/capture-demo', {
         method: 'POST',
         body: JSON.stringify(body),
+      }),
+  },
+
+  blog: {
+    list: (params?: { status?: 'all' | BlogPostStatus; category?: string; q?: string }) => {
+      const qs = new URLSearchParams();
+      if (params?.status && params.status !== 'all') qs.set('status', params.status);
+      if (params?.category && params.category !== 'all') qs.set('category', params.category);
+      if (params?.q?.trim()) qs.set('q', params.q.trim());
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return apiFetch<{ items: BlogPostRow[] }>(`/api/blog${suffix}`);
+    },
+    get: (id: string) => apiFetch<{ item: BlogPostRow }>(`/api/blog/${id}`),
+    create: (body: BlogPostUpsertPayload) =>
+      apiFetch<{ item: BlogPostRow }>('/api/blog', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    update: (id: string, body: Partial<BlogPostUpsertPayload>) =>
+      apiFetch<{ item: BlogPostRow }>(`/api/blog/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+    remove: (id: string) =>
+      apiFetch<{ ok: boolean; id: string }>(`/api/blog/${id}`, {
+        method: 'DELETE',
       }),
   },
 
@@ -1947,6 +2031,7 @@ export async function uploadFileViaPresign(
     | 'avatar'
     | 'release'
     | 'portfolio'
+    | 'blog'
     | 'print-jobs',
   file: File,
 ): Promise<string> {
