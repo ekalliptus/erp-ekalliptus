@@ -157,7 +157,9 @@ async fn ai_config_seeds_defaults_encrypts_masks_shares_and_audits(app: Applicat
     assert_eq!(body["configs"]["consult"]["temperature"], 0.7);
     assert_eq!(body["configs"]["consult"]["max_tokens"], 512);
     assert_eq!(body["configs"]["portfolio_autofill"]["use_shared_key"], true);
-    app.assert_database_count("ai_feature_configs", 2).await;
+    assert_eq!(body["configs"]["blog_autofill"]["feature_key"], "blog_autofill");
+    assert_eq!(body["configs"]["blog_cover"]["feature_key"], "blog_cover");
+    app.assert_database_count("ai_feature_configs", 4).await;
 
     // Custom provider requires HTTPS custom_endpoint unless shared key.
     app.put(format!("{AI_BASE}/config"))

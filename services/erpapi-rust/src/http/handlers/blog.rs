@@ -10,7 +10,7 @@ use crate::actions::web_fetch::{is_safe_https_url, resolve_public_origin};
 
 const PUBLIC_WEB_ORIGIN: &str = "https://ekalliptus.com";
 
-pub(super) fn is_safe_blog_object_key(key: &str) -> bool {
+pub(crate) fn is_safe_blog_object_key(key: &str) -> bool {
     is_safe_object_key(key) && key.starts_with("blog/")
 }
 
@@ -29,7 +29,7 @@ pub(super) fn is_valid_blog_image_ref(raw: &str) -> bool {
 }
 
 #[derive(Clone, Debug, db::FromRow)]
-pub(super) struct BlogPostRow {
+pub(crate) struct BlogPostRow {
     pub id: Uuid,
     pub slug: String,
     pub locale: String,

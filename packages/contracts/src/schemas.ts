@@ -602,7 +602,7 @@ export type PortfolioOfferType = (typeof PORTFOLIO_OFFER_TYPES)[number];
 export type PortfolioAvailabilityStatus = (typeof PORTFOLIO_AVAILABILITY_STATUSES)[number];
 export type PortfolioPriceType = (typeof PORTFOLIO_PRICE_TYPES)[number];
 
-export const AI_FEATURE_KEYS = ['consult', 'portfolio_autofill'] as const;
+export const AI_FEATURE_KEYS = ['consult', 'portfolio_autofill', 'blog_autofill', 'blog_cover'] as const;
 export const AI_PROVIDERS = [
   'zai',
   'gemini',
@@ -681,7 +681,7 @@ export const updateAiFeatureConfigSchema = z
     use_shared_key: z.boolean().optional().default(false),
     system_prompt: z.string().trim().max(8000).default(''),
     temperature: z.number().min(0).max(2).default(0.7),
-    max_tokens: z.number().int().min(64).max(4096).default(512),
+    max_tokens: z.number().int().min(64).max(8192).default(512),
     assistant_name: z.string().trim().min(1).max(60).optional(),
     greeting_message: z.string().trim().max(1000).optional(),
     handoff_phrases: z.array(z.string().trim().min(1).max(100)).max(30).optional(),
@@ -690,7 +690,7 @@ export const updateAiFeatureConfigSchema = z
   })
   .superRefine((data, ctx) => {
     const endpoint = data.custom_endpoint?.trim() ?? '';
-    const usesShared = data.feature_key === 'portfolio_autofill' && data.use_shared_key;
+    const usesShared = data.feature_key !== 'consult' && data.use_shared_key;
     if (!usesShared && data.model.trim().length === 0) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

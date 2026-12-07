@@ -17,10 +17,10 @@ CREATE TABLE "ai_feature_configs" (
 	"extra_instructions" text DEFAULT '' NOT NULL,
 	"updated_by" uuid,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "ai_feature_configs_feature_chk" CHECK (feature_key IN ('consult', 'portfolio_autofill')),
+	CONSTRAINT "ai_feature_configs_feature_chk" CHECK (feature_key IN ('consult', 'portfolio_autofill', 'blog_autofill', 'blog_cover')),
 	CONSTRAINT "ai_feature_configs_provider_chk" CHECK (provider IN ('zai', 'gemini', 'openai', 'openrouter', 'groq', 'custom')),
 	CONSTRAINT "ai_feature_configs_temp_chk" CHECK (temperature >= 0 AND temperature <= 2),
-	CONSTRAINT "ai_feature_configs_tokens_chk" CHECK (max_tokens >= 64 AND max_tokens <= 4096)
+	CONSTRAINT "ai_feature_configs_tokens_chk" CHECK (max_tokens >= 64 AND max_tokens <= 8192)
 );
 --> statement-breakpoint
 CREATE TABLE "ai_usage_logs" (

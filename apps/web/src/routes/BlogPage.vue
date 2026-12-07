@@ -10,13 +10,17 @@ import {
   Image as ImageIcon,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
+  SlidersHorizontal,
+  Sparkles,
   Star,
   Trash2,
   Upload,
   X,
 } from 'lucide-vue-next';
 import { computed, onUnmounted, ref, useId } from 'vue';
+import { RouterLink } from 'vue-router';
 import BlogRichEditor from '../components/BlogRichEditor.vue';
 import { ModulePageSkeleton } from '../components/Skeleton.ts';
 import SlideOver from '../components/SlideOver.vue';
@@ -30,6 +34,7 @@ import {
   type BlogPostUpsertPayload,
   type MeResponse,
 } from '../lib/api.ts';
+import { renderBlogStudioCover, type BlogStudioTheme } from '../lib/blogStudioCover.ts';
 import { formatDateTimeId } from '../lib/format.ts';
 import { useCurrentMe } from '../lib/me.ts';
 
@@ -72,6 +77,10 @@ const canView = computed(() => hasPermission(me.value.permissions, 'blog', 'view
 const canCreate = computed(() => hasPermission(me.value.permissions, 'blog', 'create'));
 const canUpdate = computed(() => hasPermission(me.value.permissions, 'blog', 'update'));
 const canDelete = computed(() => hasPermission(me.value.permissions, 'blog', 'delete'));
+const canManageAi = computed(() => hasPermission(me.value.permissions, 'ai', 'view'));
+const canUseAi = computed(
+  () => canCreate.value || canUpdate.value || hasPermission(me.value.permissions, 'ai', 'update'),
+);
 
 const searchQuery = ref('');
 const statusFilter = ref<'all' | BlogPostStatus>('all');
@@ -104,6 +113,41 @@ const seoMetaTitle = ref('');
 const seoMetaDescription = ref('');
 const uploadingCover = ref(false);
 
+interface BlogFormSnapshot {
+  title: string;
+  slug: string;
+  slugLockedManual: boolean;
+  category: string;
+  description: string;
+  bodyHtml: string;
+  tagsText: string;
+  imageKey: string | null;
+  imagePreviewSrc: string | null;
+  imageUrl: string;
+  imageAlt: string;
+  seoMetaTitle: string;
+  seoMetaDescription: string;
+}
+
+const autofillBrief = ref('');
+const autofillKeywords = ref('');
+const autofillTone = ref('Informatif, Praktis & Bisnis');
+const autofillMode = ref<'overwrite' | 'fill_empty'>('overwrite');
+const autoGenerateCoverWithAi = ref(true);
+const autofillFeedback = ref<{ kind: 'success' | 'error'; text: string } | null>(null);
+const preAutofillSnapshot = ref<BlogFormSnapshot | null>(null);
+
+const showCoverAiOptions = ref(false);
+const coverAiPrompt = ref('');
+const coverAiMode = ref<'auto' | 'raster' | 'studio'>('auto');
+const coverAiTheme = ref<BlogStudioTheme>('dark');
+const generatingCover = ref(false);
+const coverAiFeedback = ref<{ kind: 'success' | 'info' | 'error'; text: string } | null>(null);
+
+const batchRunning = ref(false);
+const batchCancelRequested = ref(false);
+const batchProgress = ref<{ done: number; total: number; currentTitle: string } | null>(null);
+
 const blobUrlsToRevoke: string[] = [];
 function trackBlobUrl(url: string): string {
   blobUrlsToRevoke.push(url);
@@ -122,6 +166,10 @@ const blogQuery = useQuery({
 });
 
 const items = computed(() => blogQuery.data.value?.items ?? []);
+
+const missingCoverItems = computed(() =>
+  items.value.filter((item) => !item.image_key),
+);
 
 const stats = computed(() => {
   let published = 0;
@@ -190,6 +238,13 @@ function resetForm(): void {
   seoNoindex.value = false;
   seoMetaTitle.value = '';
   seoMetaDescription.value = '';
+  autofillBrief.value = '';
+  autofillKeywords.value = '';
+  autofillFeedback.value = null;
+  preAutofillSnapshot.value = null;
+  showCoverAiOptions.value = false;
+  coverAiPrompt.value = '';
+  coverAiFeedback.value = null;
 }
 
 function openCreateDrawer(): void {
@@ -275,6 +330,238 @@ function clearCoverUpload(): void {
       ? `${PUBLIC_WEB_ORIGIN}${imageUrl.value.trim()}`
       : imageUrl.value.trim()
     : null;
+}
+
+async function generateCoverAiForCurrentForm(overridePrompt?: string): Promise<void> {
+  const cleanTitle = title.value.trim();
+  const promptTrimmed = (overridePrompt ?? coverAiPrompt.value).trim();
+  if (cleanTitle.length < 3 && promptTrimmed.length < 4) {
+    coverAiFeedback.value = {
+      kind: 'error',
+      text: 'Isi judul artikel minimal 3 karakter atau tulis prompt cover AI.',
+    };
+    return;
+  }
+
+  generatingCover.value = true;
+  coverAiFeedback.value = null;
+  formError.value = null;
+  const tags = tagsText.value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  try {
+    const res = await erpApi.ai.blogCover({
+      title: cleanTitle || undefined,
+      slug: slug.value.trim() || undefined,
+      category: category.value.trim() || 'Web Development',
+      description: description.value.trim() || undefined,
+      tags,
+      custom_prompt: promptTrimmed || undefined,
+      theme: coverAiTheme.value,
+      mode: coverAiMode.value,
+      apply_to_post: false,
+    });
+
+    if (res.mode === 'raster_ai' && res.image_key) {
+      imageKey.value = res.image_key;
+      imagePreviewSrc.value = res.image_preview_url;
+      imageUrl.value = '';
+      if (!imageAlt.value.trim() && res.image_alt) {
+        imageAlt.value = res.image_alt;
+      }
+      coverAiFeedback.value = {
+        kind: 'success',
+        text: `Cover raster AI (${res.model}) berhasil dibuat dan disimpan ke Storage.`,
+      };
+      return;
+    }
+
+    const coverFile = await renderBlogStudioCover(
+      res.art_direction,
+      coverAiTheme.value,
+      slug.value.trim() || cleanTitle || 'blog-cover-ai',
+    );
+    const uploadedKey = await uploadFileViaPresign('blog', coverFile);
+    imageKey.value = uploadedKey;
+    imagePreviewSrc.value = trackBlobUrl(URL.createObjectURL(coverFile));
+    imageUrl.value = '';
+    if (!imageAlt.value.trim() && res.image_alt) {
+      imageAlt.value = res.image_alt;
+    }
+    coverAiFeedback.value = {
+      kind: res.raster_notice ? 'info' : 'success',
+      text: res.raster_notice
+        ? `Cover Studio WebP selesai (${res.model}). ${res.raster_notice}`
+        : `Cover Studio AI (${res.model}) berhasil dirender ke WebP dan disimpan.`,
+    };
+  } catch (err) {
+    coverAiFeedback.value = {
+      kind: 'error',
+      text: (err as Error).message || 'Gagal membuat cover AI.',
+    };
+  } finally {
+    generatingCover.value = false;
+  }
+}
+
+const blogAutofillMut = useMutation({
+  mutationFn: erpApi.ai.blogAutofill,
+  onSuccess: async (res) => {
+    preAutofillSnapshot.value = {
+      title: title.value,
+      slug: slug.value,
+      slugLockedManual: slugLockedManual.value,
+      category: category.value,
+      description: description.value,
+      bodyHtml: bodyHtml.value,
+      tagsText: tagsText.value,
+      imageKey: imageKey.value,
+      imagePreviewSrc: imagePreviewSrc.value,
+      imageUrl: imageUrl.value,
+      imageAlt: imageAlt.value,
+      seoMetaTitle: seoMetaTitle.value,
+      seoMetaDescription: seoMetaDescription.value,
+    };
+
+    const d = res.draft;
+    const overwrite = autofillMode.value === 'overwrite';
+
+    const nextTitle = overwrite || !title.value.trim() ? d.title : title.value;
+    title.value = nextTitle;
+    if (overwrite || !slug.value.trim()) {
+      slug.value = editing.value ? slug.value || d.slug : d.slug;
+    }
+    if (overwrite || !category.value.trim()) {
+      category.value = d.category;
+    }
+    if (overwrite || !description.value.trim()) {
+      description.value = d.description;
+    }
+    if (overwrite || !bodyHtml.value.trim() || bodyHtml.value.trim() === '<p></p>') {
+      bodyHtml.value = d.body_html;
+    }
+    if (overwrite || !tagsText.value.trim()) {
+      tagsText.value = d.tags.join(', ');
+    }
+    if (overwrite || !imageAlt.value.trim()) {
+      imageAlt.value = d.image_alt;
+    }
+    if (overwrite || !seoMetaTitle.value.trim()) {
+      seoMetaTitle.value = d.seo_meta_title;
+    }
+    if (overwrite || !seoMetaDescription.value.trim()) {
+      seoMetaDescription.value = d.seo_meta_description;
+    }
+    if (d.cover_prompt && !coverAiPrompt.value.trim()) {
+      coverAiPrompt.value = d.cover_prompt;
+    }
+
+    autofillFeedback.value = {
+      kind: 'success',
+      text: `Draf artikel & SEO disusun oleh ${res.meta.model} dalam ${(res.meta.latency_ms / 1000).toFixed(1)} dtk.`,
+    };
+
+    if (autoGenerateCoverWithAi.value && (overwrite || !imageKey.value)) {
+      await generateCoverAiForCurrentForm(d.cover_prompt || undefined);
+    }
+  },
+  onError: (err) => {
+    autofillFeedback.value = { kind: 'error', text: (err as Error).message };
+  },
+});
+
+function handleTriggerBlogAutofill(): void {
+  autofillFeedback.value = null;
+  blogAutofillMut.mutate({
+    brief: autofillBrief.value.trim() || undefined,
+    title: title.value.trim() || undefined,
+    category: category.value.trim() || undefined,
+    keywords_hint: autofillKeywords.value.trim() || undefined,
+    tone: autofillTone.value.trim() || undefined,
+    language: locale.value,
+  });
+}
+
+function handleRestoreAutofillSnapshot(): void {
+  const snap = preAutofillSnapshot.value;
+  if (!snap) return;
+  title.value = snap.title;
+  slug.value = snap.slug;
+  slugLockedManual.value = snap.slugLockedManual;
+  category.value = snap.category;
+  description.value = snap.description;
+  bodyHtml.value = snap.bodyHtml;
+  tagsText.value = snap.tagsText;
+  imageKey.value = snap.imageKey;
+  imagePreviewSrc.value = snap.imagePreviewSrc;
+  imageUrl.value = snap.imageUrl;
+  imageAlt.value = snap.imageAlt;
+  seoMetaTitle.value = snap.seoMetaTitle;
+  seoMetaDescription.value = snap.seoMetaDescription;
+  preAutofillSnapshot.value = null;
+  autofillFeedback.value = { kind: 'success', text: 'Isian formulir sebelum AI dipulihkan.' };
+}
+
+async function runBatchGenerateCovers(): Promise<void> {
+  if (batchRunning.value || !canUpdate.value) return;
+  const targets = missingCoverItems.value.length > 0 ? missingCoverItems.value : items.value;
+  if (targets.length === 0) return;
+
+  batchRunning.value = true;
+  batchCancelRequested.value = false;
+  let successCount = 0;
+  let errorCount = 0;
+
+  try {
+    for (let i = 0; i < targets.length; i++) {
+      if (batchCancelRequested.value) break;
+      const post = targets[i];
+      batchProgress.value = { done: i, total: targets.length, currentTitle: post.title };
+
+      try {
+        const res = await erpApi.ai.blogCover({
+          post_id: post.id,
+          title: post.title,
+          slug: post.slug,
+          category: post.category,
+          description: post.description,
+          tags: post.tags ?? [],
+          theme: i % 4 === 3 ? 'light' : 'dark',
+          mode: 'auto',
+          apply_to_post: true,
+        });
+
+        if (res.mode === 'ai_studio') {
+          const file = await renderBlogStudioCover(
+            res.art_direction,
+            i % 4 === 3 ? 'light' : 'dark',
+            post.slug,
+          );
+          const key = await uploadFileViaPresign('blog', file);
+          await erpApi.blog.update(post.id, {
+            image_key: key,
+            image_alt: post.image_alt || res.image_alt,
+          });
+        }
+        successCount += 1;
+      } catch {
+        errorCount += 1;
+      }
+    }
+
+    await queryClient.invalidateQueries({ queryKey: ['blog-posts'] });
+    feedback.value = {
+      kind: errorCount > 0 && successCount === 0 ? 'error' : 'success',
+      text: batchCancelRequested.value
+        ? `Pembuatan cover massal dihentikan (${successCount} selesai).`
+        : `Selesai membuat ${successCount}/${targets.length} cover blog AI${errorCount > 0 ? ` (${errorCount} gagal)` : ''}.`,
+    };
+  } finally {
+    batchRunning.value = false;
+    batchProgress.value = null;
+  }
 }
 
 const saveMut = useMutation({
@@ -398,6 +685,24 @@ function handleCardImgError(event: Event): void {
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
+        <button
+          v-if="canUpdate && items.length > 0"
+          type="button"
+          :disabled="batchRunning"
+          class="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-md border border-border-strong bg-surface px-3.5 py-2 text-xs font-semibold text-text-primary hover:bg-surface-subtle disabled:opacity-50"
+          @click="runBatchGenerateCovers"
+        >
+          <Sparkles class="h-4 w-4 text-accent" aria-hidden="true" />
+          <span>
+            {{
+              batchRunning && batchProgress
+                ? `Memproses ${batchProgress.done}/${batchProgress.total}...`
+                : missingCoverItems.length > 0
+                  ? `Generate Cover AI (${missingCoverItems.length} Artikel)`
+                  : 'Regenerate Cover AI Semua'
+            }}
+          </span>
+        </button>
         <a
           href="https://ekalliptus.com/id/blog"
           target="_blank"
@@ -417,6 +722,27 @@ function handleCardImgError(event: Event): void {
           <span>Tulis Artikel</span>
         </button>
       </div>
+    </div>
+
+    <!-- Batch Cover Progress -->
+    <div
+      v-if="batchRunning && batchProgress"
+      role="status"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-accent/40 bg-accent/10 px-4 py-3 text-xs font-medium text-text-primary"
+    >
+      <div class="min-w-0 flex-1 space-y-1">
+        <p class="font-semibold">
+          Membuat Cover AI ({{ batchProgress.done }}/{{ batchProgress.total }}):
+          <span class="font-normal text-text-secondary">{{ batchProgress.currentTitle }}</span>
+        </p>
+      </div>
+      <button
+        type="button"
+        class="min-h-[36px] cursor-pointer rounded border border-border-strong bg-surface px-3 text-xs font-semibold text-text-primary hover:bg-canvas"
+        @click="batchCancelRequested = true"
+      >
+        Hentikan
+      </button>
     </div>
 
     <!-- Feedback Banner -->
@@ -732,6 +1058,134 @@ function handleCardImgError(event: Event): void {
           {{ formError }}
         </div>
 
+        <!-- Panel AI Auto-Fill Artikel & SEO -->
+        <div
+          v-if="canUseAi"
+          class="space-y-3 rounded-lg border border-border-strong bg-surface-subtle p-3.5"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <SlidersHorizontal class="h-4 w-4 text-accent" aria-hidden="true" />
+              <span class="text-xs font-bold text-text-primary">
+                Auto-Generate Artikel, SEO &amp; Cover (AI)
+              </span>
+            </div>
+            <RouterLink
+              v-if="canManageAi"
+              to="/ai"
+              class="text-[11px] font-semibold text-[#115E59] underline dark:text-[#34D399]"
+            >
+              Atur AI Management
+            </RouterLink>
+          </div>
+
+          <div class="space-y-2">
+            <label
+              :for="`${baseId}-autofill-brief`"
+              class="block text-[11px] font-medium text-text-secondary"
+            >
+              Tulis topik atau brief artikel yang ingin dibuat; AI akan mengisi judul, slug, isi HTML lengkap, tag, dan metadata SEO.
+            </label>
+            <textarea
+              :id="`${baseId}-autofill-brief`"
+              v-model="autofillBrief"
+              rows="2"
+              maxlength="2000"
+              placeholder="Contoh: Panduan lengkap memilih hosting & domain cepat untuk website company profile UMKM tahun 2026."
+              class="w-full rounded-md border border-border bg-canvas px-3 py-2 text-xs text-text-primary placeholder:text-text-secondary focus:border-accent focus:outline-none"
+            />
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                v-model="autofillKeywords"
+                type="text"
+                placeholder="Kata kunci opsional (mis. hosting, domain, SEO)"
+                class="h-9 rounded-md border border-border bg-canvas px-3 text-xs text-text-primary placeholder:text-text-secondary focus:border-accent focus:outline-none"
+              />
+              <input
+                v-model="autofillTone"
+                type="text"
+                placeholder="Gaya bahasa artikel"
+                class="h-9 rounded-md border border-border bg-canvas px-3 text-xs text-text-primary placeholder:text-text-secondary focus:border-accent focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-3 text-[11px] text-text-primary">
+              <label class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 font-medium">
+                <input
+                  v-model="autofillMode"
+                  type="radio"
+                  :name="`${baseId}-autofill-mode`"
+                  value="overwrite"
+                  class="cursor-pointer accent-accent"
+                />
+                <span>Timpa semua draf</span>
+              </label>
+              <label class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 font-medium">
+                <input
+                  v-model="autofillMode"
+                  type="radio"
+                  :name="`${baseId}-autofill-mode`"
+                  value="fill_empty"
+                  class="cursor-pointer accent-accent"
+                />
+                <span>Isi kolom kosong saja</span>
+              </label>
+              <label class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 font-medium">
+                <input
+                  v-model="autoGenerateCoverWithAi"
+                  type="checkbox"
+                  class="h-4 w-4 cursor-pointer accent-accent"
+                />
+                <span>Sekalian buat Cover AI</span>
+              </label>
+            </div>
+
+            <button
+              type="button"
+              :disabled="
+                blogAutofillMut.isPending.value ||
+                generatingCover ||
+                (autofillBrief.trim().length < 4 && title.trim().length < 3)
+              "
+              class="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3.5 text-xs font-semibold text-text-primary hover:bg-canvas disabled:cursor-not-allowed disabled:opacity-50"
+              @click="handleTriggerBlogAutofill"
+            >
+              <Sparkles class="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+              <span>
+                {{
+                  blogAutofillMut.isPending.value
+                    ? 'Menyusun Artikel...'
+                    : 'Generate Artikel AI'
+                }}
+              </span>
+            </button>
+          </div>
+
+          <div
+            v-if="autofillFeedback"
+            role="status"
+            :class="[
+              'flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-[11px] font-medium',
+              autofillFeedback.kind === 'success'
+                ? 'border-[#86EFAC] bg-[#F0FDF4] text-[#166534] dark:border-[#166534] dark:bg-[#052E16] dark:text-[#86EFAC]'
+                : 'border-[#FCA5A5] bg-danger-soft text-[#991B1B] dark:border-[#991B1B] dark:text-[#FCA5A5]',
+            ]"
+          >
+            <span>{{ autofillFeedback.text }}</span>
+            <button
+              v-if="preAutofillSnapshot"
+              type="button"
+              class="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded border border-current px-2 font-semibold"
+              @click="handleRestoreAutofillSnapshot"
+            >
+              <RotateCcw class="h-3 w-3" aria-hidden="true" />
+              <span>Batalkan AI</span>
+            </button>
+          </div>
+        </div>
+
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div class="space-y-1.5 sm:col-span-2">
             <label :for="`${baseId}-title`" class="block text-xs font-semibold text-text-primary">
@@ -845,13 +1299,31 @@ function handleCardImgError(event: Event): void {
         </div>
 
         <!-- Cover Image -->
-        <div class="space-y-2 rounded-lg border border-border bg-surface-subtle p-3">
+        <div class="space-y-2.5 rounded-lg border border-border bg-surface-subtle p-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="flex items-center gap-1.5 text-xs font-semibold text-text-primary">
               <ImageIcon class="h-4 w-4 text-accent" aria-hidden="true" />
               Gambar Cover Artikel
             </span>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                v-if="canUseAi"
+                type="button"
+                :disabled="generatingCover || uploadingCover"
+                class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md bg-accent px-2.5 text-[11px] font-semibold text-on-accent hover:bg-accent-hover disabled:opacity-50"
+                @click="() => void generateCoverAiForCurrentForm()"
+              >
+                <Sparkles class="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{{ generatingCover ? 'Membuat Cover...' : 'Generate Cover AI' }}</span>
+              </button>
+              <button
+                v-if="canUseAi"
+                type="button"
+                class="inline-flex h-8 cursor-pointer items-center gap-1 rounded-md border border-border bg-surface px-2 text-[11px] font-medium text-text-secondary hover:text-text-primary"
+                @click="showCoverAiOptions = !showCoverAiOptions"
+              >
+                <span>{{ showCoverAiOptions ? 'Tutup Opsi AI' : 'Opsi AI' }}</span>
+              </button>
               <label
                 class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface px-2.5 text-[11px] font-semibold text-text-primary hover:bg-canvas"
               >
@@ -875,6 +1347,65 @@ function handleCardImgError(event: Event): void {
                 <span>Reset Upload</span>
               </button>
             </div>
+          </div>
+
+          <div
+            v-if="showCoverAiOptions && canUseAi"
+            class="space-y-2 rounded-md border border-border bg-canvas p-2.5"
+          >
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-text-secondary">
+                  Mode Cover AI
+                </label>
+                <select
+                  v-model="coverAiMode"
+                  class="h-8 w-full rounded border border-border bg-surface px-2 text-xs text-text-primary"
+                >
+                  <option value="auto">Otomatis (Raster Image AI jika ada, fallback Studio WebP)</option>
+                  <option value="raster">Khusus Image Generator Router</option>
+                  <option value="studio">Studio Cover AI (16:9 WebP)</option>
+                </select>
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-text-secondary">
+                  Tema Studio Cover
+                </label>
+                <select
+                  v-model="coverAiTheme"
+                  class="h-8 w-full rounded border border-border bg-surface px-2 text-xs text-text-primary"
+                >
+                  <option value="dark">Gelap Editorial (Dark Slate)</option>
+                  <option value="light">Terang Editorial (Clean Paper)</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-text-secondary">
+                Prompt Visual Tambahan (opsional)
+              </label>
+              <input
+                v-model="coverAiPrompt"
+                type="text"
+                placeholder="Misal: Ilustrasi minimal server cloud modern dengan cahaya hijau emerald"
+                class="h-8 w-full rounded border border-border bg-surface px-2.5 text-xs text-text-primary"
+              />
+            </div>
+          </div>
+
+          <div
+            v-if="coverAiFeedback"
+            role="status"
+            :class="[
+              'rounded-md border px-3 py-2 text-[11px] font-medium',
+              coverAiFeedback.kind === 'success'
+                ? 'border-[#86EFAC] bg-[#F0FDF4] text-[#166534] dark:border-[#166534] dark:bg-[#052E16] dark:text-[#86EFAC]'
+                : coverAiFeedback.kind === 'info'
+                  ? 'border-border bg-canvas text-text-primary'
+                  : 'border-[#FCA5A5] bg-danger-soft text-[#991B1B] dark:border-[#991B1B] dark:text-[#FCA5A5]',
+            ]"
+          >
+            {{ coverAiFeedback.text }}
           </div>
 
           <div

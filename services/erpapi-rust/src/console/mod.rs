@@ -1,3 +1,4 @@
+mod blog_covers;
 mod inspire;
 
 use laravel::schedule::{self, Schedule};

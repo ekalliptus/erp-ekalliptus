@@ -14,6 +14,8 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  FileText,
+  Image as ImageIcon,
   KeyRound,
   MessageSquare,
   Play,
@@ -30,14 +32,17 @@ import {
   erpApi,
   type AiFeatureConfigView,
   type AiProviderPresetView,
+  type AiRouterModelsResponse,
   type AiUsageLogRow,
+  type BlogAutofillDraft,
+  type BlogCoverArtDirection,
   type MeResponse,
   type PortfolioAutofillDraft,
 } from '../lib/api.ts';
 import { formatDateTimeId } from '../lib/format.ts';
 import { useCurrentMe } from '../lib/me.ts';
 
-type ActiveTab = 'consult' | 'portfolio_autofill' | 'logs';
+type ActiveTab = AiFeatureKey | 'logs';
 
 interface FeatureFormState {
   isEnabled: boolean;
@@ -94,13 +99,23 @@ const LOG_STATUS_META: Record<string, { label: string; tone: BadgeTone }> = {
 const TABS = [
   {
     id: 'consult' as const,
-    label: 'AI Konsultasi Web (ekalliptus.com)',
+    label: 'AI Konsultasi Web',
     icon: MessageSquare,
   },
   {
     id: 'portfolio_autofill' as const,
-    label: 'Auto-Fill Portofolio (ERP)',
+    label: 'Auto-Fill Portofolio',
     icon: SlidersHorizontal,
+  },
+  {
+    id: 'blog_autofill' as const,
+    label: 'Auto-Fill Blog',
+    icon: FileText,
+  },
+  {
+    id: 'blog_cover' as const,
+    label: 'AI Cover Blog',
+    icon: ImageIcon,
   },
   {
     id: 'logs' as const,
@@ -113,7 +128,44 @@ const LOG_FEATURE_FILTERS = [
   { id: 'all' as const, label: 'Semua Fitur' },
   { id: 'consult' as const, label: 'AI Konsultasi' },
   { id: 'portfolio_autofill' as const, label: 'Auto-Fill Portofolio' },
+  { id: 'blog_autofill' as const, label: 'Auto-Fill Blog' },
+  { id: 'blog_cover' as const, label: 'AI Cover Blog' },
 ];
+
+const FEATURE_LABELS: Record<AiFeatureKey, { tabTitle: string; tabDesc: string; logLabel: string; saveMsg: string; testTitle: string; testLabel: string }> = {
+  consult: {
+    tabTitle: 'Pengaturan Widget AI Konsultasi Publik',
+    tabDesc: 'Mengontrol API, model, prompt, dan tombol aktif/nonaktif untuk widget konsultasi di ekalliptus.com.',
+    logLabel: 'AI Konsultasi',
+    saveMsg: 'Konfigurasi AI Konsultasi ekalliptus.com berhasil disimpan.',
+    testTitle: 'Uji Koneksi & Balasan AI Konsultasi',
+    testLabel: 'Contoh Pesan Pengunjung',
+  },
+  portfolio_autofill: {
+    tabTitle: 'Pengaturan Auto-Generate Filled Form Portofolio',
+    tabDesc: 'Dipakai tombol Auto-Generate Isian Form saat Anda mengunggah atau mengedit project di menu Portofolio Web.',
+    logLabel: 'Auto-Fill Portofolio',
+    saveMsg: 'Konfigurasi Auto-Fill AI Portofolio berhasil disimpan.',
+    testTitle: 'Uji Generate Portofolio',
+    testLabel: 'Contoh Catatan Singkat Project',
+  },
+  blog_autofill: {
+    tabTitle: 'Pengaturan AI Auto-Fill Artikel & SEO Blog',
+    tabDesc: 'Dipakai menu Blog & Artikel untuk menyusun draf HTML artikel, slug, ringkasan, tag, dan metadata SEO otomatis.',
+    logLabel: 'Auto-Fill Blog',
+    saveMsg: 'Konfigurasi AI Auto-Fill Blog berhasil disimpan.',
+    testTitle: 'Uji Generate Artikel Blog',
+    testLabel: 'Contoh Topik / Brief Artikel',
+  },
+  blog_cover: {
+    tabTitle: 'Pengaturan AI Cover Generator Artikel Blog',
+    tabDesc: 'Membuat cover artikel otomatis via model image router atau Studio Cover AI saat menulis artikel baru maupun generate massal.',
+    logLabel: 'AI Cover Blog',
+    saveMsg: 'Konfigurasi AI Cover Blog berhasil disimpan.',
+    testTitle: 'Uji Arahan Visual Cover Blog',
+    testLabel: 'Contoh Judul Artikel Blog',
+  },
+};
 
 const props = defineProps<{
   me?: MeResponse;
@@ -134,15 +186,22 @@ const showKey = ref(false);
 
 const consultForm = ref<FeatureFormState | null>(null);
 const autofillForm = ref<FeatureFormState | null>(null);
+const blogAutofillForm = ref<FeatureFormState | null>(null);
+const blogCoverForm = ref<FeatureFormState | null>(null);
+
+const routerModels = ref<AiRouterModelsResponse | null>(null);
+const routerModelsError = ref<string | null>(null);
+const loadingRouterModels = ref(false);
 
 const saveNotice = ref<{ kind: 'success' | 'error'; text: string } | null>(null);
 
-const consultTestPrompt = ref(
-  'Halo, berapa kisaran harga pembuatan website company profile di Ekalliptus?',
-);
-const autofillTestPrompt = ref(
-  'Website + aplikasi kasir UMKM multi cabang dengan laporan keuangan harian, Laravel + Flutter, siap 7 hari kerja.',
-);
+const testPrompts = ref<Record<AiFeatureKey, string>>({
+  consult: 'Halo, berapa kisaran harga pembuatan website company profile di Ekalliptus?',
+  portfolio_autofill:
+    'Website + aplikasi kasir UMKM multi cabang dengan laporan keuangan harian, Laravel + Flutter, siap 7 hari kerja.',
+  blog_autofill: 'Strategi optimasi kecepatan website company profile dan SEO lokal untuk UMKM tahun 2026.',
+  blog_cover: 'Panduan Lengkap Keamanan Website Bisnis dan Proteksi SSL 2026',
+});
 
 const testResult = ref<{
   feature: AiFeatureKey;
@@ -151,7 +210,7 @@ const testResult = ref<{
   provider: string;
   model: string;
   reply?: string;
-  parsed_preview?: PortfolioAutofillDraft | null;
+  parsed_preview?: PortfolioAutofillDraft | BlogAutofillDraft | BlogCoverArtDirection | null;
   total_tokens?: number | null;
   error?: string;
 } | null>(null);
@@ -178,6 +237,12 @@ watch(
     if (data.configs.portfolio_autofill) {
       autofillForm.value = configToFormState(data.configs.portfolio_autofill);
     }
+    if (data.configs.blog_autofill) {
+      blogAutofillForm.value = configToFormState(data.configs.blog_autofill);
+    }
+    if (data.configs.blog_cover) {
+      blogCoverForm.value = configToFormState(data.configs.blog_cover);
+    }
   },
   { immediate: true },
 );
@@ -186,17 +251,15 @@ const updateMut = useMutation({
   mutationFn: erpApi.ai.updateConfig,
   onSuccess: async (res) => {
     await queryClient.invalidateQueries({ queryKey: ['ai', 'config'] });
-    if (res.config.feature_key === 'consult') {
-      consultForm.value = configToFormState(res.config);
-    } else {
-      autofillForm.value = configToFormState(res.config);
-    }
+    const nextState = configToFormState(res.config);
+    if (res.config.feature_key === 'consult') consultForm.value = nextState;
+    else if (res.config.feature_key === 'portfolio_autofill') autofillForm.value = nextState;
+    else if (res.config.feature_key === 'blog_autofill') blogAutofillForm.value = nextState;
+    else if (res.config.feature_key === 'blog_cover') blogCoverForm.value = nextState;
+
     saveNotice.value = {
       kind: 'success',
-      text:
-        res.config.feature_key === 'consult'
-          ? 'Konfigurasi AI Konsultasi ekalliptus.com berhasil disimpan.'
-          : 'Konfigurasi Auto-Fill AI Portofolio berhasil disimpan.',
+      text: FEATURE_LABELS[res.config.feature_key]?.saveMsg ?? 'Konfigurasi AI berhasil disimpan.',
     };
   },
   onError: (err) => {
@@ -239,19 +302,25 @@ const presets = computed(
 const consultSaved = computed(() => configQuery.data.value?.configs.consult ?? null);
 const autofillSaved = computed(() => configQuery.data.value?.configs.portfolio_autofill ?? null);
 
-const isConsultTab = computed(() => activeTab.value === 'consult');
-const currentForm = computed(() => (isConsultTab.value ? consultForm.value : autofillForm.value));
-const savedRow = computed(() => (isConsultTab.value ? consultSaved.value : autofillSaved.value));
 const currentFeatureKey = computed<AiFeatureKey>(() =>
-  isConsultTab.value ? 'consult' : 'portfolio_autofill',
+  activeTab.value === 'logs' ? 'consult' : activeTab.value,
 );
+const isConsultTab = computed(() => currentFeatureKey.value === 'consult');
+
+const currentForm = computed(() => {
+  if (currentFeatureKey.value === 'consult') return consultForm.value;
+  if (currentFeatureKey.value === 'portfolio_autofill') return autofillForm.value;
+  if (currentFeatureKey.value === 'blog_autofill') return blogAutofillForm.value;
+  return blogCoverForm.value;
+});
+
+const savedRow = computed(() => configQuery.data.value?.configs[currentFeatureKey.value] ?? null);
+
 const currentPreset = computed<AiProviderPresetView | undefined>(() =>
   currentForm.value ? presets.value[currentForm.value.provider] : undefined,
 );
 const inheritsConsultKey = computed(
-  () =>
-    currentFeatureKey.value === 'portfolio_autofill' &&
-    Boolean(currentForm.value?.useSharedKey),
+  () => currentFeatureKey.value !== 'consult' && Boolean(currentForm.value?.useSharedKey),
 );
 
 const effectiveProvider = computed<AiProvider | null>(() => {
@@ -293,13 +362,9 @@ const logsErrorMessage = computed(() =>
 );
 
 const activeTestPrompt = computed({
-  get: () => (isConsultTab.value ? consultTestPrompt.value : autofillTestPrompt.value),
+  get: () => testPrompts.value[currentFeatureKey.value],
   set: (value: string) => {
-    if (isConsultTab.value) {
-      consultTestPrompt.value = value;
-    } else {
-      autofillTestPrompt.value = value;
-    }
+    testPrompts.value[currentFeatureKey.value] = value;
   },
 });
 
@@ -335,7 +400,7 @@ const logColumns: Array<ColumnDef<AiUsageLogRow, any>> = [
       h(
         'span',
         { class: 'font-medium text-text-primary' },
-        row.original.feature_key === 'consult' ? 'AI Konsultasi' : 'Auto-Fill Portofolio',
+        FEATURE_LABELS[row.original.feature_key]?.logLabel ?? row.original.feature_key,
       ),
   },
   {
@@ -379,12 +444,27 @@ const logColumns: Array<ColumnDef<AiUsageLogRow, any>> = [
 
 function patchCurrent(patch: Partial<FeatureFormState>): void {
   saveNotice.value = null;
-  if (isConsultTab.value) {
-    if (consultForm.value) {
-      consultForm.value = { ...consultForm.value, ...patch };
-    }
-  } else if (autofillForm.value) {
+  const fk = currentFeatureKey.value;
+  if (fk === 'consult' && consultForm.value) {
+    consultForm.value = { ...consultForm.value, ...patch };
+  } else if (fk === 'portfolio_autofill' && autofillForm.value) {
     autofillForm.value = { ...autofillForm.value, ...patch };
+  } else if (fk === 'blog_autofill' && blogAutofillForm.value) {
+    blogAutofillForm.value = { ...blogAutofillForm.value, ...patch };
+  } else if (fk === 'blog_cover' && blogCoverForm.value) {
+    blogCoverForm.value = { ...blogCoverForm.value, ...patch };
+  }
+}
+
+async function fetchRouterModelCatalog(): Promise<void> {
+  routerModelsError.value = null;
+  loadingRouterModels.value = true;
+  try {
+    routerModels.value = await erpApi.ai.models(currentFeatureKey.value);
+  } catch (err) {
+    routerModelsError.value = (err as Error).message;
+  } finally {
+    loadingRouterModels.value = false;
   }
 }
 
@@ -428,11 +508,10 @@ function handleSaveConfig(): void {
     api_key:
       form.clearApiKey || !form.apiKeyInput.trim() ? undefined : form.apiKeyInput.trim(),
     clear_api_key: form.clearApiKey,
-    use_shared_key:
-      currentFeatureKey.value === 'portfolio_autofill' ? form.useSharedKey : false,
+    use_shared_key: currentFeatureKey.value !== 'consult' ? form.useSharedKey : false,
     system_prompt: form.systemPrompt.trim(),
     temperature: Number.isFinite(temp) ? Math.min(Math.max(temp, 0), 2) : 0.7,
-    max_tokens: Number.isFinite(maxTok) ? Math.min(Math.max(maxTok, 64), 4096) : 512,
+    max_tokens: Number.isFinite(maxTok) ? Math.min(Math.max(maxTok, 64), 8192) : 512,
     ...(currentFeatureKey.value === 'consult'
       ? {
           assistant_name: form.assistantName.trim() || 'eBot',
@@ -446,7 +525,13 @@ function handleSaveConfig(): void {
 }
 
 function handleTabKeyDown(e: KeyboardEvent, idx: number): void {
-  const order: ActiveTab[] = ['consult', 'portfolio_autofill', 'logs'];
+  const order: ActiveTab[] = [
+    'consult',
+    'portfolio_autofill',
+    'blog_autofill',
+    'blog_cover',
+    'logs',
+  ];
   if (e.key === 'ArrowRight') {
     e.preventDefault();
     activeTab.value = order[(idx + 1) % order.length];
@@ -592,18 +677,10 @@ function runTest(): void {
         <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
           <div class="space-y-1">
             <h3 class="font-display text-sm font-bold text-text-primary">
-              {{
-                isConsultTab
-                  ? 'Pengaturan Widget AI Konsultasi Publik'
-                  : 'Pengaturan Auto-Generate Filled Form Portofolio'
-              }}
+              {{ FEATURE_LABELS[currentFeatureKey].tabTitle }}
             </h3>
             <p class="text-xs text-text-secondary">
-              {{
-                isConsultTab
-                  ? 'Mengontrol API, model, prompt, dan tombol aktif/nonaktif untuk widget konsultasi di ekalliptus.com.'
-                  : 'Dipakai tombol Auto-Generate Isian Form saat Anda mengunggah atau mengedit project di menu Portofolio Web.'
-              }}
+              {{ FEATURE_LABELS[currentFeatureKey].tabDesc }}
             </p>
           </div>
 
@@ -855,18 +932,66 @@ function runTest(): void {
                 :for="`${baseId}-tokens`"
                 class="block text-xs font-semibold text-text-primary"
               >
-                Max Tokens (64 - 4096)
+                Max Tokens (64 - 8192)
               </label>
               <input
                 :id="`${baseId}-tokens`"
                 type="number"
                 :min="64"
-                :max="4096"
+                :max="8192"
                 :disabled="!canUpdate"
                 :value="currentForm.maxTokens"
                 class="h-11 w-full rounded-md border border-border bg-canvas px-3 text-xs text-text-primary tabular-nums focus:border-accent focus:outline-none"
                 @input="patchCurrent({ maxTokens: ($event.target as HTMLInputElement).value })"
               />
+            </div>
+          </div>
+
+          <!-- Cek Daftar Model dari Router Aktif -->
+          <div class="space-y-2 rounded-lg border border-border bg-canvas/60 p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-[11px] font-medium text-text-secondary">
+                Ambil daftar model langsung dari endpoint aktif (termasuk model gambar router):
+              </span>
+              <button
+                type="button"
+                :disabled="loadingRouterModels"
+                class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded border border-border-strong bg-surface px-2.5 text-[11px] font-semibold text-text-primary hover:bg-surface-subtle disabled:opacity-50"
+                @click="fetchRouterModelCatalog"
+              >
+                <RefreshCw
+                  :class="['h-3.5 w-3.5', loadingRouterModels ? 'animate-spin' : '']"
+                  aria-hidden="true"
+                />
+                <span>{{ loadingRouterModels ? 'Memuat...' : 'Cek Model Router' }}</span>
+              </button>
+            </div>
+            <p v-if="routerModelsError" class="text-[11px] text-[#991B1B] dark:text-[#FCA5A5]">
+              {{ routerModelsError }}
+            </p>
+            <div v-if="routerModels" class="space-y-1.5">
+              <p v-if="routerModels.image_models.length === 0" class="text-[11px] text-text-secondary">
+                Tidak ada model gambar khusus di router; AI Cover otomatis memakai Studio Cover berbasis model teks aktif.
+              </p>
+              <div class="flex flex-wrap gap-1.5">
+                <button
+                  v-for="m in routerModels.models.slice(0, 24)"
+                  :key="m.id"
+                  type="button"
+                  :disabled="!canUpdate"
+                  :class="[
+                    'min-h-[30px] cursor-pointer rounded border px-2 py-0.5 font-mono text-[11px] transition-colors',
+                    currentForm.model.trim() === m.id
+                      ? 'border-accent bg-accent-soft font-semibold text-[#115E59] dark:text-[#34D399]'
+                      : m.is_image_capable
+                        ? 'border-[#F59E0B]/50 bg-[#FEF3C7]/40 text-text-primary dark:bg-[#78350F]/30'
+                        : 'border-border bg-surface text-text-secondary hover:text-text-primary',
+                  ]"
+                  @click="patchCurrent({ model: m.id })"
+                >
+                  {{ m.is_image_capable ? '[IMG] ' : '' }}{{ m.id }}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1034,11 +1159,7 @@ function runTest(): void {
         <div class="space-y-1 border-b border-border pb-3">
           <h3 class="flex items-center gap-2 font-display text-sm font-bold text-text-primary">
             <Cpu class="h-4 w-4 text-accent" aria-hidden="true" />
-            <span>
-              {{
-                isConsultTab ? 'Uji Koneksi & Balasan AI Konsultasi' : 'Uji Generate Portofolio'
-              }}
-            </span>
+            <span>{{ FEATURE_LABELS[currentFeatureKey].testTitle }}</span>
           </h3>
           <p class="text-xs text-text-secondary">
             Simpan perubahan di sebelah kiri terlebih dahulu sebelum menguji agar backend memakai
@@ -1051,7 +1172,7 @@ function runTest(): void {
             :for="`${baseId}-test-prompt`"
             class="block text-xs font-semibold text-text-primary"
           >
-            {{ isConsultTab ? 'Contoh Pesan Pengunjung' : 'Contoh Catatan Singkat Project' }}
+            {{ FEATURE_LABELS[currentFeatureKey].testLabel }}
           </label>
           <textarea
             :id="`${baseId}-test-prompt`"
@@ -1097,15 +1218,31 @@ function runTest(): void {
           </p>
 
           <div v-if="testResult.parsed_preview" class="space-y-1.5 text-xs">
-            <p class="font-semibold text-text-primary">
-              {{ testResult.parsed_preview.title }}
-            </p>
-            <p class="text-text-secondary">{{ testResult.parsed_preview.tagline }}</p>
-            <p class="font-mono text-[11px] text-text-secondary tabular-nums">
-              Kategori: {{ testResult.parsed_preview.category }} | Harga:
-              {{ testResult.parsed_preview.price_type }}
-              {{ testResult.parsed_preview.price_amount ?? '' }}
-            </p>
+            <template v-if="'title' in testResult.parsed_preview">
+              <p class="font-semibold text-text-primary">
+                {{ testResult.parsed_preview.title }}
+              </p>
+              <p class="text-text-secondary">
+                {{
+                  'tagline' in testResult.parsed_preview
+                    ? testResult.parsed_preview.tagline
+                    : testResult.parsed_preview.description
+                }}
+              </p>
+              <p class="font-mono text-[11px] text-text-secondary tabular-nums">
+                Kategori: {{ testResult.parsed_preview.category }}
+              </p>
+            </template>
+            <template v-else>
+              <p class="font-semibold text-text-primary">
+                {{ testResult.parsed_preview.headline }}
+              </p>
+              <p class="text-text-secondary">{{ testResult.parsed_preview.subtitle }}</p>
+              <p class="font-mono text-[11px] text-text-secondary">
+                Motif: {{ testResult.parsed_preview.motif }} | Palette:
+                {{ testResult.parsed_preview.palette }}
+              </p>
+            </template>
           </div>
           <p
             v-else-if="testResult.reply"
@@ -1204,6 +1341,8 @@ function runTest(): void {
           { label: 'Semua Fitur', value: 'all' },
           { label: 'AI Konsultasi', value: 'consult' },
           { label: 'Auto-Fill Portofolio', value: 'portfolio_autofill' },
+          { label: 'Auto-Fill Blog', value: 'blog_autofill' },
+          { label: 'AI Cover Blog', value: 'blog_cover' },
         ]"
         @filter-change="(v) => (logFilter = v as 'all' | AiFeatureKey)"
       >

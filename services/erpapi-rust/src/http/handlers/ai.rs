@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::actions::ai_crypto::decrypt_api_key;
 use crate::actions::ai_provider::{resolve_endpoint_url, resolve_shared_model_id};
+use crate::actions::blog_ai::{DEFAULT_BLOG_AUTOFILL_SYSTEM_PROMPT, DEFAULT_BLOG_COVER_SYSTEM_PROMPT};
 
 pub(super) const DEFAULT_CONSULT_HANDOFF_PHRASES: [&str; 6] = [
     "chat admin",
@@ -31,7 +32,7 @@ pub(super) const DEFAULT_CONSULT_GREETING: &str = "Halo! Saya eBot, asisten kons
 pub(super) const DEFAULT_PORTFOLIO_SYSTEM_PROMPT: &str = "Kamu adalah penulis katalog produk digital studio Ekalliptus Digital. Tugasmu mengubah catatan singkat project menjadi isian form katalog portofolio yang jelas, spesifik, jujur, dan siap tayang di ekalliptus.com. Gunakan bahasa Indonesia profesional yang natural tanpa hiperbola pemasaran AI dan tanpa karakter em dash. Balas HANYA dalam satu objek JSON valid tanpa teks tambahan.";
 
 #[derive(Clone, Debug, db::FromRow)]
-pub(super) struct AiConfigRow {
+pub(crate) struct AiConfigRow {
     pub feature_key: String,
     pub is_enabled: bool,
     pub provider: String,
@@ -67,7 +68,7 @@ impl AiConfigRow {
     }
 }
 
-pub(super) struct EffectiveAiConfig {
+pub(crate) struct EffectiveAiConfig {
     pub config_row: AiConfigRow,
     pub provider: String,
     pub endpoint: Option<String>,
@@ -76,7 +77,7 @@ pub(super) struct EffectiveAiConfig {
     pub is_enabled: bool,
 }
 
-pub(super) struct AiUsageEntry<'a> {
+pub(crate) struct AiUsageEntry<'a> {
     pub feature_key: &'a str,
     pub provider: &'a str,
     pub model: &'a str,
@@ -90,11 +91,13 @@ pub(super) struct AiUsageEntry<'a> {
     pub source: &'a str,
 }
 
-/// Ensures default `consult` and `portfolio_autofill` rows exist in `ai_feature_configs` and returns all rows.
-pub(super) async fn ensure_ai_default_rows() -> laravel::Result<Vec<AiConfigRow>> {
+/// Ensures default AI feature rows exist in `ai_feature_configs` and returns all rows.
+pub(crate) async fn ensure_ai_default_rows() -> laravel::Result<Vec<AiConfigRow>> {
     let mut rows = select_all_configs().await?;
     let has_consult = rows.iter().any(|r| r.feature_key == "consult");
     let has_portfolio = rows.iter().any(|r| r.feature_key == "portfolio_autofill");
+    let has_blog_autofill = rows.iter().any(|r| r.feature_key == "blog_autofill");
+    let has_blog_cover = rows.iter().any(|r| r.feature_key == "blog_cover");
 
     if !has_consult {
         let now = laravel::now().timestamp();
@@ -133,7 +136,43 @@ pub(super) async fn ensure_ai_default_rows() -> laravel::Result<Vec<AiConfigRow>
         .await?;
     }
 
-    if !has_consult || !has_portfolio {
+    if !has_blog_autofill {
+        let now = laravel::now().timestamp();
+        let empty = json!([]);
+        db::query!(
+            "INSERT INTO ai_feature_configs (
+                feature_key, is_enabled, provider, model, use_shared_key, system_prompt,
+                temperature, max_tokens, assistant_name, greeting_message,
+                handoff_phrases, fallback_messages, extra_instructions, updated_at
+             ) VALUES (
+                'blog_autofill', true, 'zai', 'glm-4.5-air', true, {DEFAULT_BLOG_AUTOFILL_SYSTEM_PROMPT},
+                0.5::real, 4096, 'eBot', '',
+                {empty}, {empty}, '', {now}
+             ) ON CONFLICT (feature_key) DO NOTHING"
+        )
+        .insert()
+        .await?;
+    }
+
+    if !has_blog_cover {
+        let now = laravel::now().timestamp();
+        let empty = json!([]);
+        db::query!(
+            "INSERT INTO ai_feature_configs (
+                feature_key, is_enabled, provider, model, use_shared_key, system_prompt,
+                temperature, max_tokens, assistant_name, greeting_message,
+                handoff_phrases, fallback_messages, extra_instructions, updated_at
+             ) VALUES (
+                'blog_cover', true, 'zai', 'glm-4.5-air', true, {DEFAULT_BLOG_COVER_SYSTEM_PROMPT},
+                0.6::real, 1200, 'eBot', '',
+                {empty}, {empty}, '', {now}
+             ) ON CONFLICT (feature_key) DO NOTHING"
+        )
+        .insert()
+        .await?;
+    }
+
+    if !has_consult || !has_portfolio || !has_blog_autofill || !has_blog_cover {
         rows = select_all_configs().await?;
     }
     Ok(rows)
@@ -186,13 +225,13 @@ pub(super) fn serialize_safe_config(row: &AiConfigRow) -> Value {
 }
 
 /// Resolves effective provider, endpoint, model, and decrypted API key (handling `use_shared_key`).
-pub(super) fn resolve_effective_execution_config(
+pub(crate) fn resolve_effective_execution_config(
     by_key: &HashMap<String, AiConfigRow>,
     feature_key: &str,
 ) -> Option<EffectiveAiConfig> {
     let target = by_key.get(feature_key)?;
     let consult_row = by_key.get("consult");
-    let share_from_consult = feature_key == "portfolio_autofill" && target.use_shared_key && consult_row.is_some();
+    let share_from_consult = feature_key != "consult" && target.use_shared_key && consult_row.is_some();
     let effective_source = if share_from_consult {
         consult_row.expect("checked")
     } else {
@@ -223,7 +262,7 @@ pub(super) fn resolve_effective_execution_config(
 }
 
 /// Inserts an `ai_usage_logs` row on a best-effort basis, matching Node error handling.
-pub(super) async fn record_ai_usage(entry: AiUsageEntry<'_>) {
+pub(crate) async fn record_ai_usage(entry: AiUsageEntry<'_>) {
     let now = laravel::now().timestamp();
     let latency_ms = entry.latency_ms.clamp(0, i32::MAX as i64) as i32;
     let prompt_tokens = entry.prompt_tokens.map(|v| v.clamp(0, i32::MAX as i64) as i32);

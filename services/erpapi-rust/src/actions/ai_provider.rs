@@ -1,15 +1,18 @@
 use std::collections::HashSet;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use laravel::http::client::{self, Error as ClientError, reqwest::redirect::Policy};
 use laravel::time::ToSpan;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::actions::web_fetch::{
-    ParsedUrl, WebpageContext, is_blocked_internal_hostname, is_ip_literal, is_safe_https_url, slugify_portfolio_title,
+    CaptureVariantResult, ParsedUrl, SafeRasterMime, WebpageContext, detect_safe_raster_mime, fetch_safe_remote_image,
+    is_blocked_internal_hostname, is_ip_literal, is_safe_https_url, slugify_portfolio_title,
 };
 
-pub const AI_FEATURE_KEYS: [&str; 2] = ["consult", "portfolio_autofill"];
+pub const AI_FEATURE_KEYS: [&str; 4] = ["consult", "portfolio_autofill", "blog_autofill", "blog_cover"];
 pub const AI_PROVIDERS: [&str; 6] = ["zai", "gemini", "openai", "openrouter", "groq", "custom"];
 
 pub const PORTFOLIO_CATEGORIES: [&str; 9] = [
@@ -201,6 +204,447 @@ pub fn resolve_endpoint_url(provider: &str, custom_endpoint: Option<&str>) -> Op
     preset_endpoint(provider).map(str::to_owned)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AiRouterModelInfo {
+    pub id: String,
+    pub is_image_capable: bool,
+}
+
+pub enum AiImageGenerationResult {
+    Ok {
+        bytes: Vec<u8>,
+        mime: SafeRasterMime,
+        latency_ms: i64,
+        method: &'static str,
+    },
+    Err {
+        error: String,
+        status_code: u16,
+        latency_ms: i64,
+        unsupported_endpoint: bool,
+    },
+}
+
+/// Checks heuristics on model ID to spot native image generation / multimodal image models.
+pub fn is_image_capable_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const HINTS: [&str; 17] = [
+        "image",
+        "imagen",
+        "dall-e",
+        "flux",
+        "cogview",
+        "sdxl",
+        "stable-diffusion",
+        "recraft",
+        "ideogram",
+        "midjourney",
+        "gpt-image",
+        "nano-banana",
+        "seedream",
+        "qwen-image",
+        "wanx",
+        "kolors",
+        "auraflow",
+    ];
+    HINTS.iter().any(|hint| lower.contains(hint))
+}
+
+fn derive_openai_subpath_url(provider: &str, custom_endpoint: Option<&str>, suffix: &str) -> Option<String> {
+    let chat_url = resolve_endpoint_url(provider, custom_endpoint)?;
+    let parsed = ParsedUrl::parse(&chat_url)?;
+    let mut base_path = parsed.path.trim_end_matches('/').to_owned();
+    for tail in ["/chat/completions", "/completions", "/responses"] {
+        if base_path.to_ascii_lowercase().ends_with(tail) {
+            base_path.truncate(base_path.len() - tail.len());
+            break;
+        }
+    }
+    let clean_suffix = suffix.trim_start_matches('/');
+    let query = parsed
+        .query
+        .as_deref()
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    if base_path.is_empty() {
+        Some(format!("{}/{clean_suffix}{query}", parsed.origin()))
+    } else {
+        Some(format!("{}{base_path}/{clean_suffix}{query}", parsed.origin()))
+    }
+}
+
+pub fn resolve_models_endpoint_url(provider: &str, custom_endpoint: Option<&str>) -> Option<String> {
+    derive_openai_subpath_url(provider, custom_endpoint, "models")
+}
+
+pub fn resolve_images_endpoint_url(provider: &str, custom_endpoint: Option<&str>) -> Option<String> {
+    derive_openai_subpath_url(provider, custom_endpoint, "images/generations")
+}
+
+/// Fetches available model IDs from an OpenAI-compatible `/models` endpoint without redirects.
+pub async fn fetch_ai_router_models(
+    provider: &str,
+    models_endpoint: &str,
+    api_key: &str,
+) -> Result<Vec<AiRouterModelInfo>, (u16, String)> {
+    if !is_safe_ai_endpoint_url(Some(models_endpoint)) {
+        return Err((400, "Endpoint models AI harus berupa domain HTTPS publik.".to_owned()));
+    }
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err((422, "API key AI belum dikonfigurasi.".to_owned()));
+    }
+
+    let mut req = client::get(models_endpoint)
+        .timeout(15.seconds())
+        .header("accept", "application/json")
+        .header("authorization", format!("Bearer {key}"))
+        .configure_transport(|transport| transport.redirect(Policy::none()));
+
+    if provider == "openrouter" || models_endpoint.to_ascii_lowercase().contains("openrouter.ai") {
+        req = req
+            .header("http-referer", "https://ekalliptus.com")
+            .header("x-title", "Ekalliptus Digital");
+    }
+
+    let response = req.await.map_err(|err| (502, err.to_string()))?;
+    if !response.successful() {
+        let status = response.status().as_u16();
+        let snippet: String = response.text().chars().take(180).collect();
+        return Err((
+            if status >= 400 { status } else { 502 },
+            if snippet.is_empty() {
+                format!("Endpoint models mengembalikan HTTP {status}")
+            } else {
+                format!("Endpoint models mengembalikan HTTP {status}: {snippet}")
+            },
+        ));
+    }
+
+    let payload: Value = response.json().unwrap_or(Value::Null);
+    let raw_list = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| payload.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for item in raw_list {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if seen.insert(id.to_owned()) {
+            models.push(AiRouterModelInfo {
+                id: id.to_owned(),
+                is_image_capable: is_image_capable_model(id),
+            });
+        }
+    }
+    models.sort_by(|a, b| {
+        b.is_image_capable
+            .cmp(&a.is_image_capable)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(models)
+}
+
+fn decode_image_payload_str(raw: &str) -> Option<(Vec<u8>, SafeRasterMime)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let b64_part = if trimmed.starts_with("data:image/") {
+        trimmed.split_once(";base64,")?.1.trim()
+    } else {
+        trimmed
+    };
+    let clean_b64: String = b64_part.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean_b64.is_empty() {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(clean_b64).ok()?;
+    let mime = detect_safe_raster_mime(&bytes)?;
+    Some((bytes, mime))
+}
+
+async fn resolve_generated_image_url_or_b64(raw: &str) -> Result<(Vec<u8>, SafeRasterMime), String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("data:image/") {
+        return decode_image_payload_str(trimmed)
+            .ok_or_else(|| "Data base64 gambar dari AI tidak valid atau < 4KB.".to_owned());
+    }
+    if is_safe_https_url(trimmed) {
+        return match fetch_safe_remote_image(trimmed).await {
+            CaptureVariantResult::Ok { bytes, mime, .. } => Ok((bytes, mime)),
+            CaptureVariantResult::Err { reason } => Err(reason),
+        };
+    }
+    decode_image_payload_str(trimmed).ok_or_else(|| "Format respons gambar dari AI tidak dikenali.".to_owned())
+}
+
+pub(crate) fn extract_image_candidate_from_chat_json(payload: &Value) -> Option<String> {
+    let message = payload
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))?;
+
+    if let Some(images) = message.get("images").and_then(Value::as_array) {
+        for item in images {
+            if let Some(u) = item
+                .get("image_url")
+                .and_then(|iu| iu.get("url"))
+                .and_then(Value::as_str)
+                .or_else(|| item.get("url").and_then(Value::as_str))
+                .or_else(|| item.get("b64_json").and_then(Value::as_str))
+            {
+                return Some(u.trim().to_owned());
+            }
+        }
+    }
+
+    if let Some(parts) = message.get("content").and_then(Value::as_array) {
+        for part in parts {
+            if let Some(u) = part
+                .get("image_url")
+                .and_then(|iu| iu.get("url"))
+                .and_then(Value::as_str)
+                .or_else(|| part.get("b64_json").and_then(Value::as_str))
+                .or_else(|| part.get("data").and_then(Value::as_str))
+            {
+                return Some(u.trim().to_owned());
+            }
+        }
+    }
+
+    if let Some(text) = message.get("content").and_then(Value::as_str) {
+        if let Some(idx) = text.find("data:image/") {
+            let tail = &text[idx..];
+            let end = tail
+                .find(|c: char| c.is_whitespace() || c == ')' || c == '"' || c == '\'')
+                .unwrap_or(tail.len());
+            return Some(tail[..end].to_owned());
+        }
+        if let Some(idx) = text.find("https://") {
+            let tail = &text[idx..];
+            let end = tail
+                .find(|c: char| c.is_whitespace() || c == ')' || c == '"' || c == '\'')
+                .unwrap_or(tail.len());
+            let candidate = &tail[..end];
+            if is_safe_https_url(candidate) {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+async fn send_image_generation_post(
+    provider: &str,
+    endpoint: &str,
+    api_key: &str,
+    body: Value,
+) -> Result<Value, (u16, String)> {
+    let mut req = client::post(endpoint)
+        .timeout(75.seconds())
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {api_key}"))
+        .configure_transport(|transport| transport.redirect(Policy::none()));
+
+    if provider == "openrouter" || endpoint.to_ascii_lowercase().contains("openrouter.ai") {
+        req = req
+            .header("http-referer", "https://ekalliptus.com")
+            .header("x-title", "Ekalliptus Digital");
+    }
+
+    let response = req.json(body).await.map_err(|err| (502, err.to_string()))?;
+    if !response.successful() {
+        let status = response.status().as_u16();
+        let snippet: String = response.text().chars().take(200).collect();
+        return Err((
+            status,
+            if snippet.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {snippet}")
+            },
+        ));
+    }
+    Ok(response.json().unwrap_or(Value::Null))
+}
+
+/// Calls an OpenAI-compatible image endpoint (`/images/generations` or multimodal `/chat/completions`) without redirects.
+pub async fn call_ai_image_generation(
+    provider: &str,
+    custom_endpoint: Option<&str>,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    size: &str,
+) -> AiImageGenerationResult {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return AiImageGenerationResult::Err {
+            error: "API key AI belum dikonfigurasi.".to_owned(),
+            status_code: 422,
+            latency_ms: 0,
+            unsupported_endpoint: false,
+        };
+    }
+
+    let Some(images_endpoint) = resolve_images_endpoint_url(provider, custom_endpoint) else {
+        return AiImageGenerationResult::Err {
+            error: "Endpoint AI tidak valid untuk generasi gambar.".to_owned(),
+            status_code: 400,
+            latency_ms: 0,
+            unsupported_endpoint: false,
+        };
+    };
+    let chat_endpoint = resolve_endpoint_url(provider, custom_endpoint);
+    let started_ms = laravel::now().timestamp().as_millisecond();
+
+    let mut attempt = send_image_generation_post(
+        provider,
+        &images_endpoint,
+        key,
+        json!({
+            "model": model,
+            "prompt": prompt,
+            "n": 1,
+            "size": size,
+            "response_format": "b64_json",
+        }),
+    )
+    .await;
+
+    if let Err((status, ref msg)) = attempt
+        && status == 400
+        && (msg.contains("response_format") || msg.contains("size"))
+    {
+        attempt = send_image_generation_post(
+            provider,
+            &images_endpoint,
+            key,
+            json!({
+                "model": model,
+                "prompt": prompt,
+            }),
+        )
+        .await;
+    }
+
+    match attempt {
+        Ok(payload) => {
+            let first = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first());
+            if let Some(b64) = first.and_then(|d| d.get("b64_json")).and_then(Value::as_str) {
+                match decode_image_payload_str(b64) {
+                    Some((bytes, mime)) => {
+                        let latency_ms = (laravel::now().timestamp().as_millisecond() - started_ms).max(0);
+                        return AiImageGenerationResult::Ok {
+                            bytes,
+                            mime,
+                            latency_ms,
+                            method: "images_generations_b64",
+                        };
+                    }
+                    None => {
+                        let latency_ms = (laravel::now().timestamp().as_millisecond() - started_ms).max(0);
+                        return AiImageGenerationResult::Err {
+                            error: "Output b64_json gambar AI tidak valid atau kurang dari 4KB.".to_owned(),
+                            status_code: 502,
+                            latency_ms,
+                            unsupported_endpoint: false,
+                        };
+                    }
+                }
+            }
+            if let Some(url) = first.and_then(|d| d.get("url")).and_then(Value::as_str) {
+                match resolve_generated_image_url_or_b64(url).await {
+                    Ok((bytes, mime)) => {
+                        let latency_ms = (laravel::now().timestamp().as_millisecond() - started_ms).max(0);
+                        return AiImageGenerationResult::Ok {
+                            bytes,
+                            mime,
+                            latency_ms,
+                            method: "images_generations_url",
+                        };
+                    }
+                    Err(reason) => {
+                        let latency_ms = (laravel::now().timestamp().as_millisecond() - started_ms).max(0);
+                        return AiImageGenerationResult::Err {
+                            error: reason,
+                            status_code: 502,
+                            latency_ms,
+                            unsupported_endpoint: false,
+                        };
+                    }
+                }
+            }
+        }
+        Err((status, msg)) => {
+            let unsupported = matches!(status, 404 | 405 | 501);
+            let try_chat_modalities = (unsupported || is_image_capable_model(model)) && chat_endpoint.is_some();
+            if try_chat_modalities && let Some(ref chat_url) = chat_endpoint {
+                let chat_attempt = send_image_generation_post(
+                    provider,
+                    chat_url,
+                    key,
+                    json!({
+                        "model": model,
+                        "messages": [{ "role": "user", "content": prompt }],
+                        "modalities": ["image", "text"],
+                        "stream": false,
+                    }),
+                )
+                .await;
+
+                if let Ok(chat_payload) = chat_attempt
+                    && let Some(candidate) = extract_image_candidate_from_chat_json(&chat_payload)
+                    && let Ok((bytes, mime)) = resolve_generated_image_url_or_b64(&candidate).await
+                {
+                    let latency_ms = (laravel::now().timestamp().as_millisecond() - started_ms).max(0);
+                    return AiImageGenerationResult::Ok {
+                        bytes,
+                        mime,
+                        latency_ms,
+                        method: "chat_modalities",
+                    };
+                }
+            }
+
+            let latency_ms = (laravel::now().timestamp().as_millisecond() - started_ms).max(0);
+            return AiImageGenerationResult::Err {
+                error: msg,
+                status_code: if status >= 400 { status } else { 502 },
+                latency_ms,
+                unsupported_endpoint: unsupported,
+            };
+        }
+    }
+
+    let latency_ms = (laravel::now().timestamp().as_millisecond() - started_ms).max(0);
+    AiImageGenerationResult::Err {
+        error: "Provider AI tidak mengembalikan data gambar yang dikenali.".to_owned(),
+        status_code: 502,
+        latency_ms,
+        unsupported_endpoint: true,
+    }
+}
+
 /// Inherits provider prefix from `consult_model` when `portfolio_autofill` shares the `consult` key across providers.
 pub fn resolve_shared_model_id(
     share_from_consult: bool,
@@ -211,6 +655,10 @@ pub fn resolve_shared_model_id(
 ) -> String {
     let target_model = raw_target_model.trim();
     let consult_model = consult_model.trim();
+
+    if is_image_capable_model(target_model) {
+        return target_model.to_owned();
+    }
 
     if share_from_consult && !consult_model.is_empty() {
         if target_model.is_empty() {
@@ -523,7 +971,7 @@ pub fn build_portfolio_autofill_messages(
     ]
 }
 
-fn clean_no_em_dash(raw: &str) -> String {
+pub(crate) fn clean_no_em_dash(raw: &str) -> String {
     let replaced = raw.replace('\u{2014}', ", ");
     let mut out = String::with_capacity(replaced.len());
     for ch in replaced.chars() {
@@ -538,7 +986,7 @@ fn clean_no_em_dash(raw: &str) -> String {
 }
 
 /// Removes `<think>` blocks from reasoning models cleanly.
-fn strip_think_blocks(raw: &str) -> String {
+pub(crate) fn strip_think_blocks(raw: &str) -> String {
     let mut current = raw.to_owned();
     loop {
         let lower = current.to_ascii_lowercase();
@@ -555,7 +1003,7 @@ fn strip_think_blocks(raw: &str) -> String {
     }
 }
 
-fn strip_markdown_fence(raw: &str) -> &str {
+pub(crate) fn strip_markdown_fence(raw: &str) -> &str {
     let mut s = raw.trim();
     if let Some(after_ticks) = s.strip_prefix("```") {
         let lower_after = after_ticks.to_ascii_lowercase();
@@ -571,7 +1019,7 @@ fn strip_markdown_fence(raw: &str) -> &str {
     s.trim()
 }
 
-fn extract_balanced_json_objects(text: &str) -> Vec<&str> {
+pub(crate) fn extract_balanced_json_objects(text: &str) -> Vec<&str> {
     let mut candidates = Vec::new();
     let mut depth = 0usize;
     let mut start: Option<usize> = None;
@@ -654,7 +1102,7 @@ fn strip_trailing_commas(raw: &str) -> String {
     out
 }
 
-fn try_parse_json_object(raw: &str) -> Option<serde_json::Map<String, Value>> {
+pub(crate) fn try_parse_json_object(raw: &str) -> Option<serde_json::Map<String, Value>> {
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
         return Some(map);
     }
@@ -893,5 +1341,44 @@ mod tests {
 
         assert!(parse_portfolio_autofill_json("bukan json", None).is_err());
         assert!(parse_portfolio_autofill_json(r#"{"title":"terpotong""#, None).is_err());
+    }
+
+    #[test]
+    fn derives_models_images_endpoints_and_detects_image_models() {
+        assert_eq!(
+            resolve_models_endpoint_url("custom", Some("https://router.ekalliptus.com/v1")).as_deref(),
+            Some("https://router.ekalliptus.com/v1/models")
+        );
+        assert_eq!(
+            resolve_images_endpoint_url("custom", Some("https://router.ekalliptus.com/v1")).as_deref(),
+            Some("https://router.ekalliptus.com/v1/images/generations")
+        );
+        assert_eq!(
+            resolve_images_endpoint_url("openai", None).as_deref(),
+            Some("https://api.openai.com/v1/images/generations")
+        );
+        assert_eq!(
+            resolve_models_endpoint_url("gemini", None).as_deref(),
+            Some("https://generativelanguage.googleapis.com/v1beta/openai/models")
+        );
+
+        assert!(is_image_capable_model("black-forest-labs/flux-1-schnell"));
+        assert!(is_image_capable_model("gemini-2.5-flash-image"));
+        assert!(is_image_capable_model("gpt-image-1"));
+        assert!(!is_image_capable_model("glm/glm-5.3-flash"));
+
+        let chat_payload = json!({
+            "choices": [{
+                "message": {
+                    "images": [{
+                        "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_image_candidate_from_chat_json(&chat_payload).as_deref(),
+            Some("data:image/png;base64,iVBORw0KGgo=")
+        );
     }
 }

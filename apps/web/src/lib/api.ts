@@ -970,6 +970,8 @@ export interface AiConfigResponse {
   configs: {
     consult: AiFeatureConfigView | null;
     portfolio_autofill: AiFeatureConfigView | null;
+    blog_autofill: AiFeatureConfigView | null;
+    blog_cover: AiFeatureConfigView | null;
   };
 }
 
@@ -1003,7 +1005,7 @@ export interface AiTestResponse {
     total_tokens: number | null;
   };
   reply?: string;
-  parsed_preview?: PortfolioAutofillDraft | null;
+  parsed_preview?: PortfolioAutofillDraft | BlogAutofillDraft | BlogCoverArtDirection | null;
   error?: string;
 }
 
@@ -1070,6 +1072,93 @@ export interface PortfolioAutofillResponse {
     total_tokens: number | null;
     source_url_fetched?: string | null;
   };
+}
+
+export interface AiRouterModelInfo {
+  id: string;
+  is_image_capable: boolean;
+}
+
+export interface AiRouterModelsResponse {
+  ok: true;
+  provider: string;
+  models: AiRouterModelInfo[];
+  image_models: string[];
+}
+
+export interface BlogAutofillRequest {
+  brief?: string;
+  title?: string;
+  category?: string;
+  keywords_hint?: string;
+  tone?: string;
+  language?: 'id' | 'en';
+}
+
+export interface BlogAutofillDraft {
+  title: string;
+  slug: string;
+  category: string;
+  description: string;
+  body_html: string;
+  tags: string[];
+  image_alt: string;
+  seo_meta_title: string;
+  seo_meta_description: string;
+  cover_prompt: string;
+}
+
+export interface BlogAutofillResponse {
+  ok: true;
+  draft: BlogAutofillDraft;
+  meta: {
+    provider: string;
+    model: string;
+    latency_ms: number;
+    total_tokens: number | null;
+  };
+}
+
+export interface BlogCoverArtDirection {
+  eyebrow: string;
+  headline: string;
+  subtitle: string;
+  motif: string;
+  palette: string;
+  accent_chips: string[];
+  metric_badge: string;
+  image_alt: string;
+  image_prompt: string;
+}
+
+export interface BlogCoverRequest {
+  post_id?: string;
+  title?: string;
+  slug?: string;
+  category?: string;
+  description?: string;
+  tags?: string[];
+  custom_prompt?: string;
+  style?: string;
+  theme?: 'dark' | 'light';
+  mode?: 'auto' | 'raster' | 'studio';
+  model_override?: string;
+  apply_to_post?: boolean;
+}
+
+export interface BlogCoverResponse {
+  ok: true;
+  mode: 'raster_ai' | 'ai_studio';
+  provider: string;
+  model: string;
+  latency_ms: number;
+  used_prompt: string;
+  image_alt: string;
+  art_direction: BlogCoverArtDirection;
+  image_key: string | null;
+  image_preview_url: string | null;
+  svg: string | null;
+  raster_notice: string | null;
 }
 
 export interface PrintInkLevel {
@@ -1719,6 +1808,20 @@ export const erpApi = {
     },
     portfolioAutofill: (body: PortfolioAutofillRequest) =>
       apiFetch<PortfolioAutofillResponse>('/api/ai/portfolio-autofill', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    models: (feature?: AiFeatureKey) =>
+      apiFetch<AiRouterModelsResponse>(
+        `/api/ai/models${feature ? `?feature=${encodeURIComponent(feature)}` : ''}`,
+      ),
+    blogAutofill: (body: BlogAutofillRequest) =>
+      apiFetch<BlogAutofillResponse>('/api/ai/blog-autofill', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    blogCover: (body: BlogCoverRequest) =>
+      apiFetch<BlogCoverResponse>('/api/ai/blog-cover', {
         method: 'POST',
         body: JSON.stringify(body),
       }),

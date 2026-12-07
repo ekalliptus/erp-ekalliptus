@@ -14,6 +14,7 @@ pub mod attendance_records;
 pub mod auth_onboarding;
 mod blog;
 pub mod blog_admin;
+pub mod blog_ai;
 pub mod blog_public;
 mod face;
 pub mod finance_accounts;

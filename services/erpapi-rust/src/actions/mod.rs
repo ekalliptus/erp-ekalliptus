@@ -1,5 +1,6 @@
 pub mod ai_crypto;
 pub mod ai_provider;
+pub mod blog_ai;
 pub mod finance;
 pub mod finance_pdf;
 pub mod notifications;

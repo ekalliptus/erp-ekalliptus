@@ -18,6 +18,10 @@ use crate::actions::ai_provider::{
     PortfolioAutofillPromptInput, ai_provider_presets_json, build_portfolio_autofill_messages, call_ai_chat_completion,
     is_safe_ai_endpoint_url, parse_portfolio_autofill_json,
 };
+use crate::actions::blog_ai::{
+    BlogAutofillPromptInput, BlogCoverDirectionPromptInput, build_blog_autofill_messages,
+    build_blog_cover_direction_messages, parse_blog_autofill_json, parse_blog_cover_direction_json,
+};
 use crate::actions::rate_limit::check_rate_limit;
 use crate::actions::web_fetch::{extract_public_url_from_text, fetch_public_webpage_context, is_safe_https_url};
 use crate::http::guards::AuthenticatedEmployee;
@@ -32,6 +36,8 @@ pub async fn config_index() -> laravel::Result<Json<Value>> {
         "configs": {
             "consult": by_key.get("consult").map(serialize_safe_config),
             "portfolio_autofill": by_key.get("portfolio_autofill").map(serialize_safe_config),
+            "blog_autofill": by_key.get("blog_autofill").map(serialize_safe_config),
+            "blog_cover": by_key.get("blog_cover").map(serialize_safe_config),
         }
     })))
 }
@@ -71,7 +77,7 @@ pub async fn config_update(
     }
 
     let consult_row = rows.iter().find(|r| r.feature_key == "consult");
-    let use_shared_key = input.feature_key == "portfolio_autofill" && input.use_shared_key;
+    let use_shared_key = input.feature_key != "consult" && input.use_shared_key;
     let effective_provider = match consult_row {
         Some(consult) if use_shared_key => consult.provider.as_str(),
         _ => input.provider.as_str(),
@@ -243,6 +249,32 @@ pub async fn test_connection(
             &eff.config_row.system_prompt,
             Some(&eff.config_row.extra_instructions),
         )
+    } else if feature_key == "blog_autofill" {
+        build_blog_autofill_messages(
+            &BlogAutofillPromptInput {
+                brief: &prompt,
+                title: "",
+                category: None,
+                keywords_hint: "",
+                tone: "",
+                language: "id",
+            },
+            &eff.config_row.system_prompt,
+            Some(&eff.config_row.extra_instructions),
+        )
+    } else if feature_key == "blog_cover" {
+        build_blog_cover_direction_messages(
+            &BlogCoverDirectionPromptInput {
+                title: &prompt,
+                category: "Web Development",
+                description: "",
+                tags: &[],
+                custom_prompt: None,
+                style: None,
+            },
+            &eff.config_row.system_prompt,
+            Some(&eff.config_row.extra_instructions),
+        )
     } else {
         let sys_content = if eff.config_row.system_prompt.is_empty() {
             DEFAULT_CONSULT_SYSTEM_PROMPT.to_owned()
@@ -262,10 +294,11 @@ pub async fn test_connection(
     };
 
     let temperature = eff.config_row.temperature();
-    let initial_max_tokens = if feature_key == "portfolio_autofill" {
-        eff.config_row.max_tokens.clamp(2048, 4096)
-    } else {
-        eff.config_row.max_tokens
+    let initial_max_tokens = match feature_key.as_str() {
+        "portfolio_autofill" => eff.config_row.max_tokens.clamp(2048, 8192),
+        "blog_autofill" => eff.config_row.max_tokens.clamp(3000, 8192),
+        "blog_cover" => eff.config_row.max_tokens.clamp(900, 4096),
+        _ => eff.config_row.max_tokens,
     };
 
     let mut completion = call_ai_chat_completion(AiChatCompletionRequest {
@@ -286,32 +319,40 @@ pub async fn test_connection(
         ref finish_reason,
         ..
     } = completion
-        && feature_key == "portfolio_autofill"
     {
-        match parse_portfolio_autofill_json(content, None) {
-            Ok(draft) => parsed_preview = serde_json::to_value(draft)?,
-            Err(_) if finish_reason.as_deref() == Some("length") && initial_max_tokens < 4096 => {
-                completion = call_ai_chat_completion(AiChatCompletionRequest {
-                    provider: &eff.provider,
-                    endpoint,
-                    api_key,
-                    model: &eff.model,
-                    messages: &messages,
-                    temperature,
-                    max_tokens: 4096,
-                    timeout_ms: None,
-                })
-                .await;
-                if let AiCompletionResult::Ok {
-                    content: ref retry_content,
-                    ..
-                } = completion
-                    && let Ok(draft) = parse_portfolio_autofill_json(retry_content, None)
-                {
-                    parsed_preview = serde_json::to_value(draft)?;
+        if feature_key == "portfolio_autofill" {
+            match parse_portfolio_autofill_json(content, None) {
+                Ok(draft) => parsed_preview = serde_json::to_value(draft)?,
+                Err(_) if finish_reason.as_deref() == Some("length") && initial_max_tokens < 4096 => {
+                    completion = call_ai_chat_completion(AiChatCompletionRequest {
+                        provider: &eff.provider,
+                        endpoint,
+                        api_key,
+                        model: &eff.model,
+                        messages: &messages,
+                        temperature,
+                        max_tokens: 4096,
+                        timeout_ms: None,
+                    })
+                    .await;
+                    if let AiCompletionResult::Ok {
+                        content: ref retry_content,
+                        ..
+                    } = completion
+                        && let Ok(draft) = parse_portfolio_autofill_json(retry_content, None)
+                    {
+                        parsed_preview = serde_json::to_value(draft)?;
+                    }
                 }
+                Err(_) => {}
             }
-            Err(_) => {}
+        } else if feature_key == "blog_autofill" {
+            if let Ok(draft) = parse_blog_autofill_json(content) {
+                parsed_preview = serde_json::to_value(draft)?;
+            }
+        } else if feature_key == "blog_cover" {
+            let dir = parse_blog_cover_direction_json(content, "Cover Blog Uji", "Web Development", "", &[], None);
+            parsed_preview = serde_json::to_value(dir)?;
         }
     }
 
@@ -408,7 +449,7 @@ pub async fn logs(Query(query): Query<AiLogsQuery>) -> laravel::Result<Json<Valu
     .await?
     .unwrap_or_default();
 
-    let rows = if feature_param == "consult" || feature_param == "portfolio_autofill" {
+    let rows = if AI_FEATURE_KEYS.contains(&feature_param) {
         db::query!(
             "SELECT id, feature_key, provider, model, status, latency_ms,
                     prompt_tokens, completion_tokens, total_tokens,
@@ -807,9 +848,9 @@ impl UpdateConfigInput {
         let max_tokens = match obj.get("max_tokens") {
             None => 512,
             Some(v) => match v.as_i64() {
-                Some(n) if (64..=4096).contains(&n) => n as i32,
+                Some(n) if (64..=8192).contains(&n) => n as i32,
                 _ => {
-                    field_errors.insert("max_tokens".into(), json!(["Expected integer from 64 to 4096"]));
+                    field_errors.insert("max_tokens".into(), json!(["Expected integer from 64 to 8192"]));
                     512
                 }
             },
@@ -823,7 +864,7 @@ impl UpdateConfigInput {
 
         if let (Some(fk), Some(prov), Some(m)) = (&feature_key, &provider, &model) {
             let endpoint_trimmed = custom_endpoint.as_deref().map(str::trim).unwrap_or("");
-            let uses_shared = fk == "portfolio_autofill" && use_shared_key;
+            let uses_shared = fk != "consult" && use_shared_key;
             if !uses_shared && m.trim().is_empty() {
                 field_errors.insert("model".into(), json!(["Model ID wajib diisi."]));
             }
