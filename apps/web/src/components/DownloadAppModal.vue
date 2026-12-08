@@ -141,6 +141,13 @@ const apkHref = computed(() => {
           <p class="text-[11px] text-text-secondary">
             Dirilis {{ formatDateId(latest.published_at) }}
           </p>
+          <p
+            v-if="latest.file_sha256"
+            :title="latest.file_sha256"
+            class="font-mono text-[11px] text-text-secondary"
+          >
+            SHA-256: {{ latest.file_sha256.slice(0, 16) }}...
+          </p>
         </div>
 
         <div

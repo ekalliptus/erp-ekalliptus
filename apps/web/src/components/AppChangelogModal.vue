@@ -32,13 +32,14 @@ let previousFocus: HTMLElement | null = null;
 
 const showPublishForm = ref(false);
 const platform = ref<'web' | 'android'>('web');
-const versionInput = ref('1.3.4');
+const versionInput = ref('1.3.5');
 const buildInput = ref(String(WEB_APP_BUILD_NUMBER + 1));
 const releaseTitle = ref('');
 const changelogText = ref('');
 const downloadUrl = ref('https://my.ekalliptus.com');
 const apkObjectKey = ref<string | null>(null);
 const apkSizeBytes = ref<number | null>(null);
+const apkSha256 = ref<string | null>(null);
 const apkFilename = ref<string | null>(null);
 const uploadingApk = ref(false);
 const publishError = ref<string | null>(null);
@@ -52,6 +53,7 @@ const publishMut = useMutation({
     changelogText.value = '';
     apkObjectKey.value = null;
     apkSizeBytes.value = null;
+    apkSha256.value = null;
     apkFilename.value = null;
     publishError.value = null;
     if (res.notification) {
@@ -90,6 +92,7 @@ watch(
       showPublishForm.value = false;
       apkObjectKey.value = null;
       apkSizeBytes.value = null;
+      apkSha256.value = null;
       apkFilename.value = null;
       publishError.value = null;
       pushNotice.value = null;
@@ -146,7 +149,17 @@ function handlePublishSubmit() {
     download_url: downloadUrl.value.trim() || null,
     file_object_key: platform.value === 'android' ? apkObjectKey.value : null,
     file_size_bytes: platform.value === 'android' ? apkSizeBytes.value : null,
+    file_sha256: platform.value === 'android' ? apkSha256.value : null,
   });
+}
+
+async function computeFileSha256Hex(file: File): Promise<string | null> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+  const buffer = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 async function handleApkFileChange(e: Event) {
@@ -157,9 +170,13 @@ async function handleApkFileChange(e: Event) {
   uploadingApk.value = true;
   publishError.value = null;
   try {
-    const key = await uploadFileViaPresign('release', file);
+    const [sha256, key] = await Promise.all([
+      computeFileSha256Hex(file),
+      uploadFileViaPresign('release', file),
+    ]);
     apkObjectKey.value = key;
     apkSizeBytes.value = file.size;
+    apkSha256.value = sha256;
     apkFilename.value = file.name;
   } catch (err) {
     publishError.value = err instanceof Error ? err.message : 'Gagal mengunggah file APK.';
@@ -304,6 +321,13 @@ async function handleApkFileChange(e: Event) {
             <p class="text-[11px] text-text-secondary">
               Disimpan aman ke Object Storage agar tombol Download Aplikasi mengunduh APK langsung.
             </p>
+            <p
+              v-if="apkSha256"
+              :title="apkSha256"
+              class="mt-0.5 font-mono text-[11px] text-text-secondary"
+            >
+              SHA-256: {{ apkSha256.slice(0, 16) }}...
+            </p>
           </div>
           <label
             class="inline-flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface-subtle px-2.5 text-xs font-semibold text-text-primary hover:border-accent sm:h-8"
@@ -387,6 +411,13 @@ async function handleApkFileChange(e: Event) {
             </div>
           </div>
           <p class="text-xs font-bold text-text-primary">{{ rel.title }}</p>
+          <p
+            v-if="rel.file_sha256"
+            :title="rel.file_sha256"
+            class="font-mono text-[11px] text-text-secondary"
+          >
+            SHA-256: {{ rel.file_sha256.slice(0, 16) }}...
+          </p>
           <ul class="space-y-1">
             <li
               v-for="(point, pIdx) in rel.changelog"

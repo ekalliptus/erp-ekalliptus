@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui' show FontFeature;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -59,7 +58,6 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
   String _busyLabel = 'Memproses...';
   bool? _faceEnrolled;
   List<String> _faceModels = const [];
-  bool _faceHasReferencePhoto = false;
   DateTime _selectedDate = DateTime.now();
   _AttendanceFilter _filter = _AttendanceFilter.all;
 
@@ -127,14 +125,12 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
       final res = await ref.read(apiClientProvider).fetchAttendanceData();
       bool? faceEnrolled;
       var faceModels = const <String>[];
-      var hasRefPhoto = false;
       try {
         final fs = await ref.read(apiClientProvider).fetchFaceStatus();
         faceEnrolled = fs['enrolled'] == true;
         faceModels = ((fs['models'] as List<dynamic>?) ?? const [])
             .map((e) => e.toString())
             .toList(growable: false);
-        hasRefPhoto = fs['has_reference_photo'] == true;
       } catch (_) {
         // Opsional saat offline atau mock uji belum mengisi endpoint face-status.
       }
@@ -143,7 +139,6 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
           _data = res;
           _faceEnrolled = faceEnrolled;
           _faceModels = faceModels;
-          _faceHasReferencePhoto = hasRefPhoto;
           _visibleCount = _batchSize;
           _loading = false;
         });
@@ -277,7 +272,6 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
     setState(() {
       _faceEnrolled = enrolled;
       _faceModels = models;
-      _faceHasReferencePhoto = hasRefPhoto;
     });
 
     late final FaceScanMode scanMode;
@@ -349,7 +343,6 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
       setState(() {
         _faceEnrolled = true;
         _faceModels = const ['mobile_facenet_192d'];
-        _faceHasReferencePhoto = true;
       });
       if (enrollOnly) {
         ScaffoldMessenger.of(context).showSnackBar(

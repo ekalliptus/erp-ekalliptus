@@ -46,7 +46,7 @@ pub async fn version(Query(query): Query<AppPlatformQuery>, request: Request) ->
 
     let releases = db::query!(
         "SELECT id, platform, version, build_number, title, changelog, download_url,
-                file_object_key, file_size_bytes, is_mandatory, is_published, published_at, created_by, created_at
+                file_object_key, file_size_bytes, file_sha256, is_mandatory, is_published, published_at, created_by, created_at
          FROM app_releases
          WHERE platform = {platform} AND is_published = true
          ORDER BY build_number DESC
@@ -85,7 +85,7 @@ pub async fn changelog(Query(query): Query<AppPlatformQuery>, request: Request) 
 
     let releases = db::query!(
         "SELECT id, platform, version, build_number, title, changelog, download_url,
-                file_object_key, file_size_bytes, is_mandatory, is_published, published_at, created_by, created_at
+                file_object_key, file_size_bytes, file_sha256, is_mandatory, is_published, published_at, created_by, created_at
          FROM app_releases
          WHERE platform = {platform} AND is_published = true
          ORDER BY build_number DESC
@@ -112,7 +112,7 @@ pub async fn download_android(Query(query): Query<AndroidDownloadQuery>) -> lara
 
     let Some(release) = db::query!(
         "SELECT id, platform, version, build_number, title, changelog, download_url,
-                file_object_key, file_size_bytes, is_mandatory, is_published, published_at, created_by, created_at
+                file_object_key, file_size_bytes, file_sha256, is_mandatory, is_published, published_at, created_by, created_at
          FROM app_releases
          WHERE platform = 'android'
            AND is_published = true
@@ -143,6 +143,7 @@ pub async fn download_android(Query(query): Query<AndroidDownloadQuery>) -> lara
                 "version": release.version,
                 "build_number": release.build_number,
                 "file_size_bytes": size_text,
+                "file_sha256": release.file_sha256,
             }))
             .into_response());
         }
@@ -160,6 +161,7 @@ pub async fn download_android(Query(query): Query<AndroidDownloadQuery>) -> lara
                     "version": release.version,
                     "build_number": release.build_number,
                     "file_size_bytes": size_text,
+                    "file_sha256": release.file_sha256,
                 }))
                 .into_response());
             }
@@ -191,19 +193,20 @@ pub async fn store(
     let actor_id = user.employee.id;
     let actor_platform = user.platform.as_str();
     let key_ref = input.file_object_key.as_deref();
+    let sha256_ref = input.file_sha256.as_deref();
 
     let outcome = db::transaction(async |tx| {
         let row = db::query!(
             tx,
             "INSERT INTO app_releases (
                 platform, version, build_number, title, changelog,
-                download_url, file_object_key, file_size_bytes, is_mandatory, is_published, created_by
+                download_url, file_object_key, file_size_bytes, file_sha256, is_mandatory, is_published, created_by
              ) VALUES (
                 {input.platform}, {input.version}, {input.build_number}, {input.title}, {changelog_json},
-                {download_url}, {key_ref}, {input.file_size_bytes}, {input.is_mandatory}, true, {actor_id}
+                {download_url}, {key_ref}, {input.file_size_bytes}, {sha256_ref}, {input.is_mandatory}, true, {actor_id}
              )
              RETURNING id, platform, version, build_number, title, changelog, download_url,
-                       file_object_key, file_size_bytes, is_mandatory, is_published, published_at, created_by, created_at"
+                       file_object_key, file_size_bytes, file_sha256, is_mandatory, is_published, published_at, created_by, created_at"
         )
         .insert_returning_as::<AppReleaseRow>()
         .await?
@@ -269,7 +272,7 @@ pub async fn notify(
 
     let Some(target) = db::query!(
         "SELECT id, platform, version, build_number, title, changelog, download_url,
-                file_object_key, file_size_bytes, is_mandatory, is_published, published_at, created_by, created_at
+                file_object_key, file_size_bytes, file_sha256, is_mandatory, is_published, published_at, created_by, created_at
          FROM app_releases
          WHERE id = {release_id}
          LIMIT 1"
@@ -333,7 +336,7 @@ pub async fn destroy(
 
     let Some(target) = db::query!(
         "SELECT id, platform, version, build_number, title, changelog, download_url,
-                file_object_key, file_size_bytes, is_mandatory, is_published, published_at, created_by, created_at
+                file_object_key, file_size_bytes, file_sha256, is_mandatory, is_published, published_at, created_by, created_at
          FROM app_releases
          WHERE id = {release_id}
          LIMIT 1"
@@ -400,6 +403,7 @@ struct AppReleaseRow {
     download_url: Option<String>,
     file_object_key: Option<String>,
     file_size_bytes: Option<i64>,
+    file_sha256: Option<String>,
     is_mandatory: bool,
     is_published: bool,
     published_at: Timestamp,
@@ -419,6 +423,7 @@ impl AppReleaseRow {
             "download_url": self.download_url,
             "file_object_key": self.file_object_key,
             "file_size_bytes": self.file_size_bytes.map(|n| n.to_string()),
+            "file_sha256": self.file_sha256,
             "is_mandatory": self.is_mandatory,
             "is_published": self.is_published,
             "published_at": format!("{:.3}", self.published_at),
@@ -478,6 +483,7 @@ struct CreateAppReleaseInput {
     download_url: Option<String>,
     file_object_key: Option<String>,
     file_size_bytes: Option<i64>,
+    file_sha256: Option<String>,
     is_mandatory: bool,
 }
 
@@ -506,6 +512,7 @@ impl CreateAppReleaseInput {
             );
         }
         let file_size_bytes = parse_optional_non_negative_bigint(object, "file_size_bytes", &mut field_errors);
+        let file_sha256 = parse_optional_sha256_field(object, "file_sha256", &mut field_errors);
         let is_mandatory = parse_optional_bool_field(object, "is_mandatory", false, &mut field_errors);
 
         if !field_errors.is_empty() {
@@ -521,6 +528,7 @@ impl CreateAppReleaseInput {
             download_url,
             file_object_key,
             file_size_bytes,
+            file_sha256,
             is_mandatory,
         })
     }
@@ -759,6 +767,34 @@ fn parse_optional_non_negative_bigint(
     }
 }
 
+fn parse_optional_sha256_field(
+    object: &Map<String, Value>,
+    key: &str,
+    field_errors: &mut Map<String, Value>,
+) -> Option<String> {
+    match object.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(trimmed.to_ascii_lowercase())
+            } else {
+                field_errors.insert(
+                    key.into(),
+                    json!(["Checksum SHA-256 harus terdiri dari 64 karakter hex."]),
+                );
+                None
+            }
+        }
+        Some(_) => {
+            field_errors.insert(key.into(), json!(["Expected string"]));
+            None
+        }
+    }
+}
+
 fn parse_optional_bool_field(
     object: &Map<String, Value>,
     key: &str,
@@ -856,5 +892,29 @@ mod tests {
         assert_eq!(parse_build(Some("-3")), 0);
         assert_eq!(parse_build(Some("abc")), 0);
         assert_eq!(parse_build(Some(" 42 ")), 42);
+    }
+
+    #[test]
+    fn optional_sha256_parser_normalizes_and_validates() {
+        let mut errs = Map::new();
+        assert_eq!(parse_optional_sha256_field(&Map::new(), "file_sha256", &mut errs), None);
+        assert!(errs.is_empty());
+
+        let mut obj = Map::new();
+        obj.insert("file_sha256".into(), Value::String("   ".into()));
+        assert_eq!(parse_optional_sha256_field(&obj, "file_sha256", &mut errs), None);
+        assert!(errs.is_empty());
+
+        let upper = "0123456789ABCDEF".repeat(4);
+        obj.insert("file_sha256".into(), Value::String(format!(" {upper} ")));
+        assert_eq!(
+            parse_optional_sha256_field(&obj, "file_sha256", &mut errs),
+            Some(upper.to_ascii_lowercase())
+        );
+        assert!(errs.is_empty());
+
+        obj.insert("file_sha256".into(), Value::String("not-valid-hex".into()));
+        assert_eq!(parse_optional_sha256_field(&obj, "file_sha256", &mut errs), None);
+        assert!(errs.contains_key("file_sha256"));
     }
 }

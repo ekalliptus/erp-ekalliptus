@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../core/auth/auth_service.dart';
 import '../../core/config/app_config.dart';
 import '../../core/providers/app_providers.dart';
 import '../../core/theme/eucalyptus_theme.dart';

@@ -368,6 +368,13 @@ export const createAppReleaseSchema = z.object({
     .nullable(),
   file_object_key: z.string().trim().min(3).max(255).optional().nullable(),
   file_size_bytes: bigintNonNegativeSchema.optional().nullable(),
+  file_sha256: z
+    .string()
+    .trim()
+    .regex(/^[0-9a-fA-F]{64}$/, 'Checksum SHA-256 harus terdiri dari 64 karakter hex.')
+    .transform((val) => val.toLowerCase())
+    .optional()
+    .nullable(),
   is_mandatory: z.boolean().optional(),
 });
 

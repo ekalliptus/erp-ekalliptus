@@ -764,6 +764,7 @@ export interface AppReleaseRow {
   download_url: string | null;
   file_object_key?: string | null;
   file_size_bytes?: string | null;
+  file_sha256?: string | null;
   has_apk?: boolean;
   is_mandatory: boolean;
   is_published: boolean;
@@ -2108,6 +2109,7 @@ export const erpApi = {
       download_url?: string | null;
       file_object_key?: string | null;
       file_size_bytes?: number | string | null;
+      file_sha256?: string | null;
       is_mandatory?: boolean;
     }) =>
       apiFetch<{

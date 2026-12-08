@@ -48,14 +48,12 @@ class _FakeAttendanceApiClient extends ApiClient {
   bool faceEnrolled;
   bool verifyMatched;
   bool hasClockedInToday;
-  int similarityPercent;
   List<String> faceModels;
 
   _FakeAttendanceApiClient({
     this.faceEnrolled = false,
     this.verifyMatched = true,
     this.hasClockedInToday = false,
-    this.similarityPercent = 91,
     this.faceModels = const [],
   }) : super(auth: AuthService());
 
@@ -179,7 +177,7 @@ class _FakeAttendanceApiClient extends ApiClient {
     };
     return {
       'matched': verifyMatched,
-      'similarity_percent': verifyMatched ? similarityPercent : 34,
+      'similarity_percent': verifyMatched ? 91 : 34,
     };
   }
 
@@ -210,13 +208,11 @@ class _FakeAttendanceApiClient extends ApiClient {
 }
 
 class _StubFaceRecognitionService extends FaceRecognitionService {
-  final bool cancelled;
   final List<double> descriptor;
   final List<List<double>> samples;
   final List<String> poses;
 
   _StubFaceRecognitionService({
-    this.cancelled = false,
     List<double>? descriptor,
     List<List<double>>? samples,
     List<String>? poses,
@@ -236,7 +232,6 @@ class _StubFaceRecognitionService extends FaceRecognitionService {
     List<List<double>>? referenceDescriptors,
     Uint8List? referenceImageBytes,
   }) async {
-    if (cancelled) return FaceScanOutcome.cancelled();
     return FaceScanOutcome(
       cancelled: false,
       descriptor: descriptor,
@@ -3074,7 +3069,7 @@ class _FakeActivationApiClient extends ApiClient {
   String? activatedPassword;
   String? updatedUsername;
 
-  _FakeActivationApiClient({required AuthService auth}) : super(auth: auth);
+  _FakeActivationApiClient({required super.auth});
 
   @override
   Future<Map<String, dynamic>> previewClaimCode(String code) async {

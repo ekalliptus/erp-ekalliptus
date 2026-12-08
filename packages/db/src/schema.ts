@@ -445,6 +445,7 @@ export const app_releases = pgTable(
     download_url: text('download_url'),
     file_object_key: text('file_object_key'),
     file_size_bytes: bigint('file_size_bytes', { mode: 'bigint' }),
+    file_sha256: text('file_sha256'),
     is_mandatory: boolean('is_mandatory').notNull().default(false),
     is_published: boolean('is_published').notNull().default(true),
     published_at: timestamp('published_at', { withTimezone: true }).notNull().defaultNow(),

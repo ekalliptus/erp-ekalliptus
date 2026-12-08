@@ -49,6 +49,7 @@ CREATE TABLE "app_releases" (
 	"download_url" text,
 	"file_object_key" text,
 	"file_size_bytes" bigint,
+	"file_sha256" text,
 	"is_mandatory" boolean DEFAULT false NOT NULL,
 	"is_published" boolean DEFAULT true NOT NULL,
 	"published_at" timestamp with time zone DEFAULT now() NOT NULL,

@@ -2,7 +2,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../core/network/api_client.dart';
 import '../../core/providers/app_providers.dart';
 import '../../core/rbac/rbac_state.dart';
 import '../../core/theme/eucalyptus_theme.dart';
@@ -67,7 +66,7 @@ class _FinanceScreenState extends ConsumerState<FinanceScreen> {
   String _search = '';
   String? _selectedWarehouseId;
   String _statusFilter = '';
-  String _methodFilter = '';
+  final String _methodFilter = '';
   final List<_CartLine> _cart = [];
   final TextEditingController _searchCtrl = TextEditingController();
 
@@ -1236,7 +1235,7 @@ class _PosCheckoutSheetState extends ConsumerState<_PosCheckoutSheet> {
               Expanded(
                 child: DropdownButtonFormField<String>(
                   isExpanded: true,
-                  value: _discountType,
+                  initialValue: _discountType,
                   decoration: const InputDecoration(labelText: 'Diskon'),
                   items: const [
                     DropdownMenuItem(value: 'none', child: Text('Tanpa', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -1266,7 +1265,7 @@ class _PosCheckoutSheetState extends ConsumerState<_PosCheckoutSheet> {
               Expanded(
                 child: DropdownButtonFormField<int>(
                   isExpanded: true,
-                  value: _taxPercent,
+                  initialValue: _taxPercent,
                   decoration: const InputDecoration(labelText: 'PPN'),
                   items: const [
                     DropdownMenuItem(value: 0, child: Text('0%', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -1302,8 +1301,9 @@ class _PosCheckoutSheetState extends ConsumerState<_PosCheckoutSheet> {
           ),
           const SizedBox(height: 10),
           DropdownButtonFormField<String>(
+            key: ValueKey('pos-acc-$_accountId'),
             isExpanded: true,
-            value: _accountId,
+            initialValue: _accountId,
             decoration: const InputDecoration(labelText: 'Akun Kas Penerima'),
             items: [
               for (final raw in widget.accounts)

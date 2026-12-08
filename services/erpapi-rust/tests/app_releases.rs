@@ -264,12 +264,12 @@ async fn public_download_android_redirects_returns_json_and_handles_fallbacks_an
     db::query!(
         "INSERT INTO app_releases (
             id, platform, version, build_number, title, changelog,
-            download_url, file_object_key, file_size_bytes, is_published
+            download_url, file_object_key, file_size_bytes, file_sha256, is_published
          ) VALUES
-         ('00000000-0000-4000-8000-00000000b911'::uuid, 'android', '1.4.2', 12, 'APK v1.4.2', '[\"Build 12\"]'::jsonb, 'https://my.ekalliptus.com', 'releases/android/app-142.apk', 51234567, true),
-         ('00000000-0000-4000-8000-00000000b912'::uuid, 'android', '1.4.0', 10, 'External CDN', '[\"Build 10\"]'::jsonb, 'https://cdn.example.test/ekalliptus-1.4.0.apk', null, 40000000, true),
-         ('00000000-0000-4000-8000-00000000b913'::uuid, 'android', '1.3.8', 8, 'Self Loop URL', '[\"Build 8\"]'::jsonb, 'https://erp-api.ekalliptus.com/api/app/download/android?build=8', null, null, true),
-         ('00000000-0000-4000-8000-00000000b914'::uuid, 'android', '1.5.0', 15, 'Draft Unpublished', '[\"Draft\"]'::jsonb, 'https://my.ekalliptus.com', 'releases/android/app-150.apk', 52000000, false)"
+         ('00000000-0000-4000-8000-00000000b911'::uuid, 'android', '1.4.2', 12, 'APK v1.4.2', '[\"Build 12\"]'::jsonb, 'https://my.ekalliptus.com', 'releases/android/app-142.apk', 51234567, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', true),
+         ('00000000-0000-4000-8000-00000000b912'::uuid, 'android', '1.4.0', 10, 'External CDN', '[\"Build 10\"]'::jsonb, 'https://cdn.example.test/ekalliptus-1.4.0.apk', null, 40000000, null, true),
+         ('00000000-0000-4000-8000-00000000b913'::uuid, 'android', '1.3.8', 8, 'Self Loop URL', '[\"Build 8\"]'::jsonb, 'https://erp-api.ekalliptus.com/api/app/download/android?build=8', null, null, null, true),
+         ('00000000-0000-4000-8000-00000000b914'::uuid, 'android', '1.5.0', 15, 'Draft Unpublished', '[\"Draft\"]'::jsonb, 'https://my.ekalliptus.com', 'releases/android/app-150.apk', 52000000, null, false)"
     )
     .insert()
     .await?;
@@ -297,7 +297,8 @@ async fn public_download_android_redirects_returns_json_and_handles_fallbacks_an
             "filename": "MyEkalliptus-v1.4.2.apk",
             "version": "1.4.2",
             "build_number": 12,
-            "file_size_bytes": "51234567"
+            "file_size_bytes": "51234567",
+            "file_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         }));
 
     // Specific external fallback build
@@ -313,7 +314,8 @@ async fn public_download_android_redirects_returns_json_and_handles_fallbacks_an
             "filename": "MyEkalliptus-v1.4.0.apk",
             "version": "1.4.0",
             "build_number": 10,
-            "file_size_bytes": "40000000"
+            "file_size_bytes": "40000000",
+            "file_sha256": null
         }));
 
     // Self-loop download_url without file_object_key must return 404
@@ -412,6 +414,7 @@ async fn admin_routes_enforce_auth_permissions_owner_role_and_validation(app: Ap
             "download_url": "ftp://bad.example.com/file",
             "file_object_key": "ab",
             "file_size_bytes": -5,
+            "file_sha256": "not-a-sha256",
             "is_mandatory": "yes"
         }))
         .await;
@@ -426,6 +429,7 @@ async fn admin_routes_enforce_auth_permissions_owner_role_and_validation(app: Ap
         "download_url",
         "file_object_key",
         "file_size_bytes",
+        "file_sha256",
         "is_mandatory",
     ] {
         assert!(errs[field][0].is_string(), "expected error for field {field}");
@@ -463,6 +467,8 @@ async fn owner_publishes_release_writes_audit_notifications_dispatches_fcm_and_r
             json!({ "name": "projects/ekalliptus-rel-publish/messages/ok" }),
         );
 
+    let upper_sha256 = "A".repeat(64);
+    let lower_sha256 = "a".repeat(64);
     let res = app
         .post(format!("{APP_BASE}/releases"))
         .token(&tokens.owner)
@@ -474,6 +480,7 @@ async fn owner_publishes_release_writes_audit_notifications_dispatches_fcm_and_r
             "changelog": ["Push update otomatis", "Perbaikan absensi"],
             "file_object_key": "releases/android/v150.apk",
             "file_size_bytes": "55000000",
+            "file_sha256": upper_sha256,
             "is_mandatory": true
         }))
         .await;
@@ -485,6 +492,7 @@ async fn owner_publishes_release_writes_audit_notifications_dispatches_fcm_and_r
     assert_eq!(body["release"]["version"], "1.5.0");
     assert_eq!(body["release"]["build_number"], 20);
     assert_eq!(body["release"]["file_size_bytes"], "55000000");
+    assert_eq!(body["release"]["file_sha256"], lower_sha256);
     assert_eq!(body["release"]["has_apk"], true);
     assert_eq!(body["release"]["is_mandatory"], true);
     assert_eq!(body["release"]["is_published"], true);
