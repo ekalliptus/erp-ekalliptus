@@ -160,6 +160,48 @@ void main() {
     expect(calc.totalPrice, BigInt.from(9500));
   });
 
+  test('Ink marker status distinguishes tank sensors vs cartridge percentages', () {
+    expect(isTankPrinterModel('HP Smart Tank 580-590 series'), isTrue);
+    expect(isTankPrinterModel('HP LaserJet Pro M404'), isFalse);
+
+    final okTank = describeInkMarker(
+      const PrintInkMarker(name: 'cyan ink', level: 88, color: '#00FFFF'),
+      isTank: true,
+    );
+    expect(okTank.displayName, 'Cyan');
+    expect(okTank.statusLabel, 'Normal');
+    expect(okTank.fillFraction, 1.0);
+    expect(okTank.channel, 'cyan');
+
+    final lowTank = describeInkMarker(
+      const PrintInkMarker(name: 'magenta ink', level: 12, color: '#FF00FF'),
+      isTank: true,
+    );
+    expect(lowTank.displayName, 'Magenta');
+    expect(lowTank.statusLabel, 'Rendah');
+    expect(lowTank.tone, 'warning');
+
+    final emptyTank = describeInkMarker(
+      const PrintInkMarker(name: 'black ink', level: 2, color: '#000000'),
+      isTank: true,
+    );
+    expect(emptyTank.displayName, 'Black');
+    expect(emptyTank.statusLabel, 'Habis');
+    expect(emptyTank.tone, 'danger');
+
+    final naTank = describeInkMarker(
+      const PrintInkMarker(name: 'yellow ink', level: null, color: '#FFFF00'),
+      isTank: true,
+    );
+    expect(naTank.statusLabel, 'N/A');
+
+    final cartridge = describeInkMarker(
+      const PrintInkMarker(name: 'Cyan', level: 88, color: '#00FFFF'),
+      isTank: false,
+    );
+    expect(cartridge.statusLabel, '88%');
+  });
+
   test('Role navigation prioritizes Printer for finance and staff within 4 tabs', () {
     final owner = _buildProfile('owner', {
       'finance:view',
@@ -274,7 +316,10 @@ void main() {
     expect(find.text('HP Smart Tank 583 Kasir'), findsOneWidget);
     expect(find.text('Perlu Cek Printer (idle)'), findsOneWidget);
     expect(find.textContaining('Baki kertas kosong'), findsOneWidget);
-    expect(find.textContaining('Cyan: 88%'), findsOneWidget);
+    expect(find.text('Cyan'), findsOneWidget);
+    expect(find.text('Black'), findsOneWidget);
+    expect(find.text('Normal'), findsNWidgets(2));
+    expect(find.textContaining('Sensor seri Smart Tank hanya membaca status Normal/Rendah'), findsOneWidget);
 
     await tester.scrollUntilVisible(
       find.text('PRT-20261125-ABC123 - skripsi-bab1.pdf'),

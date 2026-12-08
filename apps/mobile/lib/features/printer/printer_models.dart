@@ -70,6 +70,99 @@ String? formatPrintDeviceReasons(List<String> reasons) {
   return (label: 'Bridge Online (${dev.printerState})', severity: 'success');
 }
 
+bool isTankPrinterModel(String model) {
+  return RegExp(
+    r'smart\s*tank|ink\s*tank|ecotank|megatank|pixma\s*g',
+    caseSensitive: false,
+  ).hasMatch(model);
+}
+
+String _detectInkChannel(String rawName, String? rawColor) {
+  final n = rawName.toLowerCase();
+  if (n.contains('cyan')) return 'cyan';
+  if (n.contains('magenta')) return 'magenta';
+  if (n.contains('yellow')) return 'yellow';
+  if (n.contains('black') || n.contains('hitam')) return 'black';
+  final c = (rawColor ?? '').trim().toLowerCase();
+  if (c == '#00ffff' || c == '#06b6d4') return 'cyan';
+  if (c == '#ff00ff' || c == '#ec4899') return 'magenta';
+  if (c == '#ffff00' || c == '#eab308') return 'yellow';
+  if (c == '#000000') return 'black';
+  return 'other';
+}
+
+String formatInkDisplayName(String rawName) {
+  final n = rawName.toLowerCase();
+  if (n.contains('cyan')) return 'Cyan';
+  if (n.contains('magenta')) return 'Magenta';
+  if (n.contains('yellow')) return 'Yellow';
+  if (n.contains('black') || n.contains('hitam')) return 'Black';
+  final cleaned = rawName.replaceAll(RegExp(r'\s+ink$', caseSensitive: false), '').trim();
+  if (cleaned.isEmpty) return 'Ink';
+  return '${cleaned[0].toUpperCase()}${cleaned.substring(1)}';
+}
+
+({String displayName, String statusLabel, double fillFraction, String tone, String channel})
+    describeInkMarker(
+  PrintInkMarker marker, {
+  required bool isTank,
+}) {
+  final displayName = formatInkDisplayName(marker.name);
+  final channel = _detectInkChannel(marker.name, marker.color);
+  final rawLevel = marker.level;
+  if (rawLevel == null || rawLevel < 0) {
+    return (
+      displayName: displayName,
+      statusLabel: 'N/A',
+      fillFraction: 0.0,
+      tone: 'neutral',
+      channel: channel,
+    );
+  }
+
+  final clamped = rawLevel.clamp(0, 100);
+  if (isTank) {
+    if (clamped <= 5) {
+      return (
+        displayName: displayName,
+        statusLabel: 'Habis',
+        fillFraction: (clamped < 8 ? 8 : clamped) / 100.0,
+        tone: 'danger',
+        channel: channel,
+      );
+    }
+    if (clamped <= 15) {
+      return (
+        displayName: displayName,
+        statusLabel: 'Rendah',
+        fillFraction: (clamped < 15 ? 15 : clamped) / 100.0,
+        tone: 'warning',
+        channel: channel,
+      );
+    }
+    return (
+      displayName: displayName,
+      statusLabel: 'Normal',
+      fillFraction: 1.0,
+      tone: 'ok',
+      channel: channel,
+    );
+  }
+
+  final tone = clamped <= 5
+      ? 'danger'
+      : clamped <= 15
+          ? 'warning'
+          : 'ok';
+  return (
+    displayName: displayName,
+    statusLabel: '$clamped%',
+    fillFraction: clamped / 100.0,
+    tone: tone,
+    channel: channel,
+  );
+}
+
 BigInt parseBigIntStrict(Object? raw, {BigInt? fallback}) {
   if (raw == null) return fallback ?? BigInt.zero;
   if (raw is BigInt) return raw;

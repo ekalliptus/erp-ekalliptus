@@ -211,6 +211,126 @@ function getDeviceHealthMeta(dev: PrintDeviceRow): { tone: BadgeTone; label: str
   return { tone: 'success', label: `Bridge Online (${dev.printer_state})` };
 }
 
+function isTankPrinterModel(model?: string | null): boolean {
+  return /smart\s*tank|ink\s*tank|ecotank|megatank|pixma\s*g/i.test(model ?? '');
+}
+
+function detectInkChannel(rawName: string, rawColor?: string | null): 'cyan' | 'magenta' | 'yellow' | 'black' | 'other' {
+  const n = rawName.toLowerCase();
+  if (n.includes('cyan')) return 'cyan';
+  if (n.includes('magenta')) return 'magenta';
+  if (n.includes('yellow')) return 'yellow';
+  if (n.includes('black') || n.includes('hitam')) return 'black';
+  const c = (rawColor ?? '').trim().toLowerCase();
+  if (c === '#00ffff' || c === '#06b6d4') return 'cyan';
+  if (c === '#ff00ff' || c === '#ec4899') return 'magenta';
+  if (c === '#ffff00' || c === '#eab308') return 'yellow';
+  if (c === '#000000') return 'black';
+  return 'other';
+}
+
+function formatInkName(rawName: string): string {
+  const n = rawName.toLowerCase();
+  if (n.includes('cyan')) return 'Cyan';
+  if (n.includes('magenta')) return 'Magenta';
+  if (n.includes('yellow')) return 'Yellow';
+  if (n.includes('black') || n.includes('hitam')) return 'Black';
+  const cleaned = rawName.replace(/\s+ink$/i, '').trim();
+  if (!cleaned) return 'Ink';
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+function getInkVisual(
+  ink: { name: string; level?: number | null; color?: string | null },
+  isTank: boolean,
+): {
+  displayName: string;
+  statusLabel: string;
+  titleText: string;
+  barWidthPct: number;
+  barClass: string;
+  fallbackColor: string;
+  statusClass: string;
+} {
+  const displayName = formatInkName(ink.name);
+  const channel = detectInkChannel(ink.name, ink.color);
+  const barClass =
+    channel === 'cyan'
+      ? 'bg-[#0E7490] dark:bg-[#22D3EE]'
+      : channel === 'magenta'
+        ? 'bg-[#DB2777] dark:bg-[#F472B6]'
+        : channel === 'yellow'
+          ? 'bg-[#A16207] dark:bg-[#FACC15]'
+          : channel === 'black'
+            ? 'bg-[#1F2937] dark:bg-[#CBD5E1]'
+            : '';
+  const fallbackColor = ink.color || '#115E59';
+
+  if (ink.level === null || ink.level === undefined || ink.level < 0) {
+    return {
+      displayName,
+      statusLabel: 'N/A',
+      titleText: `${displayName}: tidak terbaca`,
+      barWidthPct: 0,
+      barClass,
+      fallbackColor,
+      statusClass: 'text-text-secondary',
+    };
+  }
+
+  const clamped = Math.max(0, Math.min(100, ink.level));
+  if (isTank) {
+    if (clamped <= 5) {
+      return {
+        displayName,
+        statusLabel: 'Habis',
+        titleText: `${displayName}: Habis (sensor IPP: ${clamped}%; cek fisik pada tangki printer)`,
+        barWidthPct: Math.max(8, clamped),
+        barClass,
+        fallbackColor,
+        statusClass: 'text-[#B91C1C] dark:text-[#FCA5A5]',
+      };
+    }
+    if (clamped <= 15) {
+      return {
+        displayName,
+        statusLabel: 'Rendah',
+        titleText: `${displayName}: Rendah (sensor IPP: ${clamped}%; cek fisik pada tangki printer)`,
+        barWidthPct: Math.max(15, clamped),
+        barClass,
+        fallbackColor,
+        statusClass: 'text-[#B45309] dark:text-[#FCD34D]',
+      };
+    }
+    return {
+      displayName,
+      statusLabel: 'Normal',
+      titleText: `${displayName}: Normal (sensor IPP: ${clamped}%; cek fisik pada tangki printer)`,
+      barWidthPct: 100,
+      barClass,
+      fallbackColor,
+      statusClass: 'text-text-secondary',
+    };
+  }
+
+  const statusClass =
+    clamped <= 5
+      ? 'text-[#B91C1C] dark:text-[#FCA5A5]'
+      : clamped <= 15
+        ? 'text-[#B45309] dark:text-[#FCD34D]'
+        : 'text-text-secondary';
+
+  return {
+    displayName,
+    statusLabel: `${clamped}%`,
+    titleText: `${displayName}: ${clamped}%`,
+    barWidthPct: clamped,
+    barClass,
+    fallbackColor,
+    statusClass,
+  };
+}
+
 const props = defineProps<{
   me?: MeResponse;
 }>();
@@ -339,6 +459,13 @@ const summary = computed(
 const primaryDevice = computed(() => {
   const list = devices.value;
   return list.find((d) => d.is_online) ?? list[0] ?? null;
+});
+
+const primaryInkItems = computed(() => {
+  const dev = primaryDevice.value;
+  if (!dev?.ink_levels?.length) return [];
+  const isTank = isTankPrinterModel(dev.model);
+  return dev.ink_levels.map((ink) => getInkVisual(ink, isTank));
 });
 
 const pairingDevice = computed(() => {
@@ -1022,7 +1149,7 @@ onUnmounted(() => {
     <section class="rounded-xl border border-border bg-surface p-4">
       <div
         v-if="primaryDevice"
-        class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"
+        class="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between"
       >
         <div class="flex min-w-0 flex-wrap items-center gap-3">
           <div
@@ -1096,34 +1223,37 @@ onUnmounted(() => {
         </div>
 
         <div
-          v-if="primaryDevice.ink_levels && primaryDevice.ink_levels.length > 0"
-          class="grid grid-cols-2 gap-2 sm:grid-cols-4"
+          v-if="primaryInkItems.length > 0"
+          class="w-full space-y-1.5 xl:w-[440px] xl:shrink-0"
         >
-          <div
-            v-for="ink in primaryDevice.ink_levels"
-            :key="ink.name"
-            class="min-w-[110px] rounded-lg border border-border bg-canvas px-2.5 py-1.5"
-          >
-            <div class="flex items-center justify-between text-[11px] font-semibold text-text-primary">
-              <span class="truncate">{{ ink.name }}</span>
-              <span class="font-mono">
-                {{
-                  ink.level !== null
-                    ? `${Math.max(0, Math.min(100, ink.level))}%`
-                    : 'n/a'
-                }}
-              </span>
-            </div>
-            <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
-              <div
-                class="h-full rounded-full"
-                :style="{
-                  width: `${ink.level !== null ? Math.max(0, Math.min(100, ink.level)) : 0}%`,
-                  backgroundColor: ink.color || '#115E59',
-                }"
-              />
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div
+              v-for="meta in primaryInkItems"
+              :key="meta.displayName + meta.titleText"
+              :title="meta.titleText"
+              class="min-w-0 rounded-lg border border-border bg-canvas px-2.5 py-2"
+            >
+              <div class="flex items-center justify-between gap-1.5 text-[11px] font-semibold">
+                <span class="truncate text-text-primary">{{ meta.displayName }}</span>
+                <span class="shrink-0 font-mono" :class="meta.statusClass">
+                  {{ meta.statusLabel }}
+                </span>
+              </div>
+              <div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
+                <div
+                  class="h-full rounded-full transition-all"
+                  :class="meta.barClass"
+                  :style="{
+                    width: `${meta.barWidthPct}%`,
+                    ...(meta.barClass ? {} : { backgroundColor: meta.fallbackColor }),
+                  }"
+                />
+              </div>
             </div>
           </div>
+          <p v-if="isTankPrinterModel(primaryDevice.model)" class="text-[11px] text-text-secondary">
+            Sensor seri Smart Tank hanya membaca status Normal/Rendah. Cek volume fisik di jendela tangki depan printer.
+          </p>
         </div>
         <p v-else class="text-xs text-text-secondary">
           Level tinta CMYK akan tampil setelah bridge mengirim heartbeat.

@@ -909,22 +909,8 @@ class _PrimaryDeviceCard extends StatelessWidget {
               ),
             ],
             if (dev.inkLevels.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: dev.inkLevels
-                    .map(
-                      (ink) => Chip(
-                        visualDensity: VisualDensity.compact,
-                        label: Text(
-                          '${ink.name}: ${ink.level != null ? '${ink.level}%' : 'n/a'}',
-                          style: const TextStyle(fontSize: 11),
-                        ),
-                      ),
-                    )
-                    .toList(),
-              ),
+              const SizedBox(height: 12),
+              _InkStatusGrid(device: dev),
             ],
             if (canUpdate && onManageWa != null) ...[
               const SizedBox(height: 10),
@@ -937,6 +923,133 @@ class _PrimaryDeviceCard extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _InkStatusGrid extends StatelessWidget {
+  final PrintDevice device;
+
+  const _InkStatusGrid({required this.device});
+
+  Color _inkBarColor(
+    BuildContext context,
+    String channel,
+    String? fallbackHex,
+    EucalyptusTokens t,
+  ) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    switch (channel) {
+      case 'cyan':
+        return isDark ? const Color(0xFF22D3EE) : const Color(0xFF0E7490);
+      case 'magenta':
+        return isDark ? const Color(0xFFF472B6) : const Color(0xFFDB2777);
+      case 'yellow':
+        return isDark ? const Color(0xFFFACC15) : const Color(0xFFA16207);
+      case 'black':
+        return isDark ? const Color(0xFFCBD5E1) : const Color(0xFF1F2937);
+      default:
+        final raw = (fallbackHex ?? '').trim().replaceFirst('#', '');
+        if (raw.length == 6) {
+          final parsed = int.tryParse('FF$raw', radix: 16);
+          if (parsed != null) return Color(parsed);
+        }
+        return t.accent;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = EucalyptusTokens.of(context);
+    final isTank = isTankPrinterModel(device.model);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final cols = constraints.maxWidth >= 460 ? 4 : 2;
+            const gap = 8.0;
+            final itemWidth = (constraints.maxWidth - gap * (cols - 1)) / cols;
+            return Wrap(
+              spacing: gap,
+              runSpacing: gap,
+              children: [
+                for (final ink in device.inkLevels)
+                  Builder(
+                    builder: (context) {
+                      final meta = describeInkMarker(ink, isTank: isTank);
+                      final statusColor = meta.tone == 'danger'
+                          ? t.danger
+                          : meta.tone == 'warning'
+                              ? t.warning
+                              : t.textSecondary;
+                      final barColor = _inkBarColor(context, meta.channel, ink.color, t);
+                      return SizedBox(
+                        width: itemWidth,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: t.canvas,
+                            borderRadius: BorderRadius.circular(t.radiusMd),
+                            border: Border.all(color: t.border),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      meta.displayName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    meta.statusLabel,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: statusColor,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(999),
+                                child: LinearProgressIndicator(
+                                  value: meta.fillFraction,
+                                  minHeight: 6,
+                                  backgroundColor: t.surfaceSubtle,
+                                  valueColor: AlwaysStoppedAnimation<Color>(barColor),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+              ],
+            );
+          },
+        ),
+        if (isTank) ...[
+          const SizedBox(height: 6),
+          Text(
+            'Sensor seri Smart Tank hanya membaca status Normal/Rendah. Cek volume fisik di jendela tangki depan printer.',
+            style: TextStyle(fontSize: 11, color: t.textSecondary),
+          ),
+        ],
+      ],
     );
   }
 }
