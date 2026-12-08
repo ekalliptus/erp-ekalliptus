@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -64,6 +65,7 @@ class AppReleaseInfo {
   final List<String> changelog;
   final String? downloadUrl;
   final int? fileSizeBytes;
+  final String? sha256;
   final bool hasApk;
   final bool isMandatory;
   final String publishedAt;
@@ -77,6 +79,7 @@ class AppReleaseInfo {
     required this.changelog,
     required this.downloadUrl,
     this.fileSizeBytes,
+    this.sha256,
     this.hasApk = false,
     required this.isMandatory,
     required this.publishedAt,
@@ -105,6 +108,8 @@ class AppReleaseInfo {
     final parsedSize = rawSize is int
         ? rawSize
         : int.tryParse(rawSize?.toString() ?? '');
+    final rawSha = (json['sha256'] ?? json['file_sha256'])?.toString().trim().toLowerCase() ?? '';
+    final parsedSha = RegExp(r'^[0-9a-f]{64}$').hasMatch(rawSha) ? rawSha : null;
 
     return AppReleaseInfo(
       id: (json['id'] ?? '').toString(),
@@ -115,6 +120,7 @@ class AppReleaseInfo {
       changelog: items,
       downloadUrl: json['download_url']?.toString(),
       fileSizeBytes: parsedSize != null && parsedSize > 0 ? parsedSize : null,
+      sha256: parsedSha,
       hasApk: json['has_apk'] == true,
       isMandatory: json['is_mandatory'] == true,
       publishedAt: (json['published_at'] ?? '').toString(),
@@ -274,7 +280,16 @@ class AppUpdateService {
     }
   }
 
-  Future<bool> _isValidApkFile(File file, {int? expectedBytes}) async {
+  String? _normalizeSha256(Object? raw) {
+    final s = raw?.toString().trim().toLowerCase() ?? '';
+    return RegExp(r'^[0-9a-f]{64}$').hasMatch(s) ? s : null;
+  }
+
+  Future<bool> _isValidApkFile(
+    File file, {
+    int? expectedBytes,
+    String? expectedSha256,
+  }) async {
     if (!await file.exists()) return false;
     final length = await file.length();
     if (length <= 102400) return false;
@@ -282,12 +297,21 @@ class AppUpdateService {
       return false;
     }
     final raf = await file.open();
+    bool hasPkHeader = false;
     try {
       final header = await raf.read(2);
-      return header.length == 2 && header[0] == 0x50 && header[1] == 0x4B;
+      hasPkHeader = header.length == 2 && header[0] == 0x50 && header[1] == 0x4B;
     } finally {
       await raf.close();
     }
+    if (!hasPkHeader) return false;
+    if (expectedSha256 != null) {
+      final digest = await sha256.bind(file.openRead()).first;
+      if (digest.toString().toLowerCase() != expectedSha256) {
+        return false;
+      }
+    }
+    return true;
   }
 
   Future<String> downloadApk(
@@ -299,8 +323,8 @@ class AppUpdateService {
     if (rawUrl.startsWith('/')) {
       rawUrl = '${AppConfig.apiBaseUrl}$rawUrl';
     }
-    if (!rawUrl.startsWith('https://') && !rawUrl.startsWith('http://')) {
-      throw Exception('URL unduhan APK tidak valid.');
+    if (!rawUrl.startsWith('https://')) {
+      throw Exception('URL unduhan APK harus menggunakan HTTPS.');
     }
 
     final dio = Dio(
@@ -314,6 +338,7 @@ class AppUpdateService {
 
     var directUrl = rawUrl;
     int? expectedTotal = release.fileSizeBytes;
+    String? expectedSha256 = _normalizeSha256(release.sha256);
     if (rawUrl.contains('/api/app/download/android')) {
       final sep = rawUrl.contains('?') ? '&' : '?';
       try {
@@ -324,7 +349,7 @@ class AppUpdateService {
         final meta = metaRes.data;
         if (meta is Map) {
           final resolved = meta['download_url']?.toString().trim() ?? '';
-          if (resolved.startsWith('https://') || resolved.startsWith('http://')) {
+          if (resolved.startsWith('https://')) {
             directUrl = resolved;
           }
           final rawSize = meta['file_size_bytes'];
@@ -332,6 +357,7 @@ class AppUpdateService {
           if (parsedSize != null && parsedSize > 0) {
             expectedTotal = parsedSize;
           }
+          expectedSha256 = _normalizeSha256(meta['sha256'] ?? meta['file_sha256']) ?? expectedSha256;
         }
       } on DioException catch (e) {
         if (CancelToken.isCancel(e)) {
@@ -342,6 +368,9 @@ class AppUpdateService {
         // Fallback ke tautan langsung bila metadata JSON gagal diambil.
       }
     }
+    if (!directUrl.startsWith('https://')) {
+      throw Exception('URL unduhan APK langsung harus menggunakan HTTPS.');
+    }
 
     final tempDir = await getTemporaryDirectory();
     final updatesDir = Directory('${tempDir.path}/apk_updates');
@@ -351,7 +380,11 @@ class AppUpdateService {
     final targetFile = File('${updatesDir.path}/MyEkalliptus-v$safeVersion-b${release.buildNumber}.apk');
     final partFile = File('${targetFile.path}.part');
 
-    if (await _isValidApkFile(targetFile, expectedBytes: expectedTotal)) {
+    if (await _isValidApkFile(
+      targetFile,
+      expectedBytes: expectedTotal,
+      expectedSha256: expectedSha256,
+    )) {
       final cachedSize = await targetFile.length();
       onProgress?.call(
         ApkDownloadProgress(receivedBytes: cachedSize, totalBytes: cachedSize),
@@ -401,14 +434,18 @@ class AppUpdateService {
       throw Exception('Gagal mengunduh pembaruan: ${e.message ?? 'koneksi terputus'}');
     }
 
-    final valid = await _isValidApkFile(partFile, expectedBytes: expectedTotal);
+    final valid = await _isValidApkFile(
+      partFile,
+      expectedBytes: expectedTotal,
+      expectedSha256: expectedSha256,
+    );
     if (!valid) {
       if (await partFile.exists()) {
         try {
           await partFile.delete();
         } catch (_) {}
       }
-      throw Exception('Berkas APK tidak valid atau unduhan terputus.');
+      throw Exception('Berkas APK tidak valid atau gagal verifikasi integritas.');
     }
 
     if (await targetFile.exists()) {
@@ -420,7 +457,7 @@ class AppUpdateService {
 
   Future<bool> openUpdateUrl(String url) async {
     final trimmed = url.trim();
-    if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+    if (!trimmed.startsWith('https://')) {
       return false;
     }
     if (kIsWeb || !Platform.isAndroid) {

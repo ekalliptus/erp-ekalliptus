@@ -98,11 +98,15 @@ class _PrinterJobDetailSheetState extends ConsumerState<PrinterJobDetailSheet> {
         _duplex = job.duplex;
         _pageRangeCtrl.text = job.pageRange ?? '';
         _discountCtrl.text = job.discountAmount.toString();
-        if (job.financeAccountId != null) {
+        if (job.financeAccountId != null &&
+            widget.financeAccounts.any((a) => a['id']?.toString() == job.financeAccountId)) {
           _selectedAccountId = job.financeAccountId;
         }
-        if (job.deviceId != null) {
+        if (job.deviceId != null && widget.devices.any((d) => d.id == job.deviceId)) {
           _selectedDeviceId = job.deviceId;
+        } else if (widget.devices.isNotEmpty) {
+          final online = widget.devices.where((d) => d.isOnline).toList();
+          _selectedDeviceId = (online.isNotEmpty ? online.first : widget.devices.first).id;
         }
         _loading = false;
       });
@@ -241,9 +245,28 @@ class _PrinterJobDetailSheetState extends ConsumerState<PrinterJobDetailSheet> {
     if (job == null) return;
     setState(() => _busy = true);
     try {
-      await ref.read(printerRepositoryProvider).reprintJob(job.id);
+      await ref
+          .read(printerRepositoryProvider)
+          .reprintJob(job.id, deviceId: _selectedDeviceId);
       widget.onChanged();
       if (mounted) Navigator.of(context).pop();
+    } catch (err) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err.toString())));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _deleteJobFile() async {
+    final job = _job;
+    if (job == null) return;
+    setState(() => _busy = true);
+    try {
+      await ref.read(printerRepositoryProvider).deleteJobFile(job.id);
+      widget.onChanged();
+      await _load();
     } catch (err) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err.toString())));
@@ -301,12 +324,23 @@ class _PrinterJobDetailSheetState extends ConsumerState<PrinterJobDetailSheet> {
 
     final job = _job!;
     final isPending = job.status == 'pending_approval';
+    final canReject = isPending || job.status == 'queued' || job.status == 'printing';
+    final canReprint =
+        (job.status == 'printed' || job.status == 'failed' || job.status == 'printing') &&
+            job.fileDeletedAt == null;
     final canApprove = widget.profile.hasPermission('printer', 'approve');
     final canUpdate = widget.profile.hasPermission('printer', 'update');
+    final canDelete = widget.profile.hasPermission('printer', 'delete');
     final canFinancePost =
         widget.profile.hasPermission('finance', 'create') || canApprove;
     final calc = _computePreview(job);
     final isImage = job.fileMime.startsWith('image/');
+    final validDeviceValue =
+        widget.devices.any((d) => d.id == _selectedDeviceId) ? _selectedDeviceId : null;
+    final validAccountValue =
+        widget.financeAccounts.any((a) => a['id']?.toString() == _selectedAccountId)
+            ? _selectedAccountId
+            : null;
 
     return ErpBottomSheetFrame(
       title: job.jobCode,
@@ -355,15 +389,20 @@ class _PrinterJobDetailSheetState extends ConsumerState<PrinterJobDetailSheet> {
                     ),
                     TextButton.icon(
                       onPressed: () async {
-                        await Clipboard.setData(ClipboardData(text: _downloadUrl!));
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Tautan dokumen disalin.')),
-                          );
+                        final opened = await ref
+                            .read(printerRepositoryProvider)
+                            .openDocumentUrl(_downloadUrl!);
+                        if (!opened) {
+                          await Clipboard.setData(ClipboardData(text: _downloadUrl!));
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('Tautan dokumen disalin.')),
+                            );
+                          }
                         }
                       },
-                      icon: const Icon(Icons.copy, size: 16),
-                      label: const Text('Salin URL'),
+                      icon: const Icon(Icons.open_in_new, size: 16),
+                      label: const Text('Buka'),
                     ),
                   ],
                 ),
@@ -528,6 +567,25 @@ class _PrinterJobDetailSheetState extends ConsumerState<PrinterJobDetailSheet> {
             const SizedBox(height: 8),
           ],
           if (isPending && canApprove) ...[
+            if (widget.devices.isNotEmpty) ...[
+              DropdownButtonFormField<String>(
+                initialValue: validDeviceValue,
+                decoration: const InputDecoration(labelText: 'Target Print Bridge'),
+                items: widget.devices
+                    .map(
+                      (d) => DropdownMenuItem<String>(
+                        value: d.id,
+                        child: Text(
+                          '${d.deviceName} (${d.isOnline ? 'Online' : 'Offline'})',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (v) => setState(() => _selectedDeviceId = v),
+              ),
+              const SizedBox(height: 10),
+            ],
             if (widget.financeAccounts.isNotEmpty) ...[
               SwitchListTile.adaptive(
                 contentPadding: EdgeInsets.zero,
@@ -537,7 +595,7 @@ class _PrinterJobDetailSheetState extends ConsumerState<PrinterJobDetailSheet> {
               ),
               if (_autoPostFinance)
                 DropdownButtonFormField<String>(
-                  initialValue: _selectedAccountId,
+                  initialValue: validAccountValue,
                   decoration: const InputDecoration(labelText: 'Akun Kas Tujuan'),
                   items: widget.financeAccounts
                       .map(
@@ -560,10 +618,47 @@ class _PrinterJobDetailSheetState extends ConsumerState<PrinterJobDetailSheet> {
               ),
             ),
             const SizedBox(height: 10),
+          ],
+          if (canReprint && canApprove) ...[
+            const SizedBox(height: 10),
+            if (widget.devices.isNotEmpty) ...[
+              DropdownButtonFormField<String>(
+                initialValue: validDeviceValue,
+                decoration: const InputDecoration(labelText: 'Target Bridge Cetak Ulang'),
+                items: widget.devices
+                    .map(
+                      (d) => DropdownMenuItem<String>(
+                        value: d.id,
+                        child: Text(
+                          '${d.deviceName} (${d.isOnline ? 'Online' : 'Offline'})',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (v) => setState(() => _selectedDeviceId = v),
+              ),
+              const SizedBox(height: 8),
+            ],
+            SizedBox(
+              height: 46,
+              child: OutlinedButton.icon(
+                onPressed: _busy ? null : _reprint,
+                icon: const Icon(Icons.refresh),
+                label: Text(
+                  job.status == 'printing' ? 'Reset & Cetak Ulang' : 'Cetak Ulang Sekarang',
+                ),
+              ),
+            ),
+          ],
+          if (canReject && canApprove) ...[
+            const SizedBox(height: 12),
             TextFormField(
               controller: _rejectReasonCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Alasan Penolakan (opsional untuk tolak)',
+              decoration: InputDecoration(
+                labelText: isPending
+                    ? 'Alasan Penolakan (min 2 karakter)'
+                    : 'Alasan Pembatalan Antrean (min 2 karakter)',
               ),
               onChanged: (_) => setState(() {}),
             ),
@@ -573,20 +668,21 @@ class _PrinterJobDetailSheetState extends ConsumerState<PrinterJobDetailSheet> {
               child: OutlinedButton.icon(
                 onPressed: _busy || _rejectReasonCtrl.text.trim().length < 2 ? null : _reject,
                 icon: Icon(Icons.cancel_outlined, color: t.danger),
-                label: Text('Tolak Pesanan', style: TextStyle(color: t.danger)),
+                label: Text(
+                  isPending ? 'Tolak & Hapus File' : 'Batalkan & Hapus File',
+                  style: TextStyle(color: t.danger),
+                ),
               ),
             ),
           ],
-          if ((job.status == 'printed' || job.status == 'failed') &&
-              job.fileDeletedAt == null &&
-              canApprove) ...[
+          if (canDelete && job.fileDeletedAt == null) ...[
             const SizedBox(height: 10),
             SizedBox(
               height: 46,
               child: OutlinedButton.icon(
-                onPressed: _busy ? null : _reprint,
-                icon: const Icon(Icons.refresh),
-                label: const Text('Cetak Ulang'),
+                onPressed: _busy ? null : _deleteJobFile,
+                icon: Icon(Icons.delete_outline, color: t.danger),
+                label: Text('Hapus File Storage', style: TextStyle(color: t.danger)),
               ),
             ),
           ],
@@ -596,7 +692,7 @@ class _PrinterJobDetailSheetState extends ConsumerState<PrinterJobDetailSheet> {
               widget.financeAccounts.isNotEmpty) ...[
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
-              initialValue: _selectedAccountId,
+              initialValue: validAccountValue,
               decoration: const InputDecoration(labelText: 'Akun Kas'),
               items: widget.financeAccounts
                   .map(

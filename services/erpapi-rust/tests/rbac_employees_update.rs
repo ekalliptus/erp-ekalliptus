@@ -431,3 +431,40 @@ async fn role_permissions_can_only_be_replaced_by_an_owner_who_keeps_their_own_a
         .assert_exact_json(json!({ "error": "Forbidden: only owner can update role permissions." }));
     Ok(())
 }
+
+#[laravel::test(app = support::with_sessions)]
+async fn non_owner_cannot_self_promote_or_grant_superior_role_permissions(app: Application) -> laravel::Result<()> {
+    let staff_tok = seed("staff", "hr").await?;
+
+    db::query!("INSERT INTO permissions (module, action) VALUES ('finance', 'approve') ON CONFLICT DO NOTHING")
+        .insert()
+        .await?;
+    let fin_approve_perm =
+        db::query!("SELECT id FROM permissions WHERE module = 'finance' AND action = 'approve' LIMIT 1")
+            .scalar::<laravel::str::Uuid>()
+            .await?
+            .expect("finance:approve exists");
+    let lead_role = "00000000-0000-4000-8000-00000000b199";
+    db::query!("INSERT INTO roles (id, code, name) VALUES ({lead_role}::uuid, 'finance_lead', 'Finance Lead')")
+        .insert()
+        .await?;
+    db::query!("INSERT INTO role_permissions (role_id, permission_id) VALUES ({lead_role}::uuid, {fin_approve_perm})")
+        .insert()
+        .await?;
+
+    // Non-owner cannot change own role_id even to another role.
+    app.patch(format!("{EMPLOYEES}/{CALLER}"))
+        .token(&staff_tok)
+        .json(json!({ "role_id": ROLE_HR }))
+        .await
+        .assert_forbidden();
+
+    // Non-owner cannot assign a role containing permissions they do not possess.
+    app.patch(format!("{EMPLOYEES}/{TARGET}"))
+        .token(&staff_tok)
+        .json(json!({ "role_id": lead_role }))
+        .await
+        .assert_forbidden();
+
+    Ok(())
+}

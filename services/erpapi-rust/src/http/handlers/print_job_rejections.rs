@@ -38,7 +38,7 @@ pub async fn store(
             return Ok(Err(RejectError::NotFound));
         };
 
-        if existing.status != "pending_approval" && existing.status != "queued" {
+        if existing.status != "pending_approval" && existing.status != "queued" && existing.status != "printing" {
             return Ok(Err(RejectError::BadRequest(format!(
                 "Job {} tidak dapat ditolak dari status {}.",
                 existing.job_code, existing.status

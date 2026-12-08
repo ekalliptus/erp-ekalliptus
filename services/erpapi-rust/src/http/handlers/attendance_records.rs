@@ -186,6 +186,18 @@ pub async fn approve(
         let Some(before) = attendance::load_record(tx, attendance_id).await? else {
             return Err(rejected(StatusCode::NOT_FOUND, "Attendance record not found."));
         };
+        if before.employee_id == actor {
+            return Err(rejected(
+                StatusCode::FORBIDDEN,
+                "Anda tidak dapat menyetujui atau menolak absensi milik sendiri.",
+            ));
+        }
+        if before.approved_by.is_some() {
+            return Err(rejected(
+                StatusCode::CONFLICT,
+                "Keputusan persetujuan absensi ini sudah final.",
+            ));
+        }
 
         let note = note.clone().or_else(|| before.note.clone());
         let note_value = note.as_deref();

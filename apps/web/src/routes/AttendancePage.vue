@@ -151,7 +151,7 @@ function acquireBrowserGps(): Promise<{ latitude: number; longitude: number; acc
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       reject(
         new Error(
-          'Browser ini tidak mendukung Geolocation API. Buka Opsi Manual / QR untuk mengisi koordinat.',
+          'Browser ini tidak mendukung Geolocation API. Gunakan perangkat dengan GPS atau aplikasi mobile.',
         ),
       );
       return;
@@ -167,9 +167,9 @@ function acquireBrowserGps(): Promise<{ latitude: number; longitude: number; acc
       (err) => {
         const msg =
           err.code === err.PERMISSION_DENIED
-            ? 'Izin lokasi GPS browser ditolak. Aktifkan izin lokasi atau isi koordinat lewat Opsi Manual / QR.'
+            ? 'Izin lokasi GPS browser ditolak. Aktifkan izin lokasi di browser agar bisa presensi.'
             : err.code === err.TIMEOUT
-              ? 'Pembacaan GPS browser timeout (12 detik). Pastikan lokasi perangkat aktif atau gunakan Opsi Manual / QR.'
+              ? 'Pembacaan GPS browser timeout (12 detik). Pastikan sinyal GPS perangkat aktif.'
               : `Gagal mengambil GPS browser: ${err.message}`;
         reject(new Error(msg));
       },
@@ -1182,14 +1182,14 @@ function submitOfficeForm(): void {
           >
             <ChevronUp v-if="showManualOptions" class="h-3.5 w-3.5" aria-hidden="true" />
             <ChevronDown v-else class="h-3.5 w-3.5" aria-hidden="true" />
-            {{ showManualOptions ? 'Tutup Opsi Manual' : 'Opsi Manual / QR' }}
+            {{ showManualOptions ? 'Tutup Opsi QR & Wajah' : isHrOrOwner ? 'Opsi Manual / QR' : 'Opsi QR & Wajah' }}
           </button>
         </div>
       </div>
 
       <div v-if="showManualOptions" class="space-y-3 border-t border-border pt-4">
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div class="space-y-1">
+        <div :class="['grid grid-cols-1 gap-3', isHrOrOwner ? 'sm:grid-cols-3' : 'sm:grid-cols-1']">
+          <div v-if="isHrOrOwner" class="space-y-1">
             <label for="att-lat" class="block text-xs font-semibold">Latitude Manual</label>
             <input
               id="att-lat"
@@ -1201,7 +1201,7 @@ function submitOfficeForm(): void {
             />
           </div>
 
-          <div class="space-y-1">
+          <div v-if="isHrOrOwner" class="space-y-1">
             <label for="att-lng" class="block text-xs font-semibold">Longitude Manual</label>
             <input
               id="att-lng"

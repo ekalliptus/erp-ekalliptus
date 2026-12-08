@@ -316,7 +316,7 @@ export const updateEmployeeSchema = z.object({
 });
 
 export const presignUploadSchema = z.object({
-  category: z.enum(['receipt', 'selfie', 'product', 'avatar', 'release', 'portfolio', 'print-jobs']),
+  category: z.enum(['receipt', 'selfie', 'product', 'avatar', 'release', 'portfolio', 'blog', 'print-jobs']),
   filename: z.string().trim().min(1).max(160),
   content_type: z.string().trim().min(3).max(120),
 });

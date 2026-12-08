@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -52,9 +53,13 @@ function normalizeColor(rawColor) {
   return { ippColorMode: 'color', renderColor: 'color' };
 }
 
-async function safeResolvePrinter(preferredHost) {
+async function safeResolvePrinter(preferredHost, preferredMdnsHost = null, { subnetScan = false } = {}) {
   try {
-    const printer = await resolvePrinter({ host: preferredHost || null, subnetScan: false });
+    const printer = await resolvePrinter({
+      host: preferredHost || null,
+      mdnsHost: preferredMdnsHost || null,
+      subnetScan,
+    });
     return { online: true, printer, error: null };
   } catch (err) {
     return {
@@ -65,8 +70,8 @@ async function safeResolvePrinter(preferredHost) {
   }
 }
 
-async function runVerifyPrinter(preferredHost) {
-  const probe = await safeResolvePrinter(preferredHost);
+async function runVerifyPrinter(preferredHost, preferredMdnsHost = null) {
+  const probe = await safeResolvePrinter(preferredHost, preferredMdnsHost);
   if (!probe.online || !probe.printer) {
     const report = {
       ok: false,
@@ -118,7 +123,43 @@ async function runVerifyPrinter(preferredHost) {
   return report;
 }
 
-async function executeJobPrint(job, downloadUrl, preferredHost, dryRun) {
+const MAX_BRIDGE_FILE_BYTES = 26_214_400; // 25 MiB
+
+function isIppNetworkRetryable(err) {
+  const msg = String(err?.message || err || '');
+  const code = String(err?.code || '');
+  return (
+    code === 'ECONNREFUSED' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EHOSTUNREACH' ||
+    /ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|tidak terjangkau|timed out/i.test(msg)
+  );
+}
+
+async function downloadBoundedFileBuffer(downloadUrl) {
+  const res = await fetch(downloadUrl, { signal: AbortSignal.timeout(60_000) });
+  if (!res.ok) {
+    throw new Error(`Gagal mengunduh file dokumen (HTTP ${res.status})`);
+  }
+  const declaredLen = Number(res.headers.get('content-length') || '0');
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BRIDGE_FILE_BYTES) {
+    throw new Error('Ukuran file dokumen melebihi batas 25 MB.');
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > MAX_BRIDGE_FILE_BYTES) {
+    throw new Error('Ukuran file dokumen melebihi batas 25 MB.');
+  }
+  return buf;
+}
+
+async function executeJobPrint(
+  job,
+  downloadUrl,
+  preferredHost,
+  preferredMdnsHost,
+  dryRun,
+  onPrinterResolved = null,
+) {
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ekp-print-job-'));
   try {
     if (isOfficeExtension(job.file_name)) {
@@ -130,18 +171,20 @@ async function executeJobPrint(job, downloadUrl, preferredHost, dryRun) {
       }
     }
 
-    const res = await fetch(downloadUrl);
-    if (!res.ok) {
-      throw new Error(`Gagal mengunduh file dokumen (HTTP ${res.status})`);
-    }
-    const fileBuf = Buffer.from(await res.arrayBuffer());
-    const safeName = String(job.file_name || 'document.pdf').replace(/[^A-Za-z0-9._-]/g, '_');
+    const fileBuf = await downloadBoundedFileBuffer(downloadUrl);
+    const cleanedRaw = String(job.file_name || 'document.pdf')
+      .replace(/[^A-Za-z0-9._-]/g, '_')
+      .replace(/^\.+/, '');
+    const safeName = `${crypto.randomUUID().slice(0, 8)}-${cleanedRaw || 'document.pdf'}`;
     const localFilePath = path.join(workDir, safeName);
     await fs.writeFile(localFilePath, fileBuf);
 
-    const probe = await safeResolvePrinter(preferredHost);
+    const probe = await safeResolvePrinter(preferredHost, preferredMdnsHost);
     if (!probe.online || !probe.printer) {
       throw new Error(probe.error || 'Printer HP Smart Tank 583 tidak terjangkau di jaringan Wi-Fi.');
+    }
+    if (typeof onPrinterResolved === 'function' && probe.printer.ip) {
+      onPrinterResolved(probe.printer.ip);
     }
 
     const mediaSpec = getMediaSpec(job.paper_size || 'a4');
@@ -173,33 +216,51 @@ async function executeJobPrint(job, downloadUrl, preferredHost, dryRun) {
       mediaSizeMm: borderless ? { widthMm: mediaSpec.widthMm, heightMm: mediaSpec.heightMm } : null,
     };
 
-    if (dryRun) {
-      const val = await validateJob(probe.printer.ip, ippOpts);
-      if (!val.ok) {
-        throw new Error(`Dry-run Validate-Job ditolak printer (${val.statusName})`);
+    const sendIpp = async (targetIp) => {
+      if (dryRun) {
+        const val = await validateJob(targetIp, ippOpts);
+        if (!val.ok) {
+          throw new Error(`Dry-run Validate-Job ditolak printer (${val.statusName})`);
+        }
+        return {
+          status: 'printed',
+          dry_run: true,
+          ipp_job_id: null,
+          rendered_pages: rendered.renderedPages,
+        };
       }
+
+      const printRes = await printJob(targetIp, {
+        ...ippOpts,
+        data: rendered.pwgBuffer,
+      });
+      if (!printRes.ok) {
+        throw new Error(`Print-Job ditolak printer (${printRes.statusName})`);
+      }
+      const jobAttr = printRes.jobAttributes?.[0] || {};
       return {
         status: 'printed',
-        dry_run: true,
-        ipp_job_id: null,
+        dry_run: false,
+        ipp_job_id: typeof jobAttr['job-id'] === 'number' ? jobAttr['job-id'] : null,
         rendered_pages: rendered.renderedPages,
       };
-    }
-
-    const printRes = await printJob(probe.printer.ip, {
-      ...ippOpts,
-      data: rendered.pwgBuffer,
-    });
-    if (!printRes.ok) {
-      throw new Error(`Print-Job ditolak printer (${printRes.statusName})`);
-    }
-    const jobAttr = printRes.jobAttributes?.[0] || {};
-    return {
-      status: 'printed',
-      dry_run: false,
-      ipp_job_id: typeof jobAttr['job-id'] === 'number' ? jobAttr['job-id'] : null,
-      rendered_pages: rendered.renderedPages,
     };
+
+    try {
+      return await sendIpp(probe.printer.ip);
+    } catch (ippErr) {
+      if (!isIppNetworkRetryable(ippErr)) {
+        throw ippErr;
+      }
+      const rediscovered = await safeResolvePrinter(null, preferredMdnsHost, { subnetScan: true });
+      if (!rediscovered.online || !rediscovered.printer || rediscovered.printer.ip === probe.printer.ip) {
+        throw ippErr;
+      }
+      if (typeof onPrinterResolved === 'function' && rediscovered.printer.ip) {
+        onPrinterResolved(rediscovered.printer.ip);
+      }
+      return await sendIpp(rediscovered.printer.ip);
+    }
   } finally {
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -210,12 +271,13 @@ async function main() {
   const cliDryRun = args.includes('--dry-run');
   const envDryRun = String(process.env.PRINT_DRY_RUN || 'false').toLowerCase() === 'true';
   let serverDryRun = null;
-  let effectiveHost = (process.env.PRINTER_HOST || '192.168.0.5').trim() || null;
+  let effectiveHost = (process.env.PRINTER_HOST || '').trim() || null;
+  let effectiveMdnsHost = (process.env.PRINTER_MDNS_HOST || '').trim() || null;
 
   const isDryRunActive = () => cliDryRun || envDryRun || Boolean(serverDryRun);
 
   if (args.includes('--verify-printer')) {
-    const result = await runVerifyPrinter(effectiveHost);
+    const result = await runVerifyPrinter(effectiveHost, effectiveMdnsHost);
     if (!result.reachable || !result.ok) {
       process.exitCode = 1;
     }
@@ -232,7 +294,7 @@ async function main() {
 
   const activePollMs = parseEnvMs(process.env.BRIDGE_ACTIVE_POLL_MS, 5_000, 1_000);
   const doorbellPollMs = parseEnvMs(process.env.BRIDGE_DOORBELL_POLL_MS, 10_000, 2_000);
-  const idleSyncMs = parseEnvMs(process.env.BRIDGE_IDLE_SYNC_MS, 21_600_000, 60_000);
+  const idleSyncMs = parseEnvMs(process.env.BRIDGE_IDLE_SYNC_MS, 180_000, 60_000);
   const burstWindowMs = parseEnvMs(process.env.BRIDGE_BURST_WINDOW_MS, 180_000, 10_000);
   const fallbackPollMs = parseEnvMs(process.env.BRIDGE_FALLBACK_POLL_MS, 300_000, 30_000);
   const signalRefreshMarginMs = 30 * 60_000;
@@ -378,25 +440,50 @@ async function main() {
     }
   }
 
+  const sentOutboxIds = new Set();
+
+  function rememberSentOutbox(id) {
+    sentOutboxIds.add(id);
+    if (sentOutboxIds.size > 500) {
+      const oldest = sentOutboxIds.values().next().value;
+      if (oldest) sentOutboxIds.delete(oldest);
+    }
+  }
+
   async function processOutboxMessages(messages) {
     if (shuttingDown || openwa.getStatus() !== 'connected') return false;
     if (!Array.isArray(messages) || messages.length === 0) return false;
 
     let sentAny = false;
     for (const msg of messages) {
-      try {
-        const sent = await openwa.sendText(msg.wa_chat_id, msg.message_text);
-        if (sent) {
+      let alreadyDispatched = sentOutboxIds.has(msg.id);
+      if (!alreadyDispatched) {
+        try {
+          const sent = await openwa.sendText(msg.wa_chat_id, msg.message_text);
+          if (!sent) continue;
+          alreadyDispatched = true;
+          rememberSentOutbox(msg.id);
+        } catch (err) {
+          await apiClient
+            .ackOutbox(msg.id, {
+              status: 'failed',
+              error_message: err instanceof Error ? err.message : String(err),
+            })
+            .catch(() => {});
+          continue;
+        }
+      }
+
+      if (alreadyDispatched) {
+        try {
           await apiClient.ackOutbox(msg.id, { status: 'sent' });
           sentAny = true;
+        } catch (ackErr) {
+          console.warn(
+            `[openwa] Pesan outbox ${msg.id} terkirim tetapi ACK gagal:`,
+            ackErr instanceof Error ? ackErr.message : String(ackErr),
+          );
         }
-      } catch (err) {
-        await apiClient
-          .ackOutbox(msg.id, {
-            status: 'failed',
-            error_message: err instanceof Error ? err.message : String(err),
-          })
-          .catch(() => {});
       }
     }
     return sentAny;
@@ -408,22 +495,49 @@ async function main() {
     const runDry = isDryRunActive();
     console.log(`[queue] Memproses ${job.job_code} (${job.file_name}) [dryRun=${runDry}]`);
     try {
-      const result = await executeJobPrint(job, downloadUrl, effectiveHost, runDry);
-      await apiClient.submitJobResult(job.id, result);
-      console.log(
-        `[queue] Selesai ${job.job_code} -> printed (ippJob=${result.ipp_job_id ?? 'dry-run'})`,
-      );
-      return true;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[queue] Gagal mencetak ${job.job_code}:`, msg);
-      await apiClient
-        .submitJobResult(job.id, {
-          status: 'failed',
-          error_message: msg.slice(0, 480),
-          dry_run: runDry,
-        })
-        .catch(() => {});
+      let result;
+      try {
+        result = await executeJobPrint(
+          job,
+          downloadUrl,
+          effectiveHost,
+          effectiveMdnsHost,
+          runDry,
+          (resolvedIp) => {
+            if (resolvedIp) effectiveHost = resolvedIp;
+          },
+        );
+      } catch (printErr) {
+        const msg = printErr instanceof Error ? printErr.message : String(printErr);
+        console.error(`[queue] Gagal mencetak ${job.job_code}:`, msg);
+        await apiClient
+          .submitJobResult(job.id, {
+            status: 'failed',
+            error_message: msg.slice(0, 480),
+            dry_run: runDry,
+          })
+          .catch(() => {});
+        return true;
+      }
+
+      // Physical print (or dry-run) succeeded: never overwrite with 'failed' if result ACK fails temporarily
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await apiClient.submitJobResult(job.id, result);
+          console.log(
+            `[queue] Selesai ${job.job_code} -> printed (ippJob=${result.ipp_job_id ?? 'dry-run'})`,
+          );
+          return true;
+        } catch (ackErr) {
+          console.warn(
+            `[queue] Cetak fisik ${job.job_code} berhasil tetapi lapor status gagal (attempt ${attempt}/3):`,
+            ackErr instanceof Error ? ackErr.message : String(ackErr),
+          );
+          if (attempt < 3) {
+            await new Promise((r) => setTimeout(r, attempt * 2000));
+          }
+        }
+      }
       return true;
     } finally {
       isPrinting = false;
@@ -455,12 +569,17 @@ async function main() {
     syncInFlight = true;
     let activeWork = false;
     try {
-      const probe = await safeResolvePrinter(effectiveHost);
+      const probe = await safeResolvePrinter(effectiveHost, effectiveMdnsHost);
       const p = probe.printer;
+      if (probe.online && p?.ip) {
+        effectiveHost = p.ip;
+      }
+      if (probe.online && p?.mdnsHost) {
+        effectiveMdnsHost = p.mdnsHost;
+      }
       const openwaStatus = openwa.getStatus();
       const pairing = openwa.getPairingState();
-      const syncRes = await apiClient.sync({
-        printer_host: p?.ip || effectiveHost,
+      const syncPayload = {
         printer_model: p?.model || 'HP Smart Tank 580-590 series',
         printer_state: probe.online ? p.stateText : 'offline',
         printer_state_reasons: probe.online
@@ -472,10 +591,14 @@ async function main() {
         openwa_status: openwaStatus,
         openwa_qr_code: openwaStatus === 'qr_required' ? pairing.qrCode : null,
         openwa_link_code: openwaStatus === 'qr_required' ? pairing.linkCode : null,
-        include_job: !isPrinting,
+        include_job: !isPrinting && probe.online,
         include_outbox: openwaStatus === 'connected',
         wa_connected: openwaStatus === 'connected',
-      });
+      };
+      if (probe.online && p?.ip) {
+        syncPayload.printer_host = p.ip;
+      }
+      const syncRes = await apiClient.sync(syncPayload);
 
       consecutiveErrors = 0;
       lastErrorStatus = null;
@@ -485,7 +608,10 @@ async function main() {
         if (typeof syncRes.config.dry_run_mode === 'boolean') {
           serverDryRun = syncRes.config.dry_run_mode;
         }
-        if (typeof syncRes.config.host === 'string' && syncRes.config.host.trim()) {
+        if (typeof syncRes.config.mdns_host === 'string' && syncRes.config.mdns_host.trim()) {
+          effectiveMdnsHost = syncRes.config.mdns_host.trim();
+        }
+        if (!probe.online && typeof syncRes.config.host === 'string' && syncRes.config.host.trim()) {
           effectiveHost = syncRes.config.host.trim();
         }
       }

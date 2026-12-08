@@ -35,11 +35,11 @@ class BiometricGuard {
       final supported = await _auth.isDeviceSupported();
       final canCheck = await _auth.canCheckBiometrics;
       if (!supported && !canCheck) {
-        return true;
+        return false;
       }
       final enrolled = await _auth.getAvailableBiometrics();
       if (enrolled.isEmpty) {
-        return true;
+        return false;
       }
       return await _auth.authenticate(
         localizedReason: reason,

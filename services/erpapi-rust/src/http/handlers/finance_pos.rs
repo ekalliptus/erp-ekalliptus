@@ -309,7 +309,7 @@ pub async fn sales_store(
             let ids_csv = qty_needed_by_item.keys().cloned().collect::<Vec<_>>().join(",");
             let inv_rows = db::query!(
                 tx,
-                "SELECT id, sku, name, unit, cost_price, min_stock, is_active
+                "SELECT id, sku, name, unit, cost_price, sell_price, min_stock, is_active
                  FROM inventory_items
                  WHERE id = ANY(string_to_array({ids_csv}, ',')::uuid[])"
             )
@@ -390,11 +390,16 @@ pub async fn sales_store(
             }
         }
 
+        let can_override_price = user.permissions.contains("finance:approve");
         let mut subtotal: i128 = 0;
         let mut prepared_items = Vec::with_capacity(input.items.len());
         for line in &input.items {
             let meta = line.inventory_item_id.and_then(|id| item_meta_map.get(&id));
-            let line_total_wide = i128::from(line.qty) * i128::from(line.unit_price);
+            let unit_price = match meta {
+                Some(m) if !can_override_price => m.sell_price,
+                _ => line.unit_price,
+            };
+            let line_total_wide = i128::from(line.qty) * i128::from(unit_price);
             subtotal += line_total_wide;
             let line_total =
                 i64::try_from(line_total_wide).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Total line POS terlalu besar."))?;
@@ -410,7 +415,7 @@ pub async fn sales_store(
                 line.item_name.clone(),
                 unit,
                 line.qty,
-                line.unit_price,
+                unit_price,
                 meta.map_or(0, |m| m.cost_price),
                 line_total,
             ));
@@ -448,7 +453,10 @@ pub async fn sales_store(
         );
 
         let before_balance = acc.balance;
-        let next_balance = acc.balance + total_amount_i64;
+        let next_balance = acc
+            .balance
+            .checked_add(total_amount_i64)
+            .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Saldo akun kas overflow."))?;
         db::query!(tx, "UPDATE finance_accounts SET balance = {next_balance} WHERE id = {acc.id}")
             .update()
             .await?;
@@ -751,22 +759,44 @@ pub async fn void(
             return Err(rejected(StatusCode::NOT_FOUND, "Akun kas tidak ditemukan."));
         };
 
-        if acc.balance < sale.total_amount {
-            return Err(rejected(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "Saldo akun {} tidak mencukupi untuk refund/void POS ini.",
-                    acc.name
-                ),
-            ));
-        }
+        let fin_tx_status = if let Some(fin_tx_id) = sale.finance_transaction_id {
+            db::query!(
+                tx,
+                "SELECT status FROM finance_transactions WHERE id = {fin_tx_id} FOR UPDATE"
+            )
+            .scalar::<String>()
+            .await?
+        } else {
+            None
+        };
+        let should_refund = sale.finance_transaction_id.is_none() || fin_tx_status.as_deref() == Some("posted");
 
-        let next_balance = acc.balance - sale.total_amount;
-        db::query!(tx, "UPDATE finance_accounts SET balance = {next_balance} WHERE id = {acc.id}")
-            .update()
-            .await?;
+        let next_balance = if should_refund {
+            if acc.balance < sale.total_amount {
+                return Err(rejected(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Saldo akun {} tidak mencukupi untuk refund/void POS ini.",
+                        acc.name
+                    ),
+                ));
+            }
 
-        if let Some(fin_tx_id) = sale.finance_transaction_id {
+            let next_bal = acc
+                .balance
+                .checked_sub(sale.total_amount)
+                .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Saldo akun kas overflow."))?;
+            db::query!(tx, "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {acc.id}")
+                .update()
+                .await?;
+            next_bal
+        } else {
+            acc.balance
+        };
+
+        if let Some(fin_tx_id) = sale.finance_transaction_id
+            && fin_tx_status.as_deref() != Some("void")
+        {
             db::query!(
                 tx,
                 "UPDATE finance_transactions SET status = 'void' WHERE id = {fin_tx_id}"
@@ -775,7 +805,7 @@ pub async fn void(
             .await?;
         }
 
-        let sale_items = db::query!("SELECT * FROM pos_sale_items WHERE sale_id = {sale.id}")
+        let sale_items = db::query!(tx, "SELECT * FROM pos_sale_items WHERE sale_id = {sale.id}")
             .select_as::<PosSaleItemRow>()
             .await?;
 
@@ -809,7 +839,9 @@ pub async fn void(
                 .await?
                 .unwrap_or(0);
 
-                let next_qty = avail + qty;
+                let next_qty = avail
+                    .checked_add(qty)
+                    .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Stok inventaris overflow."))?;
                 db::query!(
                     tx,
                     "UPDATE inventory_stocks SET qty = {next_qty} WHERE item_id = {item_id} AND warehouse_id = {wh_id}"
@@ -1096,6 +1128,7 @@ struct InvMetaRow {
     name: String,
     unit: String,
     cost_price: i64,
+    sell_price: i64,
     min_stock: i32,
     is_active: bool,
 }

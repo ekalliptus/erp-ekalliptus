@@ -1,6 +1,6 @@
 import { useQueryClient, type QueryKey } from '@tanstack/vue-query';
 import { onScopeDispose, toValue, watch, type MaybeRefOrGetter } from 'vue';
-import { API_BASE_URL, type RealtimeFeed } from './api.ts';
+import { API_BASE_URL, erpApi, type RealtimeFeed } from './api.ts';
 import { getAccessToken } from './auth.ts';
 
 export interface LiveFeedStatus {
@@ -10,7 +10,7 @@ export interface LiveFeedStatus {
 
 export function normalizeSseChannel(
   feed: RealtimeFeed,
-): 'erp:finance' | 'erp:inventory' | 'erp:attendance' | 'erp:printer' {
+): 'erp:finance' | 'erp:inventory' | 'erp:attendance' | 'erp:printer' | 'erp:blog' | 'erp:portfolio' {
   if (feed === 'finance_accounts' || feed === 'finance_transactions' || feed === 'erp:finance') {
     return 'erp:finance';
   }
@@ -19,6 +19,12 @@ export function normalizeSseChannel(
   }
   if (feed === 'erp:printer') {
     return 'erp:printer';
+  }
+  if (feed === 'erp:blog') {
+    return 'erp:blog';
+  }
+  if (feed === 'erp:portfolio') {
+    return 'erp:portfolio';
   }
   return 'erp:attendance';
 }
@@ -63,7 +69,8 @@ export function useErpRealtime(options: {
   };
 
   const startConnection = async (
-    sseChannel: 'erp:finance' | 'erp:inventory' | 'erp:attendance' | 'erp:printer',
+    feed: RealtimeFeed,
+    sseChannel: ReturnType<typeof normalizeSseChannel>,
     forceRefreshToken: boolean,
     epoch: number,
   ) => {
@@ -74,19 +81,27 @@ export function useErpRealtime(options: {
     const token = await getAccessToken(forceRefreshToken).catch(() => null);
     if (disposed || epoch !== connectionEpoch) return;
     if (!token) {
-      scheduleReconnect(sseChannel, 'Sesi login tidak tersedia untuk stream realtime.', epoch);
+      scheduleReconnect(feed, sseChannel, 'Sesi login tidak tersedia untuk stream realtime.', epoch);
+      return;
+    }
+
+    const sealed = await erpApi.realtime.seal(feed).catch(() => null);
+    if (disposed || epoch !== connectionEpoch) return;
+    if (!sealed?.ticket) {
+      scheduleReconnect(feed, sseChannel, 'Gagal membuat tiket stream realtime.', epoch);
       return;
     }
 
     const params = new URLSearchParams({
-      channel: sseChannel,
-      token,
+      channel: sealed.channel || sseChannel,
+      ticket: sealed.ticket,
     });
     if (lastEventId) {
       params.set('after_id', lastEventId);
     }
 
-    const es = new EventSource(`${API_BASE_URL}/api/realtime/events?${params.toString()}`);
+    const streamPath = sealed.stream_path || '/api/realtime/events';
+    const es = new EventSource(`${API_BASE_URL}${streamPath}?${params.toString()}`);
     source = es;
 
     es.addEventListener('connected', () => {
@@ -109,12 +124,13 @@ export function useErpRealtime(options: {
     es.onerror = () => {
       if (disposed || epoch !== connectionEpoch) return;
       closeSource();
-      scheduleReconnect(sseChannel, 'Koneksi SSE terputus, menyambung ulang...', epoch);
+      scheduleReconnect(feed, sseChannel, 'Koneksi SSE terputus, menyambung ulang...', epoch);
     };
   };
 
   const scheduleReconnect = (
-    sseChannel: 'erp:finance' | 'erp:inventory' | 'erp:attendance' | 'erp:printer',
+    feed: RealtimeFeed,
+    sseChannel: ReturnType<typeof normalizeSseChannel>,
     errMsg: string,
     epoch: number,
   ) => {
@@ -125,7 +141,7 @@ export function useErpRealtime(options: {
     clearReconnect();
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      void startConnection(sseChannel, true, epoch);
+      void startConnection(feed, sseChannel, true, epoch);
     }, delayMs);
   };
 
@@ -147,7 +163,7 @@ export function useErpRealtime(options: {
       }
 
       const epoch = connectionEpoch;
-      void startConnection(normalizeSseChannel(feed), false, epoch);
+      void startConnection(feed, normalizeSseChannel(feed), false, epoch);
     },
     { immediate: true },
   );

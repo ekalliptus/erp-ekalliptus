@@ -8,15 +8,18 @@ final printerRepositoryProvider = Provider<PrinterRepository>((ref) {
 });
 
 final printerStatusFilterProvider = StateProvider<String>((ref) => 'all');
+final printerSourceFilterProvider = StateProvider<String>((ref) => 'all');
 final printerSearchQueryProvider = StateProvider<String>((ref) => '');
 
 final printerDashboardProvider =
     FutureProvider.autoDispose.family<PrintJobsBundle, bool>((ref, canViewFinance) async {
   final status = ref.watch(printerStatusFilterProvider);
+  final source = ref.watch(printerSourceFilterProvider);
   final query = ref.watch(printerSearchQueryProvider);
   final repo = ref.watch(printerRepositoryProvider);
   return repo.fetchDashboard(
     status: status,
+    source: source,
     query: query,
     includeFinanceAccounts: canViewFinance,
   );

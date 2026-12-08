@@ -67,6 +67,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
 
     let non_obj = app
         .post(USERNAME_LOOKUP)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.1")
         .json(json!(["bad"]))
         .await;
@@ -75,6 +76,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
 
     let short_user = app
         .post(USERNAME_LOOKUP)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.1")
         .json(json!({ "username": "ab" }))
         .await;
@@ -83,6 +85,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
 
     let bad_chars = app
         .post(USERNAME_LOOKUP)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.1")
         .json(json!({ "username": "budi dev!" }))
         .await;
@@ -90,6 +93,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
     assert!(bad_chars.json()["error"]["fieldErrors"]["username"][0].is_string());
 
     app.post(USERNAME_LOOKUP)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.10")
         .json(json!({ "username": "  BUDI.DEV  " }))
         .await
@@ -97,6 +101,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
         .assert_exact_json(json!({ "email": "budi@ekalliptus.com" }));
 
     app.post(USERNAME_LOOKUP)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.10")
         .json(json!({ "username": "siti.off" }))
         .await
@@ -104,6 +109,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
         .assert_exact_json(json!({ "email": null }));
 
     app.post(USERNAME_LOOKUP)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.10")
         .json(json!({ "username": "tidak.ada" }))
         .await
@@ -113,6 +119,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
     // 3 requests already used on 198.51.100.10; 7 more succeed (limit 10 / 60s), 11th hits 429.
     for _ in 0..7 {
         app.post(USERNAME_LOOKUP)
+            .header("cf-ray", "test-ray")
             .header("cf-connecting-ip", "198.51.100.10")
             .json(json!({ "username": "budi.dev" }))
             .await
@@ -120,6 +127,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
     }
 
     app.post(USERNAME_LOOKUP)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.10")
         .json(json!({ "username": "budi.dev" }))
         .await
@@ -127,6 +135,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
         .assert_exact_json(json!({ "error": "Terlalu banyak percobaan. Coba lagi sebentar." }));
 
     app.post(USERNAME_LOOKUP)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.11")
         .json(json!({ "username": "budi.dev" }))
         .await
@@ -135,6 +144,7 @@ async fn username_lookup_validates_finds_active_only_and_enforces_rate_limit(app
 
     app.travel(61.seconds());
     app.post(USERNAME_LOOKUP)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.10")
         .json(json!({ "username": "budi.dev" }))
         .await
@@ -164,6 +174,7 @@ async fn claim_preview_validates_code_checks_status_and_returns_employee_preview
 
     let bad = app
         .post(CLAIM_PREVIEW)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.2")
         .json(json!({ "code": "12345" }))
         .await;
@@ -171,6 +182,7 @@ async fn claim_preview_validates_code_checks_status_and_returns_employee_preview
     assert!(bad.json()["error"]["fieldErrors"]["code"][0].is_string());
 
     app.post(CLAIM_PREVIEW)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.20")
         .json(json!({ "code": "MISSING99" }))
         .await
@@ -178,6 +190,7 @@ async fn claim_preview_validates_code_checks_status_and_returns_employee_preview
         .assert_exact_json(json!({ "error": "Kode aktivasi tidak ditemukan atau sudah digunakan." }));
 
     app.post(CLAIM_PREVIEW)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.20")
         .json(json!({ "code": "LINKED99" }))
         .await
@@ -185,6 +198,7 @@ async fn claim_preview_validates_code_checks_status_and_returns_employee_preview
         .assert_exact_json(json!({ "error": "Akun karyawan ini sudah aktif dan tertaut." }));
 
     app.post(CLAIM_PREVIEW)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.20")
         .json(json!({ "code": "INACTIVE9" }))
         .await
@@ -192,6 +206,7 @@ async fn claim_preview_validates_code_checks_status_and_returns_employee_preview
         .assert_exact_json(json!({ "error": "Akun karyawan ini sedang dinonaktifkan. Hubungi owner/HR." }));
 
     app.post(CLAIM_PREVIEW)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.20")
         .json(json!({ "code": "  okcode12  " }))
         .await
@@ -211,6 +226,7 @@ async fn claim_preview_validates_code_checks_status_and_returns_employee_preview
     // 4 attempts already made on 198.51.100.20; 8 more pass (limit 12 / 60s), 13th hits 429.
     for _ in 0..8 {
         app.post(CLAIM_PREVIEW)
+            .header("cf-ray", "test-ray")
             .header("cf-connecting-ip", "198.51.100.20")
             .json(json!({ "code": "OKCODE12" }))
             .await
@@ -218,6 +234,7 @@ async fn claim_preview_validates_code_checks_status_and_returns_employee_preview
     }
 
     app.post(CLAIM_PREVIEW)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.20")
         .json(json!({ "code": "OKCODE12" }))
         .await
@@ -266,6 +283,7 @@ async fn activate_account_creates_new_supabase_user_links_employee_sets_username
 
     let bad = app
         .post(ACTIVATE_ACCOUNT)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.3")
         .json(json!({ "code": "123", "password": "short" }))
         .await;
@@ -274,6 +292,7 @@ async fn activate_account_creates_new_supabase_user_links_employee_sets_username
     assert!(bad.json()["error"]["fieldErrors"]["password"][0].is_string());
 
     app.post(ACTIVATE_ACCOUNT)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.31")
         .json(json!({ "code": "NOPE0000", "password": "password123" }))
         .await
@@ -281,6 +300,7 @@ async fn activate_account_creates_new_supabase_user_links_employee_sets_username
         .assert_exact_json(json!({ "error": "Kode aktivasi tidak ditemukan atau sudah digunakan." }));
 
     app.post(ACTIVATE_ACCOUNT)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.31")
         .json(json!({ "code": "ACTLNK02", "password": "password123" }))
         .await
@@ -288,6 +308,7 @@ async fn activate_account_creates_new_supabase_user_links_employee_sets_username
         .assert_exact_json(json!({ "error": "Akun karyawan ini sudah aktif dan tertaut." }));
 
     app.post(ACTIVATE_ACCOUNT)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.31")
         .json(json!({ "code": "ACTOFF03", "password": "password123" }))
         .await
@@ -295,6 +316,7 @@ async fn activate_account_creates_new_supabase_user_links_employee_sets_username
         .assert_exact_json(json!({ "error": "Akun karyawan ini sedang dinonaktifkan. Hubungi owner/HR." }));
 
     app.post(ACTIVATE_ACCOUNT)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.31")
         .json(json!({ "code": "ACTNEW01", "password": "password123", "username": "  TAKEN.NAME  " }))
         .await
@@ -304,6 +326,7 @@ async fn activate_account_creates_new_supabase_user_links_employee_sets_username
     http.assert_nothing_sent();
 
     app.post(ACTIVATE_ACCOUNT)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.32")
         .header("x-platform", "flutter")
         .json(json!({ "code": "  actnew01 ", "password": "rahasia123", "username": "  ANDI.BARU " }))
@@ -408,6 +431,7 @@ async fn activate_account_updates_existing_supabase_user_on_422_and_enforces_rat
     );
 
     app.post(ACTIVATE_ACCOUNT)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.40")
         .json(json!({
             "code": "ACT422OK",
@@ -456,6 +480,7 @@ async fn activate_account_updates_existing_supabase_user_on_422_and_enforces_rat
     // 1 attempt used on 198.51.100.40; 4 more hit the endpoint (404 now that claim_code_hash was cleared), 6th hits 429.
     for _ in 0..4 {
         app.post(ACTIVATE_ACCOUNT)
+            .header("cf-ray", "test-ray")
             .header("cf-connecting-ip", "198.51.100.40")
             .json(json!({ "code": "ACT422OK", "password": "rahasia422" }))
             .await
@@ -463,6 +488,7 @@ async fn activate_account_updates_existing_supabase_user_on_422_and_enforces_rat
     }
 
     app.post(ACTIVATE_ACCOUNT)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.40")
         .json(json!({ "code": "ACT422OK", "password": "rahasia422" }))
         .await
@@ -488,6 +514,7 @@ async fn auth_claim_verifies_jwt_email_links_employee_and_handles_conflicts_and_
     .await?;
 
     app.post(AUTH_CLAIM)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.51")
         .json(json!({ "code": "CLAIMME88" }))
         .await
@@ -495,6 +522,7 @@ async fn auth_claim_verifies_jwt_email_links_employee_and_handles_conflicts_and_
         .assert_exact_json(json!({ "error": "Unauthorized: missing Bearer token." }));
 
     app.post(AUTH_CLAIM)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.51")
         .token("not-a-valid-jwt")
         .json(json!({ "code": "CLAIMME88" }))
@@ -505,6 +533,7 @@ async fn auth_claim_verifies_jwt_email_links_employee_and_handles_conflicts_and_
     // Valid token from support::session_token omits `email` claim -> must reject 401.
     let no_email_token = support::session_token("supa-no-email").await;
     app.post(AUTH_CLAIM)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.51")
         .token(&no_email_token)
         .json(json!({ "code": "CLAIMME88" }))
@@ -516,6 +545,7 @@ async fn auth_claim_verifies_jwt_email_links_employee_and_handles_conflicts_and_
 
     let invalid_code = app
         .post(AUTH_CLAIM)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.51")
         .token(&claim_token)
         .json(json!({ "code": "123" }))
@@ -524,6 +554,7 @@ async fn auth_claim_verifies_jwt_email_links_employee_and_handles_conflicts_and_
     assert!(invalid_code.json()["error"]["fieldErrors"]["code"][0].is_string());
 
     app.post(AUTH_CLAIM)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.51")
         .token(&claim_token)
         .json(json!({ "code": "WRONGCODE" }))
@@ -533,6 +564,7 @@ async fn auth_claim_verifies_jwt_email_links_employee_and_handles_conflicts_and_
 
     let claimed_token = email_session_token("supa-other-sub", "claimed@ekalliptus.com");
     app.post(AUTH_CLAIM)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.52")
         .token(&claimed_token)
         .json(json!({ "code": "ANYCODE1" }))
@@ -541,6 +573,7 @@ async fn auth_claim_verifies_jwt_email_links_employee_and_handles_conflicts_and_
         .assert_exact_json(json!({ "error": "Karyawan ini sudah diklaim akun lain." }));
 
     app.post(AUTH_CLAIM)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.52")
         .token(&claim_token)
         .json(json!({ "code": "  claimme88  " }))
@@ -569,6 +602,7 @@ async fn auth_claim_verifies_jwt_email_links_employee_and_handles_conflicts_and_
     // 2 calls already made on 198.51.100.52; 3 more reach 5, 6th hits 429.
     for _ in 0..3 {
         app.post(AUTH_CLAIM)
+            .header("cf-ray", "test-ray")
             .header("cf-connecting-ip", "198.51.100.52")
             .token(&claim_token)
             .json(json!({ "code": "CLAIMME88" }))
@@ -577,6 +611,7 @@ async fn auth_claim_verifies_jwt_email_links_employee_and_handles_conflicts_and_
     }
 
     app.post(AUTH_CLAIM)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.52")
         .token(&claim_token)
         .json(json!({ "code": "CLAIMME88" }))

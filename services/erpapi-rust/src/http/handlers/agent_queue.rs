@@ -1,7 +1,7 @@
 use laravel::db;
 use laravel::prelude::*;
 use laravel::str::Uuid;
-use laravel::time::Timestamp;
+use laravel::time::{Timestamp, ToSpan};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -10,29 +10,80 @@ use crate::actions::realtime::emit_erp_event_in_tx;
 use crate::models::print_device::parse_uuid;
 use crate::models::{PrintDevice, PrintJob};
 
-/// Gives the bridge the next queued job it may print, or nothing. Signing the download URL happens
-/// inside the same transaction, so a failed signature leaves the job queued for the next attempt.
+#[derive(db::FromRow)]
+struct CandidateJobRow {
+    id: Uuid,
+    device_id: Option<Uuid>,
+}
+
+/// Gives the bridge the next queued job it may print, or nothing.
+/// Releases stale printing jobs after 10 minutes, commits the DB claim before calling external storage,
+/// rolls back the job cleanly if download signing fails, and emits audit/events once URL signing succeeds.
 pub(super) async fn claim(device_id: Uuid) -> laravel::Result<(Option<PrintJob>, Option<String>)> {
-    db::transaction(async |tx| {
-        let now = laravel::now().timestamp();
+    let claimed = db::transaction(async |tx| {
+        let now_dt = laravel::now();
+        let now = now_dt.timestamp();
+        let stale_cutoff = now_dt.minus(10.minutes()).timestamp();
+        db::query!(
+            tx,
+            "UPDATE print_jobs
+             SET status = 'failed',
+                 error_message = 'Timeout mencetak: bridge tidak mengirim hasil dalam 10 menit.',
+                 updated_at = {now}
+             WHERE status = 'printing' AND updated_at < {stale_cutoff}"
+        )
+        .update()
+        .await?;
+
+        let Some(candidate) = db::query!(
+            tx,
+            "SELECT id, device_id FROM print_jobs
+             WHERE status = 'queued' AND (device_id IS NULL OR device_id = {device_id})
+             ORDER BY created_at, id
+             LIMIT 1
+             FOR UPDATE SKIP LOCKED"
+        )
+        .select_one_as::<CandidateJobRow>()
+        .await?
+        else {
+            return Ok(None);
+        };
+
         let job = db::query!(
             tx,
             "UPDATE print_jobs
              SET status = 'printing', device_id = {device_id}, updated_at = {now}
-             WHERE id = (
-                 SELECT id FROM print_jobs
-                 WHERE status = 'queued' AND (device_id IS NULL OR device_id = {device_id})
-                 ORDER BY created_at, id
-                 LIMIT 1
-                 FOR UPDATE SKIP LOCKED
-             )
+             WHERE id = {candidate.id}
              RETURNING *"
         )
         .update_returning_as::<PrintJob>()
         .await?;
-        let Some(job) = job else { return Ok((None, None)) };
-        let download_url = agent_storage::download(&job.file_object_key).await?;
+        let Some(job) = job else { return Ok(None) };
 
+        Ok(Some((job, candidate.device_id)))
+    })
+    .await?;
+
+    let Some((job, prev_device_id)) = claimed else {
+        return Ok((None, None));
+    };
+
+    let download_url = match agent_storage::download(&job.file_object_key).await {
+        Ok(download_url) => download_url,
+        Err(err) => {
+            let revert_now = laravel::now().timestamp();
+            let _ = db::query!(
+                "UPDATE print_jobs
+                 SET status = 'queued', device_id = {prev_device_id}, updated_at = {revert_now}
+                 WHERE id = {job.id} AND status = 'printing'"
+            )
+            .update()
+            .await;
+            return Err(err);
+        }
+    };
+
+    db::transaction(async |tx| {
         let entity = job.id.to_string();
         let before = json!({ "status": "queued" });
         let after = json!({ "status": "printing", "device_id": device_id });
@@ -45,10 +96,11 @@ pub(super) async fn claim(device_id: Uuid) -> laravel::Result<(Option<PrintJob>,
         .await?;
         let event = json!({ "job_id": job.id, "job_code": job.job_code, "device_id": device_id });
         emit_erp_event_in_tx(tx, "erp:printer", "job_claimed", &event).await?;
-
-        Ok((Some(job), Some(download_url)))
+        Ok(())
     })
-    .await
+    .await?;
+
+    Ok((Some(job), Some(download_url)))
 }
 
 /// `POST /api/print-agent/jobs/claim-next`.
@@ -86,13 +138,18 @@ impl OutboxMessage {
 
 /// WhatsApp replies waiting for this bridge, oldest first, while they still have attempts left.
 pub(super) async fn pending(device_id: Uuid) -> laravel::Result<Vec<Value>> {
-    let rows = db::query!(
-        "SELECT * FROM print_wa_outbox
-         WHERE status = 'pending' AND attempt_count < 5 AND (device_id = {device_id} OR device_id IS NULL)
-         ORDER BY created_at, id
-         LIMIT 20"
-    )
-    .select_as::<OutboxMessage>()
+    let rows = db::transaction(async |tx| {
+        db::query!(
+            tx,
+            "SELECT * FROM print_wa_outbox
+             WHERE status = 'pending' AND attempt_count < 5 AND (device_id = {device_id} OR device_id IS NULL)
+             ORDER BY created_at, id
+             LIMIT 20
+             FOR UPDATE SKIP LOCKED"
+        )
+        .select_as::<OutboxMessage>()
+        .await
+    })
     .await?;
 
     Ok(rows.iter().map(OutboxMessage::to_json).collect())

@@ -43,9 +43,9 @@ pub async fn update(
             return Ok(Err(JobError::NotFound));
         };
 
-        if existing.status != "pending_approval" {
+        if existing.status != "pending_approval" && existing.status != "failed" {
             return Ok(Err(JobError::BadRequest(
-                "Opsi cetak hanya bisa diubah saat status menunggu persetujuan (pending_approval).".to_owned(),
+                "Opsi cetak hanya bisa diubah saat status menunggu persetujuan atau gagal.".to_owned(),
             )));
         }
 

@@ -11,7 +11,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDER_PS1 = path.join(__dirname, 'render-pages.ps1');
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.tif', '.tiff']);
-const HTML_EXTS = new Set(['.html', '.htm', '.svg', '.webp']);
+const IMAGE_WRAPPER_EXTS = new Set(['.webp']);
+const BLOCKED_EXTERNAL_WEB_EXTS = new Set(['.html', '.htm', '.xhtml', '.mhtml', '.svg', '.svgz']);
 const MD_EXTS = new Set(['.md', '.markdown']);
 const OFFICE_EXTS = new Set(['.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt', '.odt', '.ods', '.odp']);
 
@@ -63,6 +64,9 @@ export function parsePageRanges(spec, totalPages = null) {
       const end = Number(rangeMatch[2]);
       if (start < 1 || end < start) {
         throw new Error(`Rentang halaman tidak valid: "${part}"`);
+      }
+      if (end - start > 2000 || nums.size + (end - start + 1) > 2000) {
+        throw new Error('Rentang halaman melebihi batas maksimal 2000 halaman.');
       }
       for (let i = start; i <= end; i++) nums.add(i);
     } else if (/^\d+$/.test(part)) {
@@ -439,6 +443,9 @@ export async function htmlToPdf(htmlContentOrFilePath, outPdfPath, { isFilePath 
       '--no-first-run',
       '--no-default-browser-check',
       '--no-pdf-header-footer',
+      '--proxy-server=http://127.0.0.1:1',
+      '--disable-extensions',
+      '--disable-background-networking',
       `--user-data-dir=${profileDir}`,
       `--print-to-pdf=${outPdfPath}`,
       pathToFileURL(targetPath).href,
@@ -565,7 +572,11 @@ export async function renderInputToPwg({
       } else if (IMAGE_EXTS.has(ext)) {
         rasterSourcePath = resolved;
         if (effectiveMarginMm === null) effectiveMarginMm = borderless ? 0 : 5;
-      } else if (HTML_EXTS.has(ext)) {
+      } else if (BLOCKED_EXTERNAL_WEB_EXTS.has(ext)) {
+        throw new Error(
+          `Format ${ext} dinonaktifkan demi keamanan. Simpan dokumen sebagai PDF atau gambar PNG/JPG terlebih dahulu.`,
+        );
+      } else if (IMAGE_WRAPPER_EXTS.has(ext)) {
         const pdfPath = path.join(workDir, 'doc.pdf');
         await htmlToPdf(resolved, pdfPath, {
           isFilePath: true,

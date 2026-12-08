@@ -699,18 +699,49 @@ class ApiClient {
     return _request<Map<String, dynamic>>('GET', '/api/print/devices');
   }
 
+  Future<Map<String, dynamic>> registerPrintDevice(Map<String, dynamic> body) async {
+    return _request<Map<String, dynamic>>('POST', '/api/print/devices', data: body);
+  }
+
+  Future<Map<String, dynamic>> updatePrintDevice(String id, Map<String, dynamic> body) async {
+    return _request<Map<String, dynamic>>('PATCH', '/api/print/devices/$id', data: body);
+  }
+
+  Future<Map<String, dynamic>> rotatePrintDeviceToken(String id) async {
+    return _request<Map<String, dynamic>>('POST', '/api/print/devices/$id/rotate-token');
+  }
+
+  Future<Map<String, dynamic>> deletePrintDevice(String id) async {
+    return _request<Map<String, dynamic>>('DELETE', '/api/print/devices/$id');
+  }
+
+  Future<Map<String, dynamic>> sendPrintDeviceWhatsappAction(
+    String id,
+    Map<String, dynamic> body,
+  ) async {
+    return _request<Map<String, dynamic>>('POST', '/api/print/devices/$id/whatsapp', data: body);
+  }
+
   Future<Map<String, dynamic>> fetchPrintPricing() async {
     return _request<Map<String, dynamic>>('GET', '/api/print/pricing');
   }
 
+  Future<Map<String, dynamic>> upsertPrintPricing(Map<String, dynamic> body) async {
+    return _request<Map<String, dynamic>>('PUT', '/api/print/pricing', data: body);
+  }
+
   Future<Map<String, dynamic>> fetchPrintJobs({
     String? status,
+    String? source,
     String? query,
     int limit = 60,
   }) async {
     final params = <String, String>{'limit': '$limit'};
     if (status != null && status.isNotEmpty && status != 'all') {
       params['status'] = status;
+    }
+    if (source != null && source.isNotEmpty && source != 'all') {
+      params['source'] = source;
     }
     if (query != null && query.trim().isNotEmpty) {
       params['q'] = query.trim();
@@ -746,8 +777,12 @@ class ApiClient {
     );
   }
 
-  Future<Map<String, dynamic>> reprintPrintJob(String id) async {
-    return _request<Map<String, dynamic>>('POST', '/api/print/jobs/$id/reprint');
+  Future<Map<String, dynamic>> reprintPrintJob(String id, {String? deviceId}) async {
+    return _request<Map<String, dynamic>>(
+      'POST',
+      '/api/print/jobs/$id/reprint',
+      data: deviceId != null && deviceId.trim().isNotEmpty ? {'device_id': deviceId.trim()} : null,
+    );
   }
 
   Future<Map<String, dynamic>> postPrintJobFinance(String id, String financeAccountId) async {
@@ -756,5 +791,9 @@ class ApiClient {
       '/api/print/jobs/$id/post-finance',
       data: {'finance_account_id': financeAccountId},
     );
+  }
+
+  Future<Map<String, dynamic>> deletePrintJobFile(String id) async {
+    return _request<Map<String, dynamic>>('DELETE', '/api/print/jobs/$id/file');
   }
 }

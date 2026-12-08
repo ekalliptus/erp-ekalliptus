@@ -20,7 +20,14 @@ const EMP_PORTFOLIO: &str = "00000000-0000-4000-8000-00000000a113";
 const EMP_STAFF: &str = "00000000-0000-4000-8000-00000000a114";
 
 fn with_ai_sessions() -> Application {
-    support::with_sessions_env(&[("AI_ENCRYPTION_KEY", "test-master-secret-32-chars-minimum")])
+    use std::net::{IpAddr, Ipv4Addr};
+    support::sessions_builder(&[("AI_ENCRYPTION_KEY", "test-master-secret-32-chars-minimum")])
+        .with_services(|services| {
+            services.instance(app::actions::web_fetch::PublicDnsResolver::from_fn(|_host| {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+            }));
+        })
+        .create()
 }
 
 async fn seed_ai_actors() -> laravel::Result<(String, String, String, String)> {
@@ -399,6 +406,7 @@ async fn ai_test_connection_handles_missing_key_retry_on_length_errors_and_rate_
             "feature_key": "consult",
             "is_enabled": true,
             "provider": "openrouter",
+            "api_key": "sk-router-secret-1234",
             "model": "openai/gpt-4o-mini",
             "system_prompt": "Asisten OpenRouter",
             "temperature": 0.7,
@@ -713,5 +721,63 @@ async fn ai_portfolio_autofill_fetches_public_webpage_context_and_blocks_private
             && user_msg.contains("EL-Saver App")
     });
     http.assert_not_sent(|req| req.url().contains("private-redir.example.test"));
+    Ok(())
+}
+
+#[laravel::test(app = with_ai_public_dns_sessions)]
+async fn ai_admin_clears_api_key_on_provider_or_endpoint_change_and_blocks_private_dns_rebind(
+    app: Application,
+) -> laravel::Result<()> {
+    let (tok_admin, _tok_viewer, _tok_portfolio, _tok_staff) = seed_ai_actors().await?;
+    app.get(format!("{AI_BASE}/config")).token(&tok_admin).await.assert_ok();
+
+    app.put(format!("{AI_BASE}/config"))
+        .token(&tok_admin)
+        .json(json!({
+            "feature_key": "consult",
+            "is_enabled": true,
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "api_key": "sk-original-secret-9999",
+            "system_prompt": "Prompt",
+            "temperature": 0.7,
+            "max_tokens": 512
+        }))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "config": { "has_api_key": true } }));
+
+    // Changing provider/custom_endpoint without supplying a new api_key must clear the stored key.
+    app.put(format!("{AI_BASE}/config"))
+        .token(&tok_admin)
+        .json(json!({
+            "feature_key": "consult",
+            "is_enabled": true,
+            "provider": "custom",
+            "custom_endpoint": "https://private-redir.example.test/v1",
+            "model": "custom-model",
+            "system_prompt": "Prompt",
+            "temperature": 0.7,
+            "max_tokens": 512
+        }))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "config": { "has_api_key": false, "api_key_masked": "" } }));
+
+    // Calling test with a private-DNS custom endpoint and fresh key must fail SSRF DNS check before sending HTTP.
+    let http = client::fake();
+    app.post(format!("{AI_BASE}/test"))
+        .token(&tok_admin)
+        .json(json!({
+            "feature_key": "consult",
+            "provider": "custom",
+            "custom_endpoint": "https://private-redir.example.test/v1",
+            "model": "custom-model",
+            "api_key": "sk-attacker-probe"
+        }))
+        .await
+        .assert_bad_request();
+    http.assert_nothing_sent();
+
     Ok(())
 }

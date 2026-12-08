@@ -10,7 +10,7 @@
   ],
   "scripts": {
     "tokens:sync": "node packages/tokens/scripts/sync-tokens.mjs",
-    "db:push": "drizzle-kit push --force",
+    "db:push": "drizzle-kit push",
     "db:generate": "drizzle-kit generate",
     "db:seed": "tsx packages/db/src/seed.ts",
     "build:db": "tsc -p packages/db/tsconfig.json --noEmit",

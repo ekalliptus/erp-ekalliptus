@@ -20,11 +20,17 @@ const EMP_STAFF: &str = "00000000-0000-4000-8000-00000000b313";
 const BLOG_POST_ID: &str = "00000000-0000-4000-8000-00000000b399";
 
 fn with_blog_ai_sessions() -> Application {
+    use std::net::{IpAddr, Ipv4Addr};
     support::sessions_builder(&[
         ("AI_ENCRYPTION_KEY", "test-master-secret-32-chars-minimum"),
         ("SUPABASE_INTERNAL_URL", "http://supabase.internal.test"),
         ("SUPABASE_SERVICE_ROLE_KEY", "service-role-secret"),
     ])
+    .with_services(|services| {
+        services.instance(app::actions::web_fetch::PublicDnsResolver::from_fn(|_host| {
+            Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+        }));
+    })
     .create()
 }
 

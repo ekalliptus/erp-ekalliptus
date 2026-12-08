@@ -5,7 +5,7 @@ use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
-pub const HEARTBEAT_ONLINE_WINDOW_MS: i64 = 7 * 60 * 60 * 1000;
+pub const HEARTBEAT_ONLINE_WINDOW_MS: i64 = 15 * 60 * 1000;
 pub const QR_FRESHNESS_WINDOW_MS: i64 = 90_000;
 pub const DEFAULT_PRINTER_MODEL: &str = "HP Smart Tank 580-590 series";
 

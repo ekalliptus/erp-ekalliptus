@@ -1,3 +1,75 @@
+import 'dart:typed_data';
+
+const List<String> kPrintPaperSizes = ['a4', 'f4', 'legal', 'letter', 'a5', '4x6', '5x7'];
+const List<String> kPrintColorModes = ['color', 'mono'];
+const List<String> kPrintQualities = ['draft', 'normal', 'high'];
+const List<String> kPrintOrientations = ['auto', 'portrait', 'landscape'];
+const List<String> kPrintFits = ['contain', 'cover', 'stretch'];
+
+class PickedPrintDocument {
+  final String name;
+  final String mime;
+  final int size;
+  final Uint8List bytes;
+
+  const PickedPrintDocument({
+    required this.name,
+    required this.mime,
+    required this.size,
+    required this.bytes,
+  });
+}
+
+const Map<String, String> _reasonLabels = {
+  'media-empty-report': 'Baki kertas kosong (cek & isi ulang kertas)',
+  'media-empty': 'Kertas printer habis',
+  'media-needed': 'Printer menunggu kertas dimasukkan',
+  'media-jam': 'Kertas macet di dalam printer',
+  'toner-empty': 'Tinta / toner habis',
+  'marker-supply-empty': 'Tinta warna printer habis',
+  'marker-supply-low': 'Tinta printer menipis',
+  'toner-low': 'Tinta / toner menipis',
+  'offline': 'Printer tidak merespons di Wi-Fi',
+  'paused': 'Antrean printer sedang dijeda',
+  'door-open': 'Penutup printer terbuka',
+  'cover-open': 'Penutup printer terbuka',
+};
+
+String? formatPrintDeviceReasons(List<String> reasons) {
+  final normalized = reasons
+      .map((r) => r.trim())
+      .where((r) => r.isNotEmpty && r != 'none' && r != 'other')
+      .toList(growable: false);
+  if (normalized.isEmpty) return null;
+  return normalized.map((r) => _reasonLabels[r.toLowerCase()] ?? r).join('; ');
+}
+
+({String label, String severity}) getPrintDeviceHealth(PrintDevice dev) {
+  if (!dev.isOnline) {
+    return (label: 'Bridge Offline', severity: 'danger');
+  }
+  final reasons = dev.printerStateReasons.map((r) => r.trim().toLowerCase()).toSet();
+  if (dev.printerState == 'stopped' ||
+      reasons.contains('media-jam') ||
+      reasons.contains('door-open') ||
+      reasons.contains('cover-open') ||
+      reasons.contains('offline')) {
+    return (label: 'Printer Bermasalah (${dev.printerState})', severity: 'danger');
+  }
+  if (reasons.contains('media-empty-report') ||
+      reasons.contains('media-empty') ||
+      reasons.contains('media-needed') ||
+      reasons.contains('marker-supply-empty') ||
+      reasons.contains('marker-supply-low') ||
+      reasons.contains('toner-low')) {
+    return (label: 'Perlu Cek Printer (${dev.printerState})', severity: 'warning');
+  }
+  if (dev.printerState == 'processing') {
+    return (label: 'Sedang Mencetak', severity: 'info');
+  }
+  return (label: 'Bridge Online (${dev.printerState})', severity: 'success');
+}
+
 BigInt parseBigIntStrict(Object? raw, {BigInt? fallback}) {
   if (raw == null) return fallback ?? BigInt.zero;
   if (raw is BigInt) return raw;
@@ -38,8 +110,16 @@ class PrintDevice {
   final bool isOnline;
   final String? lastHeartbeatAt;
   final String printerState;
+  final List<String> printerStateReasons;
   final List<PrintInkMarker> inkLevels;
   final String openwaStatus;
+  final String? openwaQrCode;
+  final String? openwaLinkCode;
+  final String? openwaQrUpdatedAt;
+  final bool dryRunMode;
+  final String? pendingCommand;
+  final String? pendingCommandAt;
+  final String? lastCommandResult;
 
   const PrintDevice({
     required this.id,
@@ -51,8 +131,16 @@ class PrintDevice {
     required this.isOnline,
     this.lastHeartbeatAt,
     required this.printerState,
+    this.printerStateReasons = const [],
     required this.inkLevels,
     required this.openwaStatus,
+    this.openwaQrCode,
+    this.openwaLinkCode,
+    this.openwaQrUpdatedAt,
+    this.dryRunMode = false,
+    this.pendingCommand,
+    this.pendingCommandAt,
+    this.lastCommandResult,
   });
 
   factory PrintDevice.fromJson(Map<String, dynamic> json) {
@@ -67,6 +155,14 @@ class PrintDevice {
         }
       }
     }
+    final reasonsRaw = json['printer_state_reasons'];
+    final reasons = <String>[];
+    if (reasonsRaw is List) {
+      for (final r in reasonsRaw) {
+        final s = r?.toString().trim() ?? '';
+        if (s.isNotEmpty) reasons.add(s);
+      }
+    }
     return PrintDevice(
       id: (json['id'] ?? '').toString(),
       deviceName: (json['device_name'] ?? 'Print Bridge').toString(),
@@ -77,8 +173,16 @@ class PrintDevice {
       isOnline: json['is_online'] == true,
       lastHeartbeatAt: json['last_heartbeat_at']?.toString(),
       printerState: (json['printer_state'] ?? 'unknown').toString(),
+      printerStateReasons: reasons,
       inkLevels: inks,
       openwaStatus: (json['openwa_status'] ?? 'disconnected').toString(),
+      openwaQrCode: json['openwa_qr_code']?.toString(),
+      openwaLinkCode: json['openwa_link_code']?.toString(),
+      openwaQrUpdatedAt: json['openwa_qr_updated_at']?.toString(),
+      dryRunMode: json['dry_run_mode'] == true,
+      pendingCommand: json['pending_command']?.toString(),
+      pendingCommandAt: json['pending_command_at']?.toString(),
+      lastCommandResult: json['last_command_result']?.toString(),
     );
   }
 }
@@ -226,6 +330,7 @@ class PrintJobsSummary {
   final int pendingApproval;
   final int queued;
   final int printing;
+  final int failed;
   final int printedToday;
   final BigInt revenueToday;
 
@@ -233,6 +338,7 @@ class PrintJobsSummary {
     required this.pendingApproval,
     required this.queued,
     required this.printing,
+    this.failed = 0,
     required this.printedToday,
     required this.revenueToday,
   });
@@ -242,6 +348,7 @@ class PrintJobsSummary {
       pendingApproval: (json['pending_approval'] as num?)?.toInt() ?? 0,
       queued: (json['queued'] as num?)?.toInt() ?? 0,
       printing: (json['printing'] as num?)?.toInt() ?? 0,
+      failed: (json['failed'] as num?)?.toInt() ?? 0,
       printedToday: (json['printed_today'] as num?)?.toInt() ?? 0,
       revenueToday: parseBigIntStrict(json['revenue_today']),
     );

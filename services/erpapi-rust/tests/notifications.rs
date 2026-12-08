@@ -57,13 +57,13 @@ const TEST_PUB_PKCS1_B64: &str = concat!(
     "8/UiS7IQxPYJNGJUV8nlXxtoLSxiVKeL7wIDAQAB"
 );
 
-fn test_service_account_json() -> String {
+fn test_service_account_json_for(client_email: &str) -> String {
     let pem_header = format!("-----BEGIN {}-----", "PRIVATE KEY");
     let pem_footer = format!("-----END {}-----", "PRIVATE KEY");
     let pem = format!("{pem_header}\\n{TEST_PKCS8_BODY}\\n{pem_footer}");
     json!({
         "project_id": "ekalliptus-test",
-        "client_email": "fcm-test@ekalliptus-test.iam.gserviceaccount.com",
+        "client_email": client_email,
         "private_key": pem,
         "token_uri": "https://oauth2.googleapis.com/token",
     })
@@ -71,7 +71,12 @@ fn test_service_account_json() -> String {
 }
 
 fn with_fcm_sessions() -> Application {
-    let fcm_json = test_service_account_json();
+    let fcm_json = test_service_account_json_for("fcm-test@ekalliptus-test.iam.gserviceaccount.com");
+    support::with_sessions_env(&[("FCM_SERVICE_ACCOUNT_JSON", &fcm_json)])
+}
+
+fn with_mw_fcm_sessions() -> Application {
+    let fcm_json = test_service_account_json_for("fcm-mw@ekalliptus-test.iam.gserviceaccount.com");
     support::with_sessions_env(&[("FCM_SERVICE_ACCOUNT_JSON", &fcm_json)])
 }
 
@@ -505,11 +510,21 @@ async fn fcm_dispatch_signs_rs256_groups_targets_platforms_and_prunes_dead_token
     Ok(())
 }
 
-#[laravel::test(app = with_fcm_sessions)]
+#[laravel::test(app = with_mw_fcm_sessions)]
 async fn post_mutation_middleware_auto_dispatches_fcm_when_configured(app: Application) -> laravel::Result<()> {
     let (tok_a, _) = seed_employees().await?;
 
-    // Give user B `finance:view` so recording a finance tx creates an in-app notification for B.
+    // Give Finance `finance:approve` so direct posted tx creation passes, and Staff `finance:view` for notifications.
+    db::query!("INSERT INTO permissions (module, action) VALUES ('finance', 'approve') ON CONFLICT DO NOTHING")
+        .insert()
+        .await?;
+    db::query!(
+        "INSERT INTO role_permissions (role_id, permission_id)
+         SELECT {ROLE_FINANCE}::uuid, id FROM permissions WHERE module = 'finance' AND action = 'approve'
+         ON CONFLICT DO NOTHING"
+    )
+    .insert()
+    .await?;
     db::query!(
         "INSERT INTO role_permissions (role_id, permission_id)
          SELECT {ROLE_STAFF}::uuid, id FROM permissions WHERE module = 'finance' AND action = 'view'

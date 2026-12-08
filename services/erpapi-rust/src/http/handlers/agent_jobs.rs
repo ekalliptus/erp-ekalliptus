@@ -3,6 +3,7 @@ use laravel::str::Uuid;
 use laravel::{db, http::Request};
 use serde_json::{Map, Value, json};
 
+use super::agent_storage::touch_print_signal;
 use crate::actions::print_jobs::{
     ApproverNotice, enqueue_wa_outbox_in_tx, notify_printer_approvers_in_tx, post_print_job_finance_in_tx,
     resolve_pricing_for_spec,
@@ -137,14 +138,17 @@ pub async fn ingest(Authenticated(device): Authenticated<PrintDevice>, request: 
     })
     .await?;
 
-    Ok(match outcome {
-        Ingested::Duplicate(existing) => duplicate_response(&device, existing),
-        Ingested::Created(job) => (
-            StatusCode::CREATED,
-            Json(json!({ "job": job.to_json(), "deduplicated": false })),
-        )
-            .into_response(),
-    })
+    match outcome {
+        Ingested::Duplicate(existing) => Ok(duplicate_response(&device, existing)),
+        Ingested::Created(job) => {
+            touch_print_signal("wa_ingested", Some(device.id)).await;
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({ "job": job.to_json(), "deduplicated": false })),
+            )
+                .into_response())
+        }
+    }
 }
 
 /// `POST /api/print-agent/jobs/{id}/result`: what the bridge's printer did with the job it claimed.
@@ -218,17 +222,28 @@ pub async fn result(
         .expect("a locked job updates");
 
         let mut transaction = None;
-        if let Some(account_id) = job.finance_account_id.filter(|_| printed && job.finance_transaction_id.is_none() && job.total_price > 0) {
-            match post_print_job_finance_in_tx(tx, job.id, account_id, job.approved_by.or(job.created_by), "system").await? {
-                Ok(posted) => {
-                    transaction = Some(posted.transaction);
-                    job = posted.job;
+        let mut finance_error: Option<String> = None;
+        if !dry_run {
+            if let Some(account_id) =
+                job.finance_account_id
+                    .filter(|_| printed && job.finance_transaction_id.is_none() && job.total_price > 0)
+            {
+                match post_print_job_finance_in_tx(tx, job.id, account_id, job.approved_by.or(job.created_by), "system")
+                    .await?
+                {
+                    Ok(posted) => {
+                        transaction = Some(posted.transaction);
+                        job = posted.job;
+                    }
+                    Err((_status, message)) => {
+                        tracing::warn!(job_id = %job.id, %message, "[print] Auto-post finance gagal setelah cetak; status printed tetap disimpan");
+                        finance_error = Some(message);
+                    }
                 }
-                Err((status, message)) => return Err(rejected(status, &message)),
             }
-        }
 
-        enqueue_wa_outbox_in_tx(tx, &job, if printed { "printed" } else { "failed" }).await?;
+            enqueue_wa_outbox_in_tx(tx, &job, if printed { "printed" } else { "failed" }).await?;
+        }
 
         let entity = job.id.to_string();
         let before = json!({ "status": existing.status });
@@ -238,6 +253,7 @@ pub async fn result(
             "dry_run": dry_run,
             "error_message": job.error_message,
             "finance_transaction_id": job.finance_transaction_id,
+            "finance_error": finance_error,
         });
         let action = if printed { "complete_job_printed" } else { "complete_job_failed" };
         db::query!(
@@ -270,11 +286,11 @@ pub async fn result(
             .await?;
         }
 
-        Ok((job, transaction))
+        Ok((job, transaction, finance_error))
     })
     .await;
 
-    let (job, transaction) = match outcome {
+    let (job, transaction, finance_error) = match outcome {
         Ok(outcome) => outcome,
         Err(error) if error.type_name() == std::any::type_name::<Rejected>() => {
             let message = error.chain().next().map(|cause| cause.to_string()).unwrap_or_default();
@@ -286,6 +302,7 @@ pub async fn result(
     Ok(Json(json!({
         "job": job.to_json(),
         "finance_transaction": transaction.map(|transaction| transaction.to_json()),
+        "finance_error": finance_error,
     }))
     .into_response())
 }

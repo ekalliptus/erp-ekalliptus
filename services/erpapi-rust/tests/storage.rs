@@ -534,6 +534,16 @@ async fn print_user_mutations_touch_signal_and_delete_storage_objects(app: Appli
         .await
         .assert_ok();
 
+    // Deleting a file while the job is queued or printing is blocked (409 Conflict).
+    app.delete(format!("/api/print/jobs/{job_printed}/file"))
+        .token(&tokens.owner)
+        .await
+        .assert_status(409);
+
+    db::query!("UPDATE print_jobs SET status = 'printed' WHERE id = {job_printed}::uuid")
+        .update()
+        .await?;
+
     app.delete(format!("/api/print/jobs/{job_printed}/file"))
         .token(&tokens.owner)
         .await

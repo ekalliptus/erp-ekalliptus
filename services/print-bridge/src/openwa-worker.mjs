@@ -153,7 +153,7 @@ export function startOpenWaWorker({
         browser: executablePath
           ? { source: 'system', kind: 'chrome', download: 'never' }
           : undefined,
-        browserArgs: ['--no-sandbox', '--disable-setuid-sandbox'],
+        browserArgs: process.platform === 'win32' ? [] : ['--no-sandbox', '--disable-setuid-sandbox'],
         qrTimeoutMs: 0,
         authTimeoutMs: 0,
         logConsole: false,
@@ -164,6 +164,9 @@ export function startOpenWaWorker({
       });
 
       if (stopped || myGen !== bootGen) {
+        if (typeof core.stop === 'function') {
+          await core.stop('bridge_stale_boot').catch(() => {});
+        }
         return;
       }
 

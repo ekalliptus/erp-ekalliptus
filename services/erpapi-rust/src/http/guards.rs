@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 
 use base64::Engine;
 use laravel::auth::{Authenticatable, RequestGuard};
@@ -8,6 +9,7 @@ use laravel::hash::PasswordHash;
 use laravel::http::Request;
 use laravel::str::Uuid;
 use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::config::services::Supabase;
@@ -66,7 +68,64 @@ impl RequestGuard for SupabaseSessions {
     }
 }
 
-/// Authenticates SSE stream requests by Bearer header OR `?token=` query parameter (matching Hono `sseAuth`).
+const SSE_TICKET_TTL_SECONDS: i64 = 60;
+const SSE_MAX_TICKETS: usize = 10_000;
+
+struct SseTicketEntry {
+    auth_user_id: String,
+    channel: String,
+    expires_at: i64,
+}
+
+/// Short-lived single-use opaque ticket store for EventSource SSE authentication.
+#[singleton]
+pub struct SseTicketStore {
+    entries: Mutex<HashMap<String, SseTicketEntry>>,
+}
+
+impl SseTicketStore {
+    pub fn issue(&self, auth_user_id: &str, channel: &str) -> String {
+        let mut raw = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut raw)
+            .expect("system RNG provides 32 random bytes");
+        let ticket: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let now = laravel::now().timestamp().as_second();
+
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, entry| entry.expires_at > now);
+        if guard.len() >= SSE_MAX_TICKETS
+            && let Some(oldest_key) = guard.iter().min_by_key(|(_, e)| e.expires_at).map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            ticket.clone(),
+            SseTicketEntry {
+                auth_user_id: auth_user_id.to_owned(),
+                channel: channel.to_owned(),
+                expires_at: now + SSE_TICKET_TTL_SECONDS,
+            },
+        );
+        ticket
+    }
+
+    pub fn consume(&self, ticket: &str, channel: &str) -> Option<String> {
+        let trimmed = ticket.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let now = laravel::now().timestamp().as_second();
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = guard.remove(trimmed)?;
+        if entry.expires_at <= now || entry.channel != channel {
+            return None;
+        }
+        Some(entry.auth_user_id)
+    }
+}
+
+/// Authenticates SSE stream requests by Bearer header OR single-use `?ticket=` bound to the requested channel.
 #[singleton]
 pub struct SupabaseSseSessions;
 
@@ -74,33 +133,26 @@ impl RequestGuard for SupabaseSseSessions {
     type User = AuthenticatedEmployee;
 
     async fn user(&self, request: &Request) -> laravel::Result<Option<AuthenticatedEmployee>> {
-        let owned;
-        let token = match request.bearer_token() {
-            Some(bearer) => bearer,
-            None => {
-                let Some(qt) = query_token(request) else {
-                    return Ok(None);
-                };
-                owned = qt;
-                &owned
-            }
+        if let Some(bearer) = request.bearer_token() {
+            return authenticate_token(bearer, request).await;
+        }
+        let Some(ticket) = query_param(request, "ticket") else {
+            return Ok(None);
         };
-        authenticate_token(token, request).await
+        let channel = query_param(request, "channel").unwrap_or_else(|| "erp:finance".to_owned());
+        let store = laravel::resolve::<SseTicketStore>().await?;
+        let Some(auth_user_id) = store.consume(&ticket, &channel) else {
+            return Ok(None);
+        };
+        load_authenticated_employee(&auth_user_id, request).await
     }
 }
 
-async fn authenticate_token(token: &str, request: &Request) -> laravel::Result<Option<AuthenticatedEmployee>> {
-    let config = laravel::config();
-    let supabase = config.section::<Supabase>();
-    let (Some(secret), Some(issuer)) = (supabase.session_secret(), supabase.session_issuer()) else {
-        return Err(laravel::abort_with(500, "Authentication service is not configured."));
-    };
-
-    let Some(session) = verify_supabase_token(token, &secret, &issuer) else {
-        return Ok(None);
-    };
-
-    let Some(employee) = employee_linked_to(&session.auth_user_id).await? else {
+async fn load_authenticated_employee(
+    auth_user_id: &str,
+    request: &Request,
+) -> laravel::Result<Option<AuthenticatedEmployee>> {
+    let Some(employee) = employee_linked_to(auth_user_id).await? else {
         return Err(laravel::abort_with(
             403,
             "Forbidden: belum ada karyawan yang terklaim untuk akun ini. Gunakan kode aktivasi.",
@@ -122,16 +174,30 @@ async fn authenticate_token(token: &str, request: &Request) -> laravel::Result<O
     }))
 }
 
-fn query_token(request: &Request) -> Option<String> {
-    extract_query_token(request.uri().query()?)
+async fn authenticate_token(token: &str, request: &Request) -> laravel::Result<Option<AuthenticatedEmployee>> {
+    let config = laravel::config();
+    let supabase = config.section::<Supabase>();
+    let (Some(secret), Some(issuer)) = (supabase.session_secret(), supabase.session_issuer()) else {
+        return Err(laravel::abort_with(500, "Authentication service is not configured."));
+    };
+
+    let Some(session) = verify_supabase_token(token, &secret, &issuer) else {
+        return Ok(None);
+    };
+
+    load_authenticated_employee(&session.auth_user_id, request).await
 }
 
-fn extract_query_token(query: &str) -> Option<String> {
+fn query_param(request: &Request, name: &str) -> Option<String> {
+    extract_query_param(request.uri().query()?, name)
+}
+
+fn extract_query_param(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
-        if key == "token" {
+        if key == name {
             let decoded = percent_decode(value);
             let trimmed = decoded.trim();
             if !trimmed.is_empty() {
@@ -293,19 +359,19 @@ pub fn verify_supabase_token(token: &str, secret: &str, issuer: &str) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::extract_query_token;
+    use super::extract_query_param;
 
     #[test]
-    fn extracts_and_decodes_sse_query_token() {
+    fn extracts_and_decodes_sse_query_params() {
         assert_eq!(
-            extract_query_token("channel=erp%3Afinance&token=aaa.bbb.ccc"),
-            Some("aaa.bbb.ccc".to_owned())
+            extract_query_param("channel=erp%3Afinance&ticket=abc123", "ticket"),
+            Some("abc123".to_owned())
         );
         assert_eq!(
-            extract_query_token("flag&token=%20abc%2Edef%20&after_id=5"),
-            Some("abc.def".to_owned())
+            extract_query_param("flag&channel=%20erp%3Aprinter%20&after_id=5", "channel"),
+            Some("erp:printer".to_owned())
         );
-        assert_eq!(extract_query_token("token=&channel=erp:finance"), None);
-        assert_eq!(extract_query_token("channel=erp:finance"), None);
+        assert_eq!(extract_query_param("ticket=&channel=erp:finance", "ticket"), None);
+        assert_eq!(extract_query_param("channel=erp:finance", "ticket"), None);
     }
 }

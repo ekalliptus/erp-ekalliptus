@@ -178,7 +178,7 @@ pub async fn heartbeat(
     Ok(Json(json!({
         "ok": true,
         "device": updated.to_client_json(false),
-        "config": { "dry_run_mode": updated.dry_run_mode, "host": updated.host },
+        "config": { "dry_run_mode": updated.dry_run_mode, "host": updated.host, "mdns_host": updated.mdns_host },
         "pending_command": pending_command_json(&updated),
         "server_time": format!("{now:.3}"),
     }))
@@ -195,11 +195,12 @@ pub async fn sync(Authenticated(device): Authenticated<PrintDevice>, request: Re
     let now = laravel::now().timestamp();
     let updated = apply_heartbeat(&device, &heartbeat, now).await?;
 
-    let (job, download_url) = if heartbeat.include_job {
-        agent_queue::claim(updated.id).await?
-    } else {
-        (None, None)
-    };
+    let (job, download_url) =
+        if heartbeat.include_job && updated.printer_state != "offline" && updated.printer_state != "unreachable" {
+            agent_queue::claim(updated.id).await?
+        } else {
+            (None, None)
+        };
     let whatsapp_up = heartbeat.wa_connected || updated.openwa_status == "connected";
     let outbox = if heartbeat.include_outbox && whatsapp_up {
         agent_queue::pending(updated.id).await?
@@ -227,7 +228,7 @@ pub async fn sync(Authenticated(device): Authenticated<PrintDevice>, request: Re
     Ok(Json(json!({
         "ok": true,
         "device": updated.to_client_json(false),
-        "config": { "dry_run_mode": updated.dry_run_mode, "host": updated.host },
+        "config": { "dry_run_mode": updated.dry_run_mode, "host": updated.host, "mdns_host": updated.mdns_host },
         "pending_command": pending_command_json(&updated),
         "job": job.as_ref().map(PrintJob::to_json),
         "download_url": download_url,
@@ -305,10 +306,15 @@ async fn apply_heartbeat(device: &PrintDevice, heartbeat: &Heartbeat, now: Times
     let link_code = pairing_code(&heartbeat.openwa_link_code, &device.openwa_link_code);
     let qr_updated_at = (qr_required && (qr_code.is_some() || link_code.is_some())).then_some(now);
 
-    let host = heartbeat.printer_host.clone().unwrap_or_else(|| device.host.clone());
     let reported = |value: &Option<Option<String>>| value.clone().flatten().filter(|value| !value.is_empty());
     let model = reported(&heartbeat.printer_model).unwrap_or_else(|| device.model.clone());
     let printer_state = reported(&heartbeat.printer_state).unwrap_or_else(|| "unknown".to_owned());
+    let state_offline = matches!(printer_state.as_str(), "offline" | "unreachable");
+    let host = if state_offline {
+        device.host.clone()
+    } else {
+        heartbeat.printer_host.clone().unwrap_or_else(|| device.host.clone())
+    };
     let capabilities = heartbeat
         .capabilities
         .clone()

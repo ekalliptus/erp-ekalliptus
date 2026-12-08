@@ -50,6 +50,8 @@ async fn seed_realtime_users() -> laravel::Result<Tokens> {
                 ("inventory", "view"),
                 ("printer", "view"),
                 ("attendance", "view"),
+                ("blog", "view"),
+                ("portfolio", "view"),
             ][..],
         ),
         (ROLE_HR, &[("attendance", "view")][..]),
@@ -154,6 +156,8 @@ async fn seal_validates_feeds_enforces_module_permissions_and_returns_sse_channe
         ("erp:inventory", "inventory:view"),
         ("inventory_stocks", "inventory:view"),
         ("erp:printer", "printer:view"),
+        ("erp:blog", "blog:view"),
+        ("erp:portfolio", "portfolio:view"),
         ("erp:attendance", "attendance:view"),
         ("attendances", "attendance:view"),
     ] {
@@ -172,32 +176,42 @@ async fn seal_validates_feeds_enforces_module_permissions_and_returns_sse_channe
         ("erp:inventory", "erp:inventory"),
         ("inventory_stocks", "erp:inventory"),
         ("erp:printer", "erp:printer"),
+        ("erp:blog", "erp:blog"),
+        ("erp:portfolio", "erp:portfolio"),
         ("erp:attendance", "erp:attendance"),
         ("attendances", "erp:attendance"),
     ] {
-        app.post(REALTIME_SEAL)
+        let sealed = app
+            .post(REALTIME_SEAL)
             .token(&tokens.owner)
             .json(json!({ "feed": feed }))
-            .await
-            .assert_ok()
-            .assert_exact_json(json!({
-                "mode": "sse",
-                "channel": expected_channel,
-                "stream_path": REALTIME_EVENTS,
-            }));
+            .await;
+        sealed.assert_ok();
+        let body = sealed.json();
+        assert_eq!(body["mode"], "sse");
+        assert_eq!(body["channel"], expected_channel);
+        assert_eq!(body["stream_path"], REALTIME_EVENTS);
+        assert_eq!(body["expires_in"], 60);
+        let ticket = body["ticket"].as_str().expect("sse ticket");
+        assert_eq!(ticket.len(), 64);
+        assert!(ticket.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     Ok(())
 }
 
 #[laravel::test(app = support::with_sessions)]
-async fn events_enforces_auth_bearer_or_query_token_channel_validation_and_permissions(
+async fn events_enforces_auth_bearer_or_query_ticket_channel_validation_and_permissions(
     app: Application,
 ) -> laravel::Result<()> {
     let tokens = seed_realtime_users().await?;
 
     app.get(REALTIME_EVENTS).await.assert_unauthorized();
-    app.get(format!("{REALTIME_EVENTS}?token=not-a-valid-jwt"))
+    app.get(format!("{REALTIME_EVENTS}?ticket=not-a-valid-ticket"))
+        .await
+        .assert_unauthorized();
+    // Raw JWT in query string must be rejected even on SSE routes.
+    app.get(format!("{REALTIME_EVENTS}?token={}", tokens.owner))
         .await
         .assert_unauthorized();
 
@@ -206,19 +220,23 @@ async fn events_enforces_auth_bearer_or_query_token_channel_validation_and_permi
         .await
         .assert_unauthorized();
 
-    app.get(format!("{REALTIME_EVENTS}?channel=erp:unknown&token={}", tokens.owner))
+    app.get(format!("{REALTIME_EVENTS}?channel=erp:unknown"))
+        .token(&tokens.owner)
         .await
         .assert_bad_request()
         .assert_exact_json(json!({ "error": "Invalid channel." }));
 
     for (query, required) in [
         ("", "finance:view"),
-        ("channel=erp:finance&", "finance:view"),
-        ("channel=erp:inventory&", "inventory:view"),
-        ("channel=erp:printer&", "printer:view"),
-        ("channel=erp:attendance&", "attendance:view"),
+        ("?channel=erp:finance", "finance:view"),
+        ("?channel=erp:inventory", "inventory:view"),
+        ("?channel=erp:printer", "printer:view"),
+        ("?channel=erp:blog", "blog:view"),
+        ("?channel=erp:portfolio", "portfolio:view"),
+        ("?channel=erp:attendance", "attendance:view"),
     ] {
-        app.get(format!("{REALTIME_EVENTS}?{query}token={}", tokens.nop))
+        app.get(format!("{REALTIME_EVENTS}{query}"))
+            .token(&tokens.nop)
             .await
             .assert_forbidden()
             .assert_exact_json(json!({ "error": format!("Forbidden: {required} required.") }));
@@ -243,6 +261,14 @@ async fn events_streams_connected_replays_after_id_and_sets_sse_and_cors_headers
     .insert()
     .await?;
 
+    let seal_res = app
+        .post(REALTIME_SEAL)
+        .token(&tokens.owner)
+        .json(json!({ "feed": "erp:finance" }))
+        .await;
+    seal_res.assert_ok();
+    let ticket = seal_res.json()["ticket"].as_str().expect("sse ticket").to_owned();
+
     let hub = laravel::resolve::<RealtimeHub>().await?;
     let hub_driver = hub.clone();
     let driver = async move {
@@ -253,13 +279,17 @@ async fn events_streams_connected_replays_after_id_and_sets_sse_and_cors_headers
     let streamed = tokio::time::timeout(
         Duration::from_secs(5),
         app.get(format!(
-            "{REALTIME_EVENTS}?channel=erp:finance&after_id=10&token={}",
-            tokens.owner
+            "{REALTIME_EVENTS}?channel=erp:finance&after_id=10&ticket={ticket}"
         ))
         .header("origin", "https://my.ekalliptus.com"),
     );
     let (res, ()) = tokio::join!(streamed, driver);
     let res = res.expect("SSE replay response completes once hub closes");
+
+    // Reusing a single-use ticket must be rejected.
+    app.get(format!("{REALTIME_EVENTS}?channel=erp:finance&ticket={ticket}"))
+        .await
+        .assert_unauthorized();
 
     res.assert_ok();
     assert!(
@@ -397,10 +427,8 @@ async fn events_scopes_attendance_channel_for_staff_during_replay_and_live_deliv
 
     let streamed = tokio::time::timeout(
         Duration::from_secs(5),
-        app.get(format!(
-            "{REALTIME_EVENTS}?channel=erp:attendance&after_id=0&token={}",
-            tokens.staff
-        )),
+        app.get(format!("{REALTIME_EVENTS}?channel=erp:attendance&after_id=0"))
+            .token(&tokens.staff),
     );
     let (staff_res, ()) = tokio::join!(streamed, driver);
     let staff_res = staff_res.expect("staff SSE ends cleanly");
@@ -440,10 +468,8 @@ async fn events_allows_hr_role_to_receive_all_employees_attendance_events(app: A
     };
     let hr_stream = tokio::time::timeout(
         Duration::from_secs(5),
-        app.get(format!(
-            "{REALTIME_EVENTS}?channel=erp:attendance&after_id=0&token={}",
-            tokens.hr
-        )),
+        app.get(format!("{REALTIME_EVENTS}?channel=erp:attendance&after_id=0"))
+            .token(&tokens.hr),
     );
     let (hr_res, ()) = tokio::join!(hr_stream, hr_driver);
     let hr_frames = parse_sse_frames(&hr_res.expect("hr SSE ends").text());
@@ -499,7 +525,8 @@ async fn pg_notify_delivers_live_event_through_postgres_listener_to_sse_stream(
 
     let streamed = tokio::time::timeout(
         Duration::from_secs(5),
-        app.get(format!("{REALTIME_EVENTS}?channel=erp:printer&token={}", tokens.owner)),
+        app.get(format!("{REALTIME_EVENTS}?channel=erp:printer"))
+            .token(&tokens.owner),
     );
     let (res, ()) = tokio::join!(streamed, driver);
     let res = res.expect("pg_notify SSE stream completes once hub closes");

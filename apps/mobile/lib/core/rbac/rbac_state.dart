@@ -4,7 +4,8 @@ enum ErpDestination {
   inventory('/inventory', 'Stok'),
   attendance('/attendance', 'Absensi'),
   payroll('/payroll', 'Payroll'),
-  rbacAudit('/rbac-audit', 'Akses & Audit');
+  rbacAudit('/rbac-audit', 'Akses & Audit'),
+  printer('/printer', 'Printer');
 
   final String route;
   final String label;
@@ -118,6 +119,9 @@ class ErpProfile {
       if (hasPermission('finance', 'view')) ordered.add(ErpDestination.finance);
       if (hasPermission('inventory', 'view')) ordered.add(ErpDestination.inventory);
       if (hasPermission('payroll', 'view')) ordered.add(ErpDestination.payroll);
+      if (ordered.length < 4 && hasPermission('printer', 'view')) {
+        ordered.add(ErpDestination.printer);
+      }
       if (ordered.length < 4 && (hasPermission('rbac', 'view') || hasPermission('audit', 'view'))) {
         ordered.add(ErpDestination.rbacAudit);
       }
@@ -138,6 +142,9 @@ class ErpProfile {
     }
     if (!primary.contains(ErpDestination.payroll) && hasPermission('payroll', 'view')) {
       extras.add(ErpDestination.payroll);
+    }
+    if (!primary.contains(ErpDestination.printer) && hasPermission('printer', 'view')) {
+      extras.add(ErpDestination.printer);
     }
     if (!primary.contains(ErpDestination.rbacAudit) &&
         (hasPermission('rbac', 'view') || hasPermission('audit', 'view'))) {

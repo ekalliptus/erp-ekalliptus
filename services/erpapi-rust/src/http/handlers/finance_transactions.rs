@@ -87,6 +87,14 @@ pub async fn store(
         Err(error) => return Ok(invalid(error)),
     };
 
+    if input.status == "posted" && !user.permissions.contains("finance:approve") {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Forbidden: finance:approve required to post transactions directly." })),
+        )
+            .into_response());
+    }
+
     let actor = user.employee.id;
     let auth_user_id = user.employee.auth_user_id.as_deref();
     let platform = user.platform.as_str();
@@ -104,6 +112,12 @@ pub async fn store(
         })
         .await?;
         let source_acc = locked.get(&input.account_id).expect("source locked");
+        if !source_acc.is_active {
+            return Err(rejected(
+                StatusCode::BAD_REQUEST,
+                format!("Finance account {} is inactive.", source_acc.name),
+            ));
+        }
 
         let mut before_balances = BTreeMap::new();
         before_balances.insert(source_acc.id.to_string(), source_acc.balance.to_string());
@@ -112,7 +126,10 @@ pub async fn store(
         if input.status == "posted" {
             match input.tx_type.as_str() {
                 "income" => {
-                    let next_bal = source_acc.balance + input.amount;
+                    let next_bal = source_acc
+                        .balance
+                        .checked_add(input.amount)
+                        .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance."))?;
                     db::query!(
                         tx,
                         "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {source_acc.id}"
@@ -131,7 +148,10 @@ pub async fn store(
                             ),
                         ));
                     }
-                    let next_bal = source_acc.balance - input.amount;
+                    let next_bal = source_acc
+                        .balance
+                        .checked_sub(input.amount)
+                        .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance."))?;
                     db::query!(
                         tx,
                         "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {source_acc.id}"
@@ -143,6 +163,12 @@ pub async fn store(
                 "transfer" => {
                     if let Some(target_id) = input.target_account_id {
                         let target_acc = locked.get(&target_id).expect("target locked");
+                        if !target_acc.is_active {
+                            return Err(rejected(
+                                StatusCode::BAD_REQUEST,
+                                format!("Finance account {} is inactive.", target_acc.name),
+                            ));
+                        }
                         before_balances.insert(target_acc.id.to_string(), target_acc.balance.to_string());
                         if source_acc.balance < input.amount {
                             return Err(rejected(
@@ -150,8 +176,14 @@ pub async fn store(
                                 format!("Insufficient balance in {} for transfer.", source_acc.name),
                             ));
                         }
-                        let next_source = source_acc.balance - input.amount;
-                        let next_target = target_acc.balance + input.amount;
+                        let next_source = source_acc
+                            .balance
+                            .checked_sub(input.amount)
+                            .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance."))?;
+                        let next_target = target_acc
+                            .balance
+                            .checked_add(input.amount)
+                            .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance."))?;
                         db::query!(
                             tx,
                             "UPDATE finance_accounts SET balance = {next_source} WHERE id = {source_acc.id}"
@@ -287,132 +319,155 @@ pub async fn approve(
     let auth_user_id = user.employee.auth_user_id.as_deref();
     let platform = user.platform.as_str();
 
-    let outcome = db::transaction(async |tx| {
-        let Some(row) = db::query!(tx, "SELECT * FROM finance_transactions WHERE id = {tx_id} FOR UPDATE")
-            .select_one_as::<crate::models::FinanceTransaction>()
-            .await?
-        else {
-            return Err(rejected(StatusCode::NOT_FOUND, "Transaction not found."));
-        };
+    let outcome =
+        db::transaction(async |tx| {
+            let Some(row) = db::query!(tx, "SELECT * FROM finance_transactions WHERE id = {tx_id} FOR UPDATE")
+                .select_one_as::<crate::models::FinanceTransaction>()
+                .await?
+            else {
+                return Err(rejected(StatusCode::NOT_FOUND, "Transaction not found."));
+            };
 
-        if row.status != "pending" {
-            return Err(rejected(
-                StatusCode::BAD_REQUEST,
-                format!("Cannot approve transaction in status {}.", row.status),
-            ));
-        }
-
-        let lock_ids = match (row.tx_type.as_str(), row.target_account_id) {
-            ("transfer", Some(target)) => vec![row.account_id, target],
-            _ => vec![row.account_id],
-        };
-        let accounts = lock_accounts_sorted(tx, &lock_ids, |_| "Account not found.".to_owned()).await?;
-        let src = accounts.get(&row.account_id).expect("source locked");
-
-        match row.tx_type.as_str() {
-            "income" => {
-                let next_bal = src.balance + row.amount;
-                db::query!(
-                    tx,
-                    "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {src.id}"
-                )
-                .update()
-                .await?;
+            if row.status != "pending" {
+                return Err(rejected(
+                    StatusCode::BAD_REQUEST,
+                    format!("Cannot approve transaction in status {}.", row.status),
+                ));
             }
-            "expense" => {
-                if src.balance < row.amount {
-                    return Err(rejected(
-                        StatusCode::BAD_REQUEST,
-                        format!("Insufficient balance in {}.", src.name),
-                    ));
+
+            let lock_ids = match (row.tx_type.as_str(), row.target_account_id) {
+                ("transfer", Some(target)) => vec![row.account_id, target],
+                _ => vec![row.account_id],
+            };
+            let accounts = lock_accounts_sorted(tx, &lock_ids, |_| "Account not found.".to_owned()).await?;
+            let src = accounts.get(&row.account_id).expect("source locked");
+            if !src.is_active {
+                return Err(rejected(
+                    StatusCode::BAD_REQUEST,
+                    format!("Finance account {} is inactive.", src.name),
+                ));
+            }
+
+            match row.tx_type.as_str() {
+                "income" => {
+                    let next_bal = src
+                        .balance
+                        .checked_add(row.amount)
+                        .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance."))?;
+                    db::query!(
+                        tx,
+                        "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {src.id}"
+                    )
+                    .update()
+                    .await?;
                 }
-                let next_bal = src.balance - row.amount;
-                db::query!(
-                    tx,
-                    "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {src.id}"
-                )
-                .update()
-                .await?;
-            }
-            "transfer" => {
-                if let Some(target_id) = row.target_account_id {
-                    let dst = accounts.get(&target_id).expect("target locked");
+                "expense" => {
                     if src.balance < row.amount {
                         return Err(rejected(
                             StatusCode::BAD_REQUEST,
                             format!("Insufficient balance in {}.", src.name),
                         ));
                     }
-                    let next_src = src.balance - row.amount;
-                    let next_dst = dst.balance + row.amount;
+                    let next_bal = src
+                        .balance
+                        .checked_sub(row.amount)
+                        .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance."))?;
                     db::query!(
                         tx,
-                        "UPDATE finance_accounts SET balance = {next_src} WHERE id = {src.id}"
-                    )
-                    .update()
-                    .await?;
-                    db::query!(
-                        tx,
-                        "UPDATE finance_accounts SET balance = {next_dst} WHERE id = {dst.id}"
+                        "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {src.id}"
                     )
                     .update()
                     .await?;
                 }
+                "transfer" => {
+                    if let Some(target_id) = row.target_account_id {
+                        let dst = accounts.get(&target_id).expect("target locked");
+                        if !dst.is_active {
+                            return Err(rejected(
+                                StatusCode::BAD_REQUEST,
+                                format!("Finance account {} is inactive.", dst.name),
+                            ));
+                        }
+                        if src.balance < row.amount {
+                            return Err(rejected(
+                                StatusCode::BAD_REQUEST,
+                                format!("Insufficient balance in {}.", src.name),
+                            ));
+                        }
+                        let next_src = src.balance.checked_sub(row.amount).ok_or_else(|| {
+                            rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance.")
+                        })?;
+                        let next_dst = dst.balance.checked_add(row.amount).ok_or_else(|| {
+                            rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance.")
+                        })?;
+                        db::query!(
+                            tx,
+                            "UPDATE finance_accounts SET balance = {next_src} WHERE id = {src.id}"
+                        )
+                        .update()
+                        .await?;
+                        db::query!(
+                            tx,
+                            "UPDATE finance_accounts SET balance = {next_dst} WHERE id = {dst.id}"
+                        )
+                        .update()
+                        .await?;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
 
-        let posted = db::query!(
-            tx,
-            "UPDATE finance_transactions
+            let posted = db::query!(
+                tx,
+                "UPDATE finance_transactions
              SET status = 'posted', approved_by = {actor}
              WHERE id = {row.id}
              RETURNING id, status, pg_current_xact_id()::text AS txid"
-        )
-        .update_returning_as::<StatusTxidRow>()
-        .await?
-        .expect("locked transaction must update");
+            )
+            .update_returning_as::<StatusTxidRow>()
+            .await?
+            .expect("locked transaction must update");
 
-        let entity = row.id.to_string();
-        let before_data = row.to_json();
-        let after_data = json!(posted);
-        db::query!(
-            tx,
-            "INSERT INTO audit_logs (actor_id, platform, module, action, entity_id, before_data, after_data)
+            let entity = row.id.to_string();
+            let before_data = row.to_json();
+            let after_data = json!(posted);
+            db::query!(
+                tx,
+                "INSERT INTO audit_logs (actor_id, platform, module, action, entity_id, before_data, after_data)
              VALUES ({actor}, {platform}, 'finance', 'approve_transaction', {entity}, {before_data}, {after_data})"
-        )
-        .insert()
-        .await?;
+            )
+            .insert()
+            .await?;
 
-        let event_payload = json!({
-            "transaction_id": row.id,
-            "amount": row.amount.to_string(),
-        });
-        emit_erp_event_in_tx(tx, "erp:finance", "transaction_approved", &event_payload).await?;
+            let event_payload = json!({
+                "transaction_id": row.id,
+                "amount": row.amount.to_string(),
+            });
+            emit_erp_event_in_tx(tx, "erp:finance", "transaction_approved", &event_payload).await?;
 
-        let label = tx_type_label(&row.tx_type);
-        let body = format!(
-            "{label} {} disetujui oleh {}.",
-            format_rupiah(row.amount),
-            user.employee.full_name
-        );
-        notify_module_viewers_in_tx(
-            tx,
-            "finance",
-            ModuleNotice {
-                event_type: "transaction_approved",
-                title: "Transaksi disetujui",
-                body: &body,
-                exclude_auth_user_id: auth_user_id,
-                actor_employee_id: Some(actor),
-                entity_id: Some(&entity),
-            },
-        )
-        .await?;
+            let label = tx_type_label(&row.tx_type);
+            let body = format!(
+                "{label} {} disetujui oleh {}.",
+                format_rupiah(row.amount),
+                user.employee.full_name
+            );
+            notify_module_viewers_in_tx(
+                tx,
+                "finance",
+                ModuleNotice {
+                    event_type: "transaction_approved",
+                    title: "Transaksi disetujui",
+                    body: &body,
+                    exclude_auth_user_id: auth_user_id,
+                    actor_employee_id: Some(actor),
+                    entity_id: Some(&entity),
+                },
+            )
+            .await?;
 
-        Ok(posted)
-    })
-    .await;
+            Ok(posted)
+        })
+        .await;
 
     let posted = match outcome {
         Ok(posted) => posted,
@@ -435,128 +490,154 @@ pub async fn void(
     let auth_user_id = user.employee.auth_user_id.as_deref();
     let platform = user.platform.as_str();
 
-    let outcome = db::transaction(async |tx| {
-        let Some(row) = db::query!(tx, "SELECT * FROM finance_transactions WHERE id = {tx_id} FOR UPDATE")
-            .select_one_as::<crate::models::FinanceTransaction>()
-            .await?
-        else {
-            return Err(rejected(StatusCode::NOT_FOUND, "Transaction not found."));
-        };
-
-        if row.status == "void" {
-            return Err(rejected(StatusCode::BAD_REQUEST, "Transaction is already void."));
-        }
-
-        if row.status == "posted" {
-            let lock_ids = match (row.tx_type.as_str(), row.target_account_id) {
-                ("transfer", Some(target)) => vec![row.account_id, target],
-                _ => vec![row.account_id],
+    let outcome =
+        db::transaction(async |tx| {
+            let Some(row) = db::query!(tx, "SELECT * FROM finance_transactions WHERE id = {tx_id} FOR UPDATE")
+                .select_one_as::<crate::models::FinanceTransaction>()
+                .await?
+            else {
+                return Err(rejected(StatusCode::NOT_FOUND, "Transaction not found."));
             };
-            let accounts = lock_accounts_sorted(tx, &lock_ids, |_| "Account not found.".to_owned()).await?;
-            let src = accounts.get(&row.account_id).expect("source locked");
 
-            match row.tx_type.as_str() {
-                "income" => {
-                    if src.balance < row.amount {
-                        return Err(rejected(
-                            StatusCode::BAD_REQUEST,
-                            format!("Cannot void income: {} balance is lower than amount.", src.name),
-                        ));
-                    }
-                    let next_bal = src.balance - row.amount;
-                    db::query!(
-                        tx,
-                        "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {src.id}"
-                    )
-                    .update()
-                    .await?;
-                }
-                "expense" => {
-                    let next_bal = src.balance + row.amount;
-                    db::query!(
-                        tx,
-                        "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {src.id}"
-                    )
-                    .update()
-                    .await?;
-                }
-                "transfer" => {
-                    if let Some(target_id) = row.target_account_id {
-                        let dst = accounts.get(&target_id).expect("target locked");
-                        if dst.balance < row.amount {
+            if row.status == "void" {
+                return Err(rejected(StatusCode::BAD_REQUEST, "Transaction is already void."));
+            }
+            if matches!(row.reference_type.as_deref(), Some("pos_sale") | Some("payroll_run")) {
+                return Err(rejected(
+                    StatusCode::BAD_REQUEST,
+                    "Cannot void linked POS/payroll transaction directly; use the POS void or payroll workflow.",
+                ));
+            }
+
+            if row.status == "posted" {
+                let lock_ids = match (row.tx_type.as_str(), row.target_account_id) {
+                    ("transfer", Some(target)) => vec![row.account_id, target],
+                    _ => vec![row.account_id],
+                };
+                let accounts = lock_accounts_sorted(tx, &lock_ids, |_| "Account not found.".to_owned()).await?;
+                let src = accounts.get(&row.account_id).expect("source locked");
+
+                match row.tx_type.as_str() {
+                    "income" => {
+                        if src.balance < row.amount {
                             return Err(rejected(
                                 StatusCode::BAD_REQUEST,
-                                format!("Cannot void transfer: {} balance is lower than amount.", dst.name),
+                                format!("Cannot void income: {} balance is lower than amount.", src.name),
                             ));
                         }
-                        let next_src = src.balance + row.amount;
-                        let next_dst = dst.balance - row.amount;
+                        let next_bal = src.balance.checked_sub(row.amount).ok_or_else(|| {
+                            rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance.")
+                        })?;
                         db::query!(
                             tx,
-                            "UPDATE finance_accounts SET balance = {next_src} WHERE id = {src.id}"
-                        )
-                        .update()
-                        .await?;
-                        db::query!(
-                            tx,
-                            "UPDATE finance_accounts SET balance = {next_dst} WHERE id = {dst.id}"
+                            "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {src.id}"
                         )
                         .update()
                         .await?;
                     }
+                    "expense" => {
+                        let next_bal = src.balance.checked_add(row.amount).ok_or_else(|| {
+                            rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance.")
+                        })?;
+                        db::query!(
+                            tx,
+                            "UPDATE finance_accounts SET balance = {next_bal} WHERE id = {src.id}"
+                        )
+                        .update()
+                        .await?;
+                    }
+                    "transfer" => {
+                        if let Some(target_id) = row.target_account_id {
+                            let dst = accounts.get(&target_id).expect("target locked");
+                            if dst.balance < row.amount {
+                                return Err(rejected(
+                                    StatusCode::BAD_REQUEST,
+                                    format!("Cannot void transfer: {} balance is lower than amount.", dst.name),
+                                ));
+                            }
+                            let next_src = src.balance.checked_add(row.amount).ok_or_else(|| {
+                                rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance.")
+                            })?;
+                            let next_dst = dst.balance.checked_sub(row.amount).ok_or_else(|| {
+                                rejected(StatusCode::BAD_REQUEST, "Arithmetic overflow on account balance.")
+                            })?;
+                            db::query!(
+                                tx,
+                                "UPDATE finance_accounts SET balance = {next_src} WHERE id = {src.id}"
+                            )
+                            .update()
+                            .await?;
+                            db::query!(
+                                tx,
+                                "UPDATE finance_accounts SET balance = {next_dst} WHERE id = {dst.id}"
+                            )
+                            .update()
+                            .await?;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
 
-        let voided = db::query!(
-            tx,
-            "UPDATE finance_transactions
+            if row.reference_type.as_deref() == Some("print_job")
+                && let Some(job_id) = row.reference_id
+            {
+                db::query!(
+                    tx,
+                    "UPDATE print_jobs SET finance_transaction_id = NULL, finance_posted_at = NULL WHERE id = {job_id}"
+                )
+                .update()
+                .await?;
+            }
+
+            let voided = db::query!(
+                tx,
+                "UPDATE finance_transactions
              SET status = 'void'
              WHERE id = {row.id}
              RETURNING id, status, pg_current_xact_id()::text AS txid"
-        )
-        .update_returning_as::<StatusTxidRow>()
-        .await?
-        .expect("locked transaction must update");
+            )
+            .update_returning_as::<StatusTxidRow>()
+            .await?
+            .expect("locked transaction must update");
 
-        let entity = row.id.to_string();
-        let before_data = row.to_json();
-        let after_data = json!(voided);
-        db::query!(
-            tx,
-            "INSERT INTO audit_logs (actor_id, platform, module, action, entity_id, before_data, after_data)
+            let entity = row.id.to_string();
+            let before_data = row.to_json();
+            let after_data = json!(voided);
+            db::query!(
+                tx,
+                "INSERT INTO audit_logs (actor_id, platform, module, action, entity_id, before_data, after_data)
              VALUES ({actor}, {platform}, 'finance', 'void_transaction', {entity}, {before_data}, {after_data})"
-        )
-        .insert()
-        .await?;
+            )
+            .insert()
+            .await?;
 
-        let event_payload = json!({ "transaction_id": row.id });
-        emit_erp_event_in_tx(tx, "erp:finance", "transaction_voided", &event_payload).await?;
+            let event_payload = json!({ "transaction_id": row.id });
+            emit_erp_event_in_tx(tx, "erp:finance", "transaction_voided", &event_payload).await?;
 
-        let label = tx_type_label(&row.tx_type);
-        let body = format!(
-            "{label} {} dibatalkan oleh {}.",
-            format_rupiah(row.amount),
-            user.employee.full_name
-        );
-        notify_module_viewers_in_tx(
-            tx,
-            "finance",
-            ModuleNotice {
-                event_type: "transaction_voided",
-                title: "Transaksi dibatalkan",
-                body: &body,
-                exclude_auth_user_id: auth_user_id,
-                actor_employee_id: Some(actor),
-                entity_id: Some(&entity),
-            },
-        )
-        .await?;
+            let label = tx_type_label(&row.tx_type);
+            let body = format!(
+                "{label} {} dibatalkan oleh {}.",
+                format_rupiah(row.amount),
+                user.employee.full_name
+            );
+            notify_module_viewers_in_tx(
+                tx,
+                "finance",
+                ModuleNotice {
+                    event_type: "transaction_voided",
+                    title: "Transaksi dibatalkan",
+                    body: &body,
+                    exclude_auth_user_id: auth_user_id,
+                    actor_employee_id: Some(actor),
+                    entity_id: Some(&entity),
+                },
+            )
+            .await?;
 
-        Ok(voided)
-    })
-    .await;
+            Ok(voided)
+        })
+        .await;
 
     let voided = match outcome {
         Ok(voided) => voided,

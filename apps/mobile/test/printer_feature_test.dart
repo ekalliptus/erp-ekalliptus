@@ -1,12 +1,18 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'package:ekalliptus_erp_mobile/core/auth/auth_service.dart';
 import 'package:ekalliptus_erp_mobile/core/network/api_client.dart';
 import 'package:ekalliptus_erp_mobile/core/providers/app_providers.dart';
 import 'package:ekalliptus_erp_mobile/core/rbac/rbac_state.dart';
+import 'package:ekalliptus_erp_mobile/core/security/biometric_guard.dart';
 import 'package:ekalliptus_erp_mobile/core/theme/eucalyptus_theme.dart';
+import 'package:ekalliptus_erp_mobile/core/updates/app_update_service.dart';
 import 'package:ekalliptus_erp_mobile/features/printer/printer_models.dart';
 import 'package:ekalliptus_erp_mobile/features/printer/printer_repository.dart';
 import 'package:ekalliptus_erp_mobile/features/printer/printer_screen.dart';
+import 'package:ekalliptus_erp_mobile/features/printer/qr_matrix_widget.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/date_symbol_data_local.dart';
@@ -20,13 +26,17 @@ class _FakePrinterApiClient extends ApiClient {
       'devices': [
         {
           'id': 'dev-1',
-          'device_name': 'HP Smart Tank 583 Toko',
-          'host': '192.168.0.5',
+          'device_name': 'HP Smart Tank 583 Kasir',
+          'host': '192.168.0.8',
+          'mdns_host': 'HP48EA6283D5C2.local',
           'model': 'HP Smart Tank 580-590 series',
           'is_active': true,
           'is_online': true,
           'printer_state': 'idle',
-          'openwa_status': 'connected',
+          'printer_state_reasons': ['media-empty-report'],
+          'openwa_status': 'qr_required',
+          'openwa_qr_code': '2@TEST_QR_PAYLOAD_EKALLIPTUS',
+          'openwa_link_code': '87654321',
           'ink_levels': [
             {'name': 'Cyan', 'level': 88, 'color': '#00FFFF'},
             {'name': 'Black', 'level': 92, 'color': '#000000'},
@@ -45,7 +55,7 @@ class _FakePrinterApiClient extends ApiClient {
           'paper_size': 'a4',
           'color_mode': 'color',
           'price_per_page': '1500',
-          'duplex_discount_per_page': '0',
+          'duplex_discount_per_page': '250',
           'is_active': true,
         },
       ],
@@ -55,6 +65,7 @@ class _FakePrinterApiClient extends ApiClient {
   @override
   Future<Map<String, dynamic>> fetchPrintJobs({
     String? status,
+    String? source,
     String? query,
     int limit = 60,
   }) async {
@@ -83,7 +94,8 @@ class _FakePrinterApiClient extends ApiClient {
           'unit_price_per_page': '1500',
           'discount_amount': '0',
           'total_price': '6000',
-          'status': 'pending_approval',
+          'status': 'failed',
+          'error_message': 'Kertas pada baki printer kosong.',
           'created_at': '2026-11-25T10:00:00.000Z',
         },
       ],
@@ -91,6 +103,7 @@ class _FakePrinterApiClient extends ApiClient {
         'pending_approval': 1,
         'queued': 0,
         'printing': 0,
+        'failed': 1,
         'printed_today': 2,
         'revenue_today': '18000',
       },
@@ -103,6 +116,25 @@ class _FakePrinterApiClient extends ApiClient {
       {'id': 'acc-1', 'name': 'Kas Operasional', 'type': 'cash', 'is_active': true},
     ];
   }
+}
+
+ErpProfile _buildProfile(String role, Set<String> perms) {
+  return ErpProfile(
+    employeeId: 'emp-1',
+    employeeCode: 'EK-001',
+    fullName: 'Alul Owner',
+    email: 'alul@ekalliptus.com',
+    username: 'alul',
+    roleCode: role,
+    roleName: role.toUpperCase(),
+    permissions: perms,
+    kpis: const ErpKpis(
+      totalCashBalance: '0',
+      lowStockAlerts: 0,
+      pendingAttendanceApprovals: 0,
+      draftPayrollRuns: 0,
+    ),
+  );
 }
 
 void main() {
@@ -128,23 +160,103 @@ void main() {
     expect(calc.totalPrice, BigInt.from(9500));
   });
 
-  testWidgets('PrinterScreen renders bridge status, ink levels, and job queue', (tester) async {
-    const profile = ErpProfile(
-      employeeId: 'emp-1',
-      employeeCode: 'EK-001',
-      fullName: 'Alul Owner',
-      email: 'alul@ekalliptus.com',
-      username: 'alul',
-      roleCode: 'owner',
-      roleName: 'Owner',
-      permissions: {'printer:view', 'printer:create', 'printer:approve', 'finance:view'},
-      kpis: ErpKpis(
-        totalCashBalance: '0',
-        lowStockAlerts: 0,
-        pendingAttendanceApprovals: 0,
-        draftPayrollRuns: 0,
-      ),
+  test('Role navigation prioritizes Printer for finance and staff within 4 tabs', () {
+    final owner = _buildProfile('owner', {
+      'finance:view',
+      'inventory:view',
+      'payroll:view',
+      'rbac:view',
+      'printer:view',
+    });
+    expect(owner.primaryBottomTabs().length, 4);
+    expect(owner.overflowDestinations(), contains(ErpDestination.printer));
+
+    final finance = _buildProfile('finance', {
+      'finance:view',
+      'payroll:view',
+      'audit:view',
+      'printer:view',
+      'printer:update',
+      'printer:approve',
+    });
+    expect(finance.primaryBottomTabs(), contains(ErpDestination.printer));
+
+    final staff = _buildProfile('staff', {
+      'attendance:view',
+      'attendance:create',
+      'inventory:view',
+      'payroll:view',
+      'printer:view',
+      'printer:create',
+      'printer:approve',
+    });
+    expect(staff.primaryBottomTabs(), contains(ErpDestination.printer));
+    expect(staff.primaryBottomTabs().length <= 4, isTrue);
+
+    final hr = _buildProfile('hr', {'attendance:view', 'payroll:view', 'rbac:view'});
+    expect(hr.primaryBottomTabs(), isNot(contains(ErpDestination.printer)));
+    expect(hr.overflowDestinations(), isNot(contains(ErpDestination.printer)));
+  });
+
+  test('BiometricGuard.verifySensitiveAccess fails closed when unavailable', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.flutter.io/local_auth'),
+      (call) async {
+        if (call.method == 'isDeviceSupported' || call.method == 'deviceSupportsBiometrics') {
+          return false;
+        }
+        if (call.method == 'getAvailableBiometrics') {
+          return <String>[];
+        }
+        return false;
+      },
     );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/local_auth'), null);
+    });
+
+    final guard = BiometricGuard();
+    final allowed = await guard.verifySensitiveAccess(reason: 'Akses slip gaji');
+    expect(allowed, isFalse);
+  });
+
+  test('AppUpdateService enforces HTTPS-only URLs and valid SHA-256 metadata', () async {
+    final service = AppUpdateService(ApiClient(auth: AuthService()));
+    expect(await service.openUpdateUrl('http://my.ekalliptus.com/app.apk'), isFalse);
+
+    final validSha = sha256.convert(utf8.encode('apk-bytes')).toString();
+    final release = AppReleaseInfo.fromJson({
+      'id': 'rel-1',
+      'platform': 'android',
+      'version': '1.3.4',
+      'build_number': 8,
+      'title': 'v1.3.4',
+      'changelog': ['Smart Printer Mobile'],
+      'download_url': 'http://my.ekalliptus.com/insecure.apk',
+      'sha256': validSha,
+      'has_apk': true,
+      'is_mandatory': false,
+      'published_at': '2026-12-08T00:00:00Z',
+    });
+    expect(release.sha256, validSha);
+    await expectLater(
+      service.downloadApk(release),
+      throwsA(isA<Exception>()),
+    );
+  });
+
+  testWidgets('PrinterScreen renders hardware alert, queue, pricing tab, and OpenWA QR sheet', (
+    tester,
+  ) async {
+    final profile = _buildProfile('owner', {
+      'printer:view',
+      'printer:create',
+      'printer:update',
+      'printer:approve',
+      'printer:delete',
+      'finance:view',
+    });
 
     await tester.pumpWidget(
       ProviderScope(
@@ -153,15 +265,43 @@ void main() {
         ],
         child: MaterialApp(
           theme: AppTheme.build(Brightness.light),
-          home: const PrinterScreen(profile: profile),
+          home: Scaffold(body: PrinterScreen(profile: profile)),
         ),
       ),
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('HP Smart Tank 583 Toko'), findsOneWidget);
-    expect(find.text('Online'), findsOneWidget);
-    expect(find.text('PRT-20261125-ABC123 - skripsi-bab1.pdf'), findsOneWidget);
+    expect(find.text('HP Smart Tank 583 Kasir'), findsOneWidget);
+    expect(find.text('Perlu Cek Printer (idle)'), findsOneWidget);
+    expect(find.textContaining('Baki kertas kosong'), findsOneWidget);
     expect(find.textContaining('Cyan: 88%'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('PRT-20261125-ABC123 - skripsi-bab1.pdf'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('PRT-20261125-ABC123 - skripsi-bab1.pdf'), findsOneWidget);
+    expect(find.text('Kertas pada baki printer kosong.'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('Tarif (1)'),
+      -200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(find.text('Tarif (1)'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('A4 - Warna'), findsOneWidget);
+
+    await tester.tap(find.text('Perangkat (1)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Tambah Bridge'), findsOneWidget);
+
+    await tester.tap(find.text('WhatsApp'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.byType(QrMatrixWidget), findsOneWidget);
+    expect(find.text('87654321'), findsOneWidget);
   });
 }

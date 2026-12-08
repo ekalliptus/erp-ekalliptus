@@ -14,7 +14,7 @@ use super::attendance_face::{FaceScan, verify_face_scan};
 use super::face;
 use super::rbac_employees_input::{body_of, invalid};
 use crate::actions::finance::{ModuleNotice, notify_module_approvers_in_tx, unique_constraint_name};
-use crate::http::guards::AuthenticatedEmployee;
+use crate::http::guards::{AuthenticatedEmployee, Platform};
 use crate::models::print_device::parse_uuid;
 
 const VERIFICATION_METHODS: [&str; 4] = ["biometric", "face_scan", "qr", "selfie"];
@@ -63,6 +63,12 @@ pub async fn clock_in(
     }
 
     let verified_by_device = input.biometric_verified == Some(true);
+    if verified_by_device && user.platform == Platform::Web {
+        return Ok(error_response(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Verifikasi biometrik perangkat hanya tersedia di aplikasi mobile." }),
+        ));
+    }
     let has_qr = is_present(input.qr_token.as_deref());
     if !is_present(input.selfie_object_key.as_deref()) && !has_qr && !verified_by_device {
         return Ok(error_response(
@@ -161,6 +167,11 @@ pub async fn clock_in(
 
     let platform = user.platform.as_str();
     let full_name = user.employee.full_name.clone();
+    let approval_status = if has_qr && !verified_by_device && !is_present(input.selfie_object_key.as_deref()) {
+        "pending"
+    } else {
+        "approved"
+    };
     let outcome = db::transaction(async |tx| {
         let late_minutes = i32::try_from(late_minutes).unwrap_or(i32::MAX);
         let inserted = db::query!(
@@ -172,7 +183,7 @@ pub async fn clock_in(
              ) VALUES (
                 {actor}, {office_id}, {date_str}::date, {now}, {latitude}, {longitude},
                 {input.selfie_object_key}, {method}, {ip}, {stored_device},
-                {status}, {late_minutes}, 0, {input.note}, 'approved'
+                {status}, {late_minutes}, 0, {input.note}, {approval_status}
              )
              RETURNING id"
         )
@@ -311,6 +322,12 @@ pub async fn clock_out(
     };
 
     let verified_by_device = input.biometric_verified == Some(true);
+    if verified_by_device && user.platform == Platform::Web {
+        return Ok(error_response(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "Verifikasi biometrik perangkat hanya tersedia di aplikasi mobile." }),
+        ));
+    }
     let has_qr = is_present(input.qr_token.as_deref());
     if !verified_by_device && !has_qr && input.selfie_object_key.is_none() {
         return Ok(error_response(
@@ -351,6 +368,25 @@ pub async fn clock_out(
     let platform = user.platform.as_str();
     let full_name = user.employee.full_name.clone();
     let outcome = db::transaction(async |tx| {
+        let Some(today) = attendance::load_for_date(tx, actor, &date_str).await? else {
+            return Err(rejected(
+                StatusCode::NOT_FOUND,
+                format!("No clock-in record found for today ({date_str})."),
+            ));
+        };
+        if today.clock_in_at.is_none() {
+            return Err(rejected(
+                StatusCode::NOT_FOUND,
+                format!("No clock-in record found for today ({date_str})."),
+            ));
+        }
+        if today.clock_out_at.is_some() {
+            return Err(rejected(
+                StatusCode::CONFLICT,
+                format!("Already clocked out today ({date_str})."),
+            ));
+        }
+
         // Without an office the day ends at 17:00, Node's default.
         let end_minutes = match today.office_id {
             Some(office_id) => match attendance::load_office(tx, office_id).await? {

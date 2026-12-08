@@ -105,6 +105,10 @@ pub async fn config_update(
         next_encrypted = Some(encrypt_api_key(raw_key, None)?);
         next_masked = Some(mask_api_key(Some(raw_key)));
         api_key_changed = true;
+    } else if effective_provider != existing.provider || stored_custom_endpoint != existing.custom_endpoint {
+        next_encrypted = None;
+        next_masked = None;
+        api_key_changed = true;
     }
 
     let model = input.model.trim().to_owned();

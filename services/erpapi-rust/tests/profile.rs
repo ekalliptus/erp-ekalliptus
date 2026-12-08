@@ -293,6 +293,15 @@ async fn patch_profile_signs_avatar_url_when_storage_is_configured(app: Applicat
             "employee": { "id": ACTOR, "avatar_object_key": fail_key },
             "avatar_url": null
         }));
+
+    // Path traversal or non-avatar key must be rejected before storage access.
+    for bad_avatar in ["../secret.jpg", "avatar/../selfie/x.jpg", "selfie/other.jpg"] {
+        app.patch(PROFILE)
+            .token(&token)
+            .json(json!({ "avatar_object_key": bad_avatar }))
+            .await
+            .assert_forbidden();
+    }
     Ok(())
 }
 

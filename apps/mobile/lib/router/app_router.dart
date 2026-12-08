@@ -90,15 +90,6 @@ final routerProvider = Provider<GoRouter>((ref) {
           ),
         ),
       ),
-      GoRoute(
-        path: '/printer',
-        pageBuilder: (context, state) => _fadePage(
-          state,
-          _ProfileBoundScreen(
-            builder: (profile) => PrinterScreen(profile: profile),
-          ),
-        ),
-      ),
       StatefulShellRoute.indexedStack(
         builder: (context, state, navigationShell) => _AuthenticatedShellHost(
           currentLocation: state.uri.path,
@@ -178,6 +169,19 @@ final routerProvider = Provider<GoRouter>((ref) {
                   state,
                   _ProfileBoundScreen(
                     builder: (profile) => RbacAuditScreen(profile: profile),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/printer',
+                pageBuilder: (ctx, state) => _fadePage(
+                  state,
+                  _ProfileBoundScreen(
+                    builder: (profile) => PrinterScreen(profile: profile),
                   ),
                 ),
               ),

@@ -136,6 +136,7 @@ pub async fn store(
 
     let actor_id = user.employee.id;
     let platform = user.platform.as_str();
+    let clean_body_html = crate::actions::blog_ai::sanitize_blog_html(&input.body_html);
     let now = laravel::now().timestamp();
     let publish_date = input.publish_date.unwrap_or(now);
     let tags_json = json!(input.tags);
@@ -149,7 +150,7 @@ pub async fn store(
                 seo_meta_title, seo_meta_description, seo_noindex, status,
                 created_by, updated_by, created_at, updated_at
              ) VALUES (
-                {slug}, {input.locale}, {input.title}, {input.description}, {input.body_html},
+                {slug}, {input.locale}, {input.title}, {input.description}, {clean_body_html},
                 {publish_date}, NULL, {input.category}, {tags_json}, {input.author},
                 {input.image_key}, {input.image}, {input.image_alt}, {input.featured},
                 {input.seo_meta_title}, {input.seo_meta_description}, {input.seo_noindex},
@@ -239,7 +240,8 @@ pub async fn update(
     let next_title = input.title.unwrap_or_else(|| target.title.clone());
     let next_slug = input.slug.unwrap_or_else(|| target.slug.clone());
     let next_description = input.description.unwrap_or_else(|| target.description.clone());
-    let next_body_html = input.body_html.unwrap_or_else(|| target.body_html.clone());
+    let next_body_html =
+        crate::actions::blog_ai::sanitize_blog_html(&input.body_html.unwrap_or_else(|| target.body_html.clone()));
     let next_publish_date = input.publish_date.unwrap_or(target.publish_date);
     let next_update_date = if next_status == "published" && content_changed {
         Some(now)

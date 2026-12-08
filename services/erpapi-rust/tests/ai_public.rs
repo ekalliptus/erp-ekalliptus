@@ -14,7 +14,14 @@ const ROLE_OWNER: &str = "00000000-0000-4000-8000-00000000b101";
 const EMP_OWNER: &str = "00000000-0000-4000-8000-00000000b111";
 
 fn with_ai_sessions() -> Application {
-    support::with_sessions_env(&[("AI_ENCRYPTION_KEY", "test-master-secret-32-chars-minimum")])
+    use std::net::{IpAddr, Ipv4Addr};
+    support::sessions_builder(&[("AI_ENCRYPTION_KEY", "test-master-secret-32-chars-minimum")])
+        .with_services(|services| {
+            services.instance(app::actions::web_fetch::PublicDnsResolver::from_fn(|_host| {
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+            }));
+        })
+        .create()
 }
 
 async fn seed_owner() -> laravel::Result<String> {
@@ -99,6 +106,7 @@ async fn public_consult_handles_validation_disabled_handoff_fallback_live_and_ra
     // Unconfigured API key -> fallback unless handoff phrase matches!
     let unconf = app
         .post(format!("{PUBLIC_AI}/consult"))
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "203.0.113.10")
         .json(json!({
             "messages": [{ "role": "user", "content": "Berapa harga bikin web?" }]
@@ -113,6 +121,7 @@ async fn public_consult_handles_validation_disabled_handoff_fallback_live_and_ra
     // Handoff phrase succeeds BEFORE API key check and logs status='handoff'.
     let handoff = app
         .post(format!("{PUBLIC_AI}/consult"))
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "203.0.113.10")
         .json(json!({
             "messages": [{ "role": "user", "content": "Saya mau Chat Admin sekarang" }]
@@ -147,6 +156,7 @@ async fn public_consult_handles_validation_disabled_handoff_fallback_live_and_ra
         .assert_ok();
 
     app.post(format!("{PUBLIC_AI}/consult"))
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "203.0.113.10")
         .json(json!({
             "messages": [{ "role": "user", "content": "Halo eBot" }]
@@ -200,6 +210,7 @@ async fn public_consult_handles_validation_disabled_handoff_fallback_live_and_ra
 
     let live = app
         .post(format!("{PUBLIC_AI}/consult"))
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "203.0.113.10")
         .json(json!({
             "messages": [{ "role": "user", "content": "How long for a web app?" }],
@@ -221,6 +232,7 @@ async fn public_consult_handles_validation_disabled_handoff_fallback_live_and_ra
     // Second request hits 503 -> returns 200 fallback and logs status='fallback'.
     let fb = app
         .post(format!("{PUBLIC_AI}/consult"))
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "203.0.113.10")
         .json(json!({
             "messages": [{ "role": "user", "content": "Halo lagi" }]
@@ -238,6 +250,7 @@ async fn public_consult_handles_validation_disabled_handoff_fallback_live_and_ra
     // Rate limit is 20 per IP / 60s. IP 203.0.113.10 used 5 already; 15 more succeed, 21st gets 429.
     for _ in 0..15 {
         app.post(format!("{PUBLIC_AI}/consult"))
+            .header("cf-ray", "test-ray")
             .header("cf-connecting-ip", "203.0.113.10")
             .json(json!({
                 "messages": [{ "role": "user", "content": "Ping" }]
@@ -246,6 +259,7 @@ async fn public_consult_handles_validation_disabled_handoff_fallback_live_and_ra
             .assert_ok();
     }
     app.post(format!("{PUBLIC_AI}/consult"))
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "203.0.113.10")
         .json(json!({
             "messages": [{ "role": "user", "content": "Limit exceeded" }]
@@ -255,6 +269,7 @@ async fn public_consult_handles_validation_disabled_handoff_fallback_live_and_ra
 
     // Different IP is unaffected.
     app.post(format!("{PUBLIC_AI}/consult"))
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "203.0.113.99")
         .json(json!({
             "messages": [{ "role": "user", "content": "IP lain" }]
@@ -265,6 +280,7 @@ async fn public_consult_handles_validation_disabled_handoff_fallback_live_and_ra
     // Travel 61s resets IP 203.0.113.10 window.
     app.travel(61.seconds());
     app.post(format!("{PUBLIC_AI}/consult"))
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "203.0.113.10")
         .json(json!({
             "messages": [{ "role": "user", "content": "Sudah reset" }]

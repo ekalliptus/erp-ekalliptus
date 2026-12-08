@@ -8,6 +8,7 @@ import '../../core/theme/eucalyptus_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../common/erp_widgets.dart';
 import '../common/shimmer_skeleton.dart';
+import '../printer/printer_providers.dart';
 
 class DashboardScreen extends ConsumerWidget {
   final ErpProfile profile;
@@ -19,6 +20,9 @@ class DashboardScreen extends ConsumerWidget {
     final t = EucalyptusTokens.of(context);
     final profileAsync = ref.watch(sessionProfileProvider);
     final pendingOffline = ref.watch(pendingOfflineCountProvider).valueOrNull ?? 0;
+    final pendingPrintCount = profile.hasPermission('printer', 'view')
+        ? (ref.watch(pendingPrintApprovalCountProvider).valueOrNull ?? 0)
+        : 0;
 
     if (profileAsync.isRefreshing) {
       return const DashboardSkeleton(label: 'Menyegarkan ringkasan MyEkalliptus...');
@@ -84,11 +88,25 @@ class DashboardScreen extends ConsumerWidget {
         ),
       );
     }
+    if (quickActions.length < 4 && profile.hasPermission('printer', 'view')) {
+      quickActions.add(
+        Expanded(
+          child: ErpQuickActionTile(
+            icon: Icons.print_outlined,
+            label: 'Printer',
+            onTap: () => context.go(ErpDestination.printer.route),
+          ),
+        ),
+      );
+    }
 
     return RefreshIndicator(
       onRefresh: () async {
         ref.invalidate(sessionProfileProvider);
         ref.invalidate(pendingOfflineCountProvider);
+        if (profile.hasPermission('printer', 'view')) {
+          ref.invalidate(pendingPrintApprovalCountProvider);
+        }
       },
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 108),
@@ -364,6 +382,24 @@ class DashboardScreen extends ConsumerWidget {
                 ? () => context.go(ErpDestination.payroll.route)
                 : null,
           ),
+
+          if (profile.hasPermission('printer', 'view')) ...[
+            const SizedBox(height: 10),
+            ErpListRowCard(
+              leadingIcon: Icons.print_outlined,
+              title: 'Smart Printer',
+              subtitle: pendingPrintCount > 0
+                  ? '$pendingPrintCount dokumen menunggu approval'
+                  : 'Antrean cetak WA, tarif & OpenWA HP Smart Tank 583',
+              trailing: pendingPrintCount > 0
+                  ? ErpBadge(
+                      label: '$pendingPrintCount',
+                      tone: ErpBadgeTone.warning,
+                    )
+                  : const Icon(Icons.chevron_right),
+              onTap: () => context.go(ErpDestination.printer.route),
+            ),
+          ],
 
           if (profile.hasPermission('rbac', 'view') || profile.hasPermission('audit', 'view')) ...[
             const SizedBox(height: 10),

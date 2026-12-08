@@ -22,11 +22,11 @@ export const SUPPORTED_DOC_EXTENSIONS = new Set([
   '.txt',
   '.md',
   '.markdown',
-  '.html',
-  '.htm',
   '.csv',
-  '.svg',
 ]);
+
+const BLOCKED_WEB_EXTENSIONS = new Set(['.html', '.htm', '.xhtml', '.mhtml', '.svg', '.svgz']);
+const BLOCKED_WEB_MIMES = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml']);
 
 const IGNORED_TYPES = new Set([
   'sticker',
@@ -56,9 +56,7 @@ const MIME_TO_EXT = {
   'image/tiff': '.tiff',
   'text/plain': '.txt',
   'text/markdown': '.md',
-  'text/html': '.html',
   'text/csv': '.csv',
-  'image/svg+xml': '.svg',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
   'application/msword': '.doc',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
@@ -133,10 +131,14 @@ export function classifyIncomingMessage(message) {
   const filename = sanitizeFilename(message.filename || message.title, mimeType);
   const ext = getExtension(filename);
 
+  if (BLOCKED_WEB_EXTENSIONS.has(ext) || BLOCKED_WEB_MIMES.has(mimeType)) {
+    return { action: 'ignore', reason: 'blocked_active_web_format' };
+  }
+
   const isSupportedMime =
     mimeType === 'application/pdf' ||
-    mimeType.startsWith('image/') ||
-    mimeType.startsWith('text/') ||
+    (mimeType.startsWith('image/') && !BLOCKED_WEB_MIMES.has(mimeType)) ||
+    (mimeType.startsWith('text/') && !BLOCKED_WEB_MIMES.has(mimeType)) ||
     Boolean(MIME_TO_EXT[mimeType]);
   const isSupportedExt = SUPPORTED_DOC_EXTENSIONS.has(ext);
 

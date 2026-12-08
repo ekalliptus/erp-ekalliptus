@@ -30,6 +30,7 @@ struct JobsSummary {
     pending_approval: i32,
     queued: i32,
     printing: i32,
+    failed: i32,
     printed_today: i32,
     revenue_today: String,
 }
@@ -99,6 +100,7 @@ pub async fn index(Query(filters): Query<JobFilters>) -> laravel::Result<Json<Va
             count(*) FILTER (WHERE status = 'pending_approval')::int AS pending_approval,
             count(*) FILTER (WHERE status = 'queued')::int AS queued,
             count(*) FILTER (WHERE status = 'printing')::int AS printing,
+            count(*) FILTER (WHERE status = 'failed')::int AS failed,
             count(*) FILTER (WHERE status = 'printed' AND printed_at >= {today_start} AND printed_at < {today_end})::int AS printed_today,
             coalesce(sum(total_price) FILTER (WHERE status = 'printed' AND printed_at >= {today_start} AND printed_at < {today_end}), 0)::text AS revenue_today
          FROM print_jobs"
@@ -109,6 +111,7 @@ pub async fn index(Query(filters): Query<JobFilters>) -> laravel::Result<Json<Va
         pending_approval: 0,
         queued: 0,
         printing: 0,
+        failed: 0,
         printed_today: 0,
         revenue_today: "0".to_owned(),
     });
@@ -119,6 +122,7 @@ pub async fn index(Query(filters): Query<JobFilters>) -> laravel::Result<Json<Va
             "pending_approval": summary.pending_approval,
             "queued": summary.queued,
             "printing": summary.printing,
+            "failed": summary.failed,
             "printed_today": summary.printed_today,
             "revenue_today": summary.revenue_today,
         },
@@ -191,7 +195,21 @@ pub async fn store(
     let now = laravel::now().timestamp();
     let approved_at = auto_approved.then_some(now);
     let finance_account_id = if auto_approved && input.auto_post_finance {
-        input.finance_account_id
+        if let Some(acc_id) = input.finance_account_id {
+            let acc_active = db::query!("SELECT is_active FROM finance_accounts WHERE id = {acc_id} LIMIT 1")
+                .scalar::<bool>()
+                .await?;
+            if acc_active != Some(true) {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Akun kas tujuan tidak ditemukan atau nonaktif." })),
+                )
+                    .into_response());
+            }
+            Some(acc_id)
+        } else {
+            None
+        }
     } else {
         None
     };

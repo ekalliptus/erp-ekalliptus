@@ -34,6 +34,7 @@ fn with_site_and_ai_db() -> Application {
 async fn guards_reject_disallowed_origin_wrong_content_type_and_oversized_body(app: Application) {
     // Missing Origin -> 403
     app.post(SITE_ORDER)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.1")
         .json(json!({ "customer_name": "Budi" }))
         .await
@@ -44,6 +45,7 @@ async fn guards_reject_disallowed_origin_wrong_content_type_and_oversized_body(a
     // Unlisted Origin -> 403
     app.post(SITE_ORDER)
         .header("origin", "https://evil.example.com")
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.2")
         .json(json!({ "customer_name": "Budi" }))
         .await
@@ -53,6 +55,7 @@ async fn guards_reject_disallowed_origin_wrong_content_type_and_oversized_body(a
     app.post(SITE_ORDER)
         .header("origin", ORIGIN)
         .header("content-type", "text/plain")
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.3")
         .body("hello")
         .await
@@ -63,6 +66,7 @@ async fn guards_reject_disallowed_origin_wrong_content_type_and_oversized_body(a
     app.post(SITE_ORDER)
         .header("origin", ORIGIN)
         .header("content-type", "application/json")
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.4")
         .body(huge)
         .await
@@ -75,6 +79,7 @@ async fn order_validates_inputs_and_fails_closed_without_web_supabase_credential
     // Oversized name -> 400 BEFORE checking Supabase credentials
     app.post(SITE_ORDER)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.10")
         .json(json!({
             "customer_name": "x".repeat(121),
@@ -89,6 +94,7 @@ async fn order_validates_inputs_and_fails_closed_without_web_supabase_credential
     // Non-62 international WhatsApp -> 400 (must NOT auto-prefix 62 onto German numbers)
     app.post(SITE_ORDER)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.11")
         .json(json!({
             "customer_name": "Hans Mueller",
@@ -103,6 +109,7 @@ async fn order_validates_inputs_and_fails_closed_without_web_supabase_credential
     // Valid order without WEB_SUPABASE_* -> 503 fail-closed
     app.post(SITE_ORDER)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.12")
         .json(json!({
             "customer_name": "Budi Santoso",
@@ -144,6 +151,7 @@ async fn order_inserts_into_web_supabase_normalizes_whatsapp_and_creates_lead(ap
     let res = app
         .post(SITE_ORDER)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.20")
         .json(json!({
             "customer_name": "Siti Rahma",
@@ -180,6 +188,7 @@ async fn consult_admin_send_and_replies_enforce_cookies_dedup_history_and_pagina
     // Invalid history -> 400
     app.post(SITE_ADMIN)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.30")
         .json(json!({ "message": "Halo admin", "history": [null] }))
         .await
@@ -188,6 +197,7 @@ async fn consult_admin_send_and_replies_enforce_cookies_dedup_history_and_pagina
     // `/consult/send` rejects body-supplied `session_id` when cookie is absent -> 403
     app.post(SITE_SEND)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.31")
         .json(json!({
             "session_id": "22222222-2222-4222-8222-222222222222",
@@ -199,6 +209,7 @@ async fn consult_admin_send_and_replies_enforce_cookies_dedup_history_and_pagina
     // `/consult/replies` rejects missing cookie -> 403
     app.post(SITE_REPLIES)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.32")
         .json(json!({ "offset": 0 }))
         .await
@@ -250,6 +261,7 @@ async fn consult_admin_send_and_replies_enforce_cookies_dedup_history_and_pagina
     let handoff = app
         .post(SITE_ADMIN)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.33")
         .json(json!({
             "message": "Mau konsultasi harga web",
@@ -279,6 +291,7 @@ async fn consult_admin_send_and_replies_enforce_cookies_dedup_history_and_pagina
     // Follow-up visitor message with valid cookie succeeds.
     app.post(SITE_SEND)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.34")
         .cookie("consult-session", &sid)
         .json(json!({ "message": "Apakah bisa pakai Nuxt?", "visitor_name": "Andi" }))
@@ -289,6 +302,7 @@ async fn consult_admin_send_and_replies_enforce_cookies_dedup_history_and_pagina
     // Negative offset -> 400 even with valid cookie
     app.post(SITE_REPLIES)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.35")
         .cookie("consult-session", &sid)
         .json(json!({ "offset": -1 }))
@@ -299,6 +313,7 @@ async fn consult_admin_send_and_replies_enforce_cookies_dedup_history_and_pagina
     let replies = app
         .post(SITE_REPLIES)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.36")
         .cookie("consult-session", &sid)
         .json(json!({ "offset": 0 }))
@@ -357,6 +372,7 @@ async fn site_consult_status_chat_sanitization_and_cors_preflight(app: Applicati
     // Handoff phrase triggers WhatsApp handoff immediately cleanly
     app.post(SITE_CONSULT)
         .header("origin", ORIGIN)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.40")
         .json(json!({
             "messages": [{ "role": "user", "content": "Saya mau bicara dengan admin" }],

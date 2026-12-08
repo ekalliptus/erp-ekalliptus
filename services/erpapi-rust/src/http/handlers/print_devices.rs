@@ -4,14 +4,13 @@ use serde_json::{Map, Value, json};
 
 use super::agent_storage::touch_print_signal;
 use crate::actions::realtime::emit_erp_event_in_tx;
-use crate::http::guards::{AuthenticatedEmployee, Platform};
+use crate::http::guards::AuthenticatedEmployee;
 use crate::models::PrintDevice;
 use crate::models::print_device::{DEFAULT_PRINTER_MODEL, generate_agent_token, hash_agent_token, parse_uuid};
 
 /// `GET /api/print/devices`: lists registered print devices newest first, gating pairing codes.
 pub async fn index(Authenticated(user): Authenticated<AuthenticatedEmployee>) -> laravel::Result<Json<Value>> {
-    let include_pairing = user.platform == Platform::Web
-        && (user.permissions.contains("printer:create") || user.permissions.contains("printer:update"));
+    let include_pairing = user.permissions.contains("printer:create") || user.permissions.contains("printer:update");
 
     let rows = db::query!("SELECT * FROM print_devices ORDER BY created_at DESC")
         .select_as::<PrintDevice>()

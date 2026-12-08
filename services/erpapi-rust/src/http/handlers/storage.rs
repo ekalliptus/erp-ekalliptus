@@ -80,10 +80,30 @@ pub async fn presign_upload(
             )));
         }
     }
+    if category == "product" {
+        let allowed = user.permissions.contains("inventory:create") || user.permissions.contains("inventory:update");
+        if !allowed {
+            return Ok(forbidden(
+                "Forbidden: Anda tidak memiliki izin mengunggah media produk.",
+            ));
+        }
+    }
+    if category == "receipt" {
+        let allowed = user.permissions.contains("finance:create") || user.permissions.contains("finance:update");
+        if !allowed {
+            return Ok(forbidden(
+                "Forbidden: Anda tidak memiliki izin mengunggah bukti transaksi.",
+            ));
+        }
+    }
     if category == "print-jobs" && !user.permissions.contains("printer:create") {
         return Ok(forbidden(
             "Forbidden: Anda tidak memiliki izin mengunggah dokumen cetak.",
         ));
+    }
+
+    if let Err(msg) = validate_presign_mime_and_ext(&category, &filename, &content_type) {
+        return Ok(invalid(json!(msg)));
     }
 
     let safe_name = sanitize_filename(&filename);
@@ -172,8 +192,105 @@ pub async fn presign_download(
 }
 
 pub(crate) fn is_allowed_portfolio_image_mime(content_type: &str) -> bool {
-    let normalized = content_type.trim().to_ascii_lowercase();
+    let normalized = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     PORTFOLIO_IMAGE_MIMES.contains(&normalized.as_str())
+}
+
+fn validate_presign_mime_and_ext(category: &str, filename: &str, content_type: &str) -> Result<(), &'static str> {
+    let mime = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let lower_name = filename.trim().to_ascii_lowercase();
+    let ext = lower_name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+
+    if matches!(ext, "html" | "htm" | "xhtml" | "mhtml" | "svg" | "svgz")
+        || matches!(mime.as_str(), "text/html" | "application/xhtml+xml" | "image/svg+xml")
+    {
+        return Err("Format HTML/SVG tidak diizinkan untuk upload presigned.");
+    }
+
+    match category {
+        "portfolio" => {
+            if !PORTFOLIO_IMAGE_MIMES.contains(&mime.as_str())
+                || !matches!(ext, "webp" | "png" | "jpg" | "jpeg" | "avif")
+            {
+                return Err("Format gambar portofolio hanya mendukung WEBP, PNG, JPG, atau AVIF.");
+            }
+        }
+        "blog" => {
+            if !PORTFOLIO_IMAGE_MIMES.contains(&mime.as_str())
+                || !matches!(ext, "webp" | "png" | "jpg" | "jpeg" | "avif")
+            {
+                return Err("Format gambar blog hanya mendukung WEBP, PNG, JPG, atau AVIF.");
+            }
+        }
+        "avatar" | "selfie" | "product" => {
+            if !matches!(mime.as_str(), "image/webp" | "image/png" | "image/jpeg" | "image/jpg")
+                || !matches!(ext, "webp" | "png" | "jpg" | "jpeg")
+            {
+                return Err("Format gambar hanya mendukung WEBP, PNG, atau JPG.");
+            }
+        }
+        "receipt" => {
+            if !matches!(
+                mime.as_str(),
+                "application/pdf" | "image/webp" | "image/png" | "image/jpeg" | "image/jpg"
+            ) || !matches!(ext, "pdf" | "webp" | "png" | "jpg" | "jpeg")
+            {
+                return Err("Bukti transaksi harus berupa PDF, WEBP, PNG, atau JPG.");
+            }
+        }
+        "release" => {
+            if ext != "apk"
+                || !matches!(
+                    mime.as_str(),
+                    "application/vnd.android.package-archive" | "application/octet-stream" | "application/zip"
+                )
+            {
+                return Err("File rilis Android harus berformat APK.");
+            }
+        }
+        "print-jobs" => {
+            let valid_ext = matches!(
+                ext,
+                "pdf"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "webp"
+                    | "bmp"
+                    | "gif"
+                    | "tif"
+                    | "tiff"
+                    | "docx"
+                    | "doc"
+                    | "xlsx"
+                    | "xls"
+                    | "pptx"
+                    | "ppt"
+                    | "odt"
+                    | "ods"
+                    | "odp"
+                    | "txt"
+                    | "md"
+                    | "markdown"
+                    | "csv"
+            );
+            let valid_mime = mime == "application/pdf"
+                || mime.starts_with("image/")
+                || mime.starts_with("text/")
+                || mime.contains("wordprocessingml")
+                || mime.contains("spreadsheetml")
+                || mime.contains("presentationml")
+                || mime == "application/msword"
+                || mime == "application/vnd.ms-excel"
+                || mime == "application/vnd.ms-powerpoint"
+                || mime == "application/octet-stream";
+            if !valid_ext || !valid_mime {
+                return Err("Format dokumen cetak tidak didukung.");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(crate) fn is_safe_object_key(key: &str) -> bool {
@@ -201,7 +318,12 @@ pub(crate) async fn authorize_storage_download(user: &AuthenticatedEmployee, key
     let emp_id_str = user.employee.id.to_string();
 
     match segments[0] {
-        "receipt" | "selfie" | "avatar" => Ok(segments.len() >= 3 && segments[1] == emp_id_str),
+        "receipt" => Ok((segments.len() >= 3 && segments[1] == emp_id_str)
+            || (segments.len() >= 2 && user.permissions.contains("finance:view"))),
+        "selfie" => {
+            Ok(segments.len() >= 3 && (segments[1] == emp_id_str || user.permissions.contains("attendance:approve")))
+        }
+        "avatar" => Ok(segments.len() >= 3 && (segments[1] == emp_id_str || user.permissions.contains("rbac:view"))),
         "slips" => {
             if !user.permissions.contains("payroll:view") {
                 return Ok(false);

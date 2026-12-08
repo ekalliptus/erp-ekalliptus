@@ -620,7 +620,7 @@ async fn patch_job_options_recalculates_only_when_pending_approval(app: Applicat
         .await
         .assert_bad_request()
         .assert_exact_json(json!({
-            "error": "Opsi cetak hanya bisa diubah saat status menunggu persetujuan (pending_approval)."
+            "error": "Opsi cetak hanya bisa diubah saat status menunggu persetujuan atau gagal."
         }));
 
     let pending_id = "22222222-2222-4222-8222-222222222021";
@@ -1083,7 +1083,7 @@ async fn post_reprint_allows_only_printed_or_failed_with_existing_file(app: Appl
         .await
         .assert_bad_request()
         .assert_exact_json(json!({
-            "error": "Hanya job yang sudah printed atau failed yang dapat dicetak ulang."
+            "error": "Hanya job printed, failed, atau printing macet yang dapat dicetak ulang."
         }));
 
     let deleted_id = "22222222-2222-4222-8222-222222222051";
@@ -1141,8 +1141,8 @@ async fn post_reprint_allows_only_printed_or_failed_with_existing_file(app: Appl
             "module": "printer",
             "action": "reprint_job",
             "entity_id": failed_id,
-            "before_data": { "status": "failed" },
-            "after_data": { "status": "queued" },
+            "before_data": { "status": "failed", "device_id": null },
+            "after_data": { "status": "queued", "device_id": null },
         }),
     )
     .await;
@@ -1187,7 +1187,7 @@ async fn post_finance_posts_income_updates_balance_and_guards_duplicates(app: Ap
         .await
         .assert_forbidden()
         .assert_exact_json(json!({
-            "error": "Forbidden: memerlukan izin finance:create atau printer:approve."
+            "error": "Forbidden: memerlukan izin finance:create atau finance:approve."
         }));
 
     // Grant ONLY finance:create (without printer:approve) to verify either permission suffices.

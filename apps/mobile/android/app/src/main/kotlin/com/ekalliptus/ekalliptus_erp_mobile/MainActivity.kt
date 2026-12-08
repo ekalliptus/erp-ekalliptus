@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
@@ -17,15 +18,19 @@ import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 class MainActivity : FlutterFragmentActivity() {
   private val permissionRequestCode = 9042
   private val faceScanRequestCode = 9043
+  private val pickDocRequestCode = 9044
+  private val maxPrintUploadBytes = 26_214_400
   private var pendingPermissionResult: MethodChannel.Result? = null
   private var pendingRequestedKeys: List<String> = emptyList()
   private var pendingFaceResult: MethodChannel.Result? = null
   private var pendingRefImageFile: File? = null
+  private var pendingDocumentResult: MethodChannel.Result? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -102,15 +107,15 @@ class MainActivity : FlutterFragmentActivity() {
             }
             result.success(
               mapOf(
-                "version" to (pkg.versionName ?: "1.3.3"),
+                "version" to (pkg.versionName ?: "1.3.4"),
                 "build_number" to buildNum.toInt(),
               ),
             )
           } catch (_: Exception) {
             result.success(
               mapOf(
-                "version" to "1.3.3",
-                "build_number" to 7,
+                "version" to "1.3.4",
+                "build_number" to 8,
               ),
             )
           }
@@ -118,7 +123,7 @@ class MainActivity : FlutterFragmentActivity() {
 
         "openExternalUrl" -> {
           val url = call.argument<String>("url")?.trim()
-          if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+          if (url == null || !url.startsWith("https://")) {
             result.success(false)
             return@setMethodCallHandler
           }
@@ -130,6 +135,34 @@ class MainActivity : FlutterFragmentActivity() {
           } catch (_: Exception) {
             result.success(false)
           }
+        }
+
+        "pickPrintDocument" -> {
+          if (pendingDocumentResult != null) {
+            result.error("BUSY", "Pemilih dokumen lain sedang terbuka.", null)
+            return@setMethodCallHandler
+          }
+          pendingDocumentResult = result
+          val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(
+              Intent.EXTRA_MIME_TYPES,
+              arrayOf(
+                "application/pdf",
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "text/plain",
+                "text/markdown",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+              ),
+            )
+          }
+          @Suppress("DEPRECATION")
+          startActivityForResult(pickIntent, pickDocRequestCode)
         }
 
         "canInstallPackages" -> {
@@ -386,6 +419,108 @@ class MainActivity : FlutterFragmentActivity() {
   @Suppress("DEPRECATION")
   override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
     super.onActivityResult(requestCode, resultCode, data)
+    if (requestCode == pickDocRequestCode) {
+      val pendingDoc = pendingDocumentResult ?: return
+      pendingDocumentResult = null
+      if (resultCode != Activity.RESULT_OK || data?.data == null) {
+        pendingDoc.success(mapOf("cancelled" to true))
+        return
+      }
+      val uri = data.data!!
+      try {
+        var displayName = "dokumen-cetak.pdf"
+        var reportedSize = -1L
+        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+          if (cursor.moveToFirst()) {
+            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (nameIdx >= 0) {
+              val rawName = cursor.getString(nameIdx)?.trim()
+              if (!rawName.isNullOrEmpty()) displayName = rawName
+            }
+            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+              reportedSize = cursor.getLong(sizeIdx)
+            }
+          }
+        }
+        val lower = displayName.lowercase()
+        val detectedMime = (contentResolver.getType(uri) ?: "").lowercase()
+        if (
+          lower.endsWith(".html") ||
+          lower.endsWith(".htm") ||
+          lower.endsWith(".xhtml") ||
+          lower.endsWith(".svg") ||
+          detectedMime == "text/html" ||
+          detectedMime == "image/svg+xml" ||
+          detectedMime == "application/xhtml+xml"
+        ) {
+          pendingDoc.success(
+            mapOf(
+              "cancelled" to false,
+              "error" to "Format HTML/SVG diblokir demi keamanan. Gunakan PDF, gambar, teks, atau Office.",
+            ),
+          )
+          return
+        }
+        if (reportedSize > maxPrintUploadBytes.toLong()) {
+          pendingDoc.success(
+            mapOf("cancelled" to false, "error" to "Ukuran dokumen maksimal 25 MB."),
+          )
+          return
+        }
+        val resolvedMime = when {
+          detectedMime.isNotEmpty() && detectedMime != "application/octet-stream" -> detectedMime
+          lower.endsWith(".pdf") -> "application/pdf"
+          lower.endsWith(".png") -> "image/png"
+          lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+          lower.endsWith(".webp") -> "image/webp"
+          lower.endsWith(".txt") -> "text/plain"
+          lower.endsWith(".md") -> "text/markdown"
+          lower.endsWith(".docx") -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          lower.endsWith(".xlsx") -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          lower.endsWith(".pptx") -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+          else -> "application/octet-stream"
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var totalRead = 0
+        contentResolver.openInputStream(uri)?.use { stream ->
+          while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            totalRead += n
+            if (totalRead > maxPrintUploadBytes) {
+              pendingDoc.success(
+                mapOf("cancelled" to false, "error" to "Ukuran dokumen maksimal 25 MB."),
+              )
+              return
+            }
+            out.write(buf, 0, n)
+          }
+        } ?: run {
+          pendingDoc.success(mapOf("cancelled" to false, "error" to "Gagal membaca dokumen."))
+          return
+        }
+        val bytes = out.toByteArray()
+        pendingDoc.success(
+          mapOf(
+            "cancelled" to false,
+            "name" to displayName,
+            "mime" to resolvedMime,
+            "size" to bytes.size,
+            "bytes" to bytes,
+          ),
+        )
+      } catch (err: Exception) {
+        pendingDoc.success(
+          mapOf(
+            "cancelled" to false,
+            "error" to (err.localizedMessage ?: "Gagal membuka dokumen."),
+          ),
+        )
+      }
+      return
+    }
     if (requestCode != faceScanRequestCode) return
 
     pendingRefImageFile?.delete()

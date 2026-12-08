@@ -18,11 +18,13 @@ pub async fn store(
         return Ok(invalid_job_id_response());
     };
 
-    let can_post = user.permissions.contains("finance:create") || user.permissions.contains("printer:approve");
+    let can_post = user.role.code == "owner"
+        || user.permissions.contains("finance:create")
+        || user.permissions.contains("finance:approve");
     if !can_post {
         return Ok((
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Forbidden: memerlukan izin finance:create atau printer:approve." })),
+            Json(json!({ "error": "Forbidden: memerlukan izin finance:create atau finance:approve." })),
         )
             .into_response());
     }

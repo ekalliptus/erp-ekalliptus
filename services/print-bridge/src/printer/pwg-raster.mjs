@@ -117,8 +117,9 @@ export function compressPwgPage(rawPixels, width, height, bytesPerPixel) {
     );
   }
 
-  // Worst-case PackBits output is slightly larger than input; allocate generous buffer and slice.
-  const out = Buffer.allocUnsafe(rowBytes * height + height * 16 + 64);
+  // Worst-case PackBits output adds 1 repeat-line header byte plus up to ceil(width/2)+1 control bytes per scanline.
+  const maxRowControlBytes = Math.ceil(width / 2) + 4;
+  const out = Buffer.allocUnsafe(rowBytes * height + height * maxRowControlBytes + 64);
   let outPos = 0;
 
   let y = 0;

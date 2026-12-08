@@ -730,6 +730,8 @@ export type RealtimeFeed =
   | 'erp:inventory'
   | 'erp:attendance'
   | 'erp:printer'
+  | 'erp:blog'
+  | 'erp:portfolio'
   | 'finance_accounts'
   | 'finance_transactions'
   | 'inventory_stocks'
@@ -1260,6 +1262,7 @@ export interface PrintJobsSummary {
   pending_approval: number;
   queued: number;
   printing: number;
+  failed: number;
   printed_today: number;
   revenue_today: string;
 }
@@ -1976,9 +1979,10 @@ export const erpApi = {
         method: 'POST',
         body: JSON.stringify({ reason }),
       }),
-    reprintJob: (id: string) =>
+    reprintJob: (id: string, body?: { device_id?: string | null }) =>
       apiFetch<{ job: PrintJobRow }>(`/api/print/jobs/${id}/reprint`, {
         method: 'POST',
+        ...(body ? { body: JSON.stringify(body) } : {}),
       }),
     postFinance: (id: string, finance_account_id: string) =>
       apiFetch<{ job: PrintJobRow; account_balance: string }>(
@@ -1996,7 +2000,13 @@ export const erpApi = {
 
   realtime: {
     seal: (feed: RealtimeFeed) =>
-      apiFetch<{ mode: string; channel: string; stream_path: string }>('/api/realtime/seal', {
+      apiFetch<{
+        mode: string;
+        channel: string;
+        stream_path: string;
+        ticket: string;
+        expires_in: number;
+      }>('/api/realtime/seal', {
         method: 'POST',
         body: JSON.stringify({ feed }),
       }),

@@ -61,7 +61,15 @@ pub async fn enqueue_wa_outbox_in_tx(tx: &mut AnyTransaction<'_>, job: &PrintJob
         tx,
         "INSERT INTO print_wa_outbox (job_id, device_id, wa_chat_id, kind, message_text, status)
          VALUES ({job.id}, {job.device_id}, {wa_chat_id}, {kind}, {message_text}, 'pending')
-         ON CONFLICT DO NOTHING"
+         ON CONFLICT (job_id, kind) WHERE job_id IS NOT NULL
+         DO UPDATE SET
+             device_id = EXCLUDED.device_id,
+             wa_chat_id = EXCLUDED.wa_chat_id,
+             message_text = EXCLUDED.message_text,
+             status = 'pending',
+             attempt_count = 0,
+             last_error = NULL,
+             sent_at = NULL"
     )
     .insert()
     .await?;

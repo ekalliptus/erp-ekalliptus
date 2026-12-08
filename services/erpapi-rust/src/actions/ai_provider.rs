@@ -8,8 +8,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::actions::web_fetch::{
-    CaptureVariantResult, ParsedUrl, SafeRasterMime, WebpageContext, detect_safe_raster_mime, fetch_safe_remote_image,
-    is_blocked_internal_hostname, is_ip_literal, is_safe_https_url, slugify_portfolio_title,
+    CaptureVariantResult, ParsedUrl, PublicDnsResolver, SafeRasterMime, WebpageContext, detect_safe_raster_mime,
+    fetch_safe_remote_image, is_blocked_internal_hostname, is_ip_literal, is_private_or_reserved_ip, is_safe_https_url,
+    slugify_portfolio_title,
 };
 
 pub const AI_FEATURE_KEYS: [&str; 4] = ["consult", "portfolio_autofill", "blog_autofill", "blog_cover"];
@@ -174,6 +175,27 @@ pub fn is_safe_ai_endpoint_url(raw: Option<&str>) -> bool {
     true
 }
 
+/// Resolves AI endpoint hostname via DNS to block private/reserved/loopback DNS rebinding targets.
+pub async fn validate_safe_ai_endpoint_dns(endpoint: &str) -> Result<(), String> {
+    if !is_safe_ai_endpoint_url(Some(endpoint)) {
+        return Err("Endpoint AI tidak diizinkan (harus domain HTTPS publik).".to_owned());
+    }
+    let Some(parsed) = ParsedUrl::parse(endpoint) else {
+        return Err("Endpoint AI tidak valid.".to_owned());
+    };
+    let host = parsed.bare_host().trim_end_matches('.').to_ascii_lowercase();
+    let resolver = laravel::resolve::<PublicDnsResolver>()
+        .await
+        .unwrap_or_else(|_| std::sync::Arc::new(PublicDnsResolver::system()).into());
+    let addrs = resolver
+        .resolve(&host)
+        .map_err(|_| "Domain endpoint AI tidak dapat di-resolve melalui DNS.".to_owned())?;
+    if addrs.is_empty() || addrs.into_iter().any(is_private_or_reserved_ip) {
+        return Err("Endpoint AI mengarah ke alamat jaringan privat atau terlarang.".to_owned());
+    }
+    Ok(())
+}
+
 /// Resolves preset endpoint URL or normalizes a `custom` OpenAI-compatible URL by appending `/chat/completions`.
 pub fn resolve_endpoint_url(provider: &str, custom_endpoint: Option<&str>) -> Option<String> {
     if provider == "custom" {
@@ -291,8 +313,8 @@ pub async fn fetch_ai_router_models(
     models_endpoint: &str,
     api_key: &str,
 ) -> Result<Vec<AiRouterModelInfo>, (u16, String)> {
-    if !is_safe_ai_endpoint_url(Some(models_endpoint)) {
-        return Err((400, "Endpoint models AI harus berupa domain HTTPS publik.".to_owned()));
+    if let Err(reason) = validate_safe_ai_endpoint_dns(models_endpoint).await {
+        return Err((400, reason));
     }
     let key = api_key.trim();
     if key.is_empty() {
@@ -314,14 +336,9 @@ pub async fn fetch_ai_router_models(
     let response = req.await.map_err(|err| (502, err.to_string()))?;
     if !response.successful() {
         let status = response.status().as_u16();
-        let snippet: String = response.text().chars().take(180).collect();
         return Err((
             if status >= 400 { status } else { 502 },
-            if snippet.is_empty() {
-                format!("Endpoint models mengembalikan HTTP {status}")
-            } else {
-                format!("Endpoint models mengembalikan HTTP {status}: {snippet}")
-            },
+            format!("Endpoint models mengembalikan HTTP {status}."),
         ));
     }
 
@@ -455,7 +472,7 @@ async fn send_image_generation_post(
     endpoint: &str,
     api_key: &str,
     body: Value,
-) -> Result<Value, (u16, String)> {
+) -> Result<Value, (u16, String, bool)> {
     let mut req = client::post(endpoint)
         .timeout(75.seconds())
         .header("content-type", "application/json")
@@ -468,17 +485,18 @@ async fn send_image_generation_post(
             .header("x-title", "Ekalliptus Digital");
     }
 
-    let response = req.json(body).await.map_err(|err| (502, err.to_string()))?;
+    let response = req
+        .json(body)
+        .await
+        .map_err(|_| (502, "Gagal terhubung ke provider gambar AI.".to_owned(), false))?;
     if !response.successful() {
         let status = response.status().as_u16();
-        let snippet: String = response.text().chars().take(200).collect();
+        let raw_text = response.text();
+        let compat_hint = status == 400 && (raw_text.contains("response_format") || raw_text.contains("size"));
         return Err((
             status,
-            if snippet.is_empty() {
-                format!("HTTP {status}")
-            } else {
-                format!("HTTP {status}: {snippet}")
-            },
+            format!("Provider gambar AI mengembalikan HTTP {status}."),
+            compat_hint,
         ));
     }
     Ok(response.json().unwrap_or(Value::Null))
@@ -511,7 +529,25 @@ pub async fn call_ai_image_generation(
             unsupported_endpoint: false,
         };
     };
+    if let Err(reason) = validate_safe_ai_endpoint_dns(&images_endpoint).await {
+        return AiImageGenerationResult::Err {
+            error: reason,
+            status_code: 400,
+            latency_ms: 0,
+            unsupported_endpoint: false,
+        };
+    }
     let chat_endpoint = resolve_endpoint_url(provider, custom_endpoint);
+    if let Some(ref chat_url) = chat_endpoint
+        && let Err(reason) = validate_safe_ai_endpoint_dns(chat_url).await
+    {
+        return AiImageGenerationResult::Err {
+            error: reason,
+            status_code: 400,
+            latency_ms: 0,
+            unsupported_endpoint: false,
+        };
+    }
     let started_ms = laravel::now().timestamp().as_millisecond();
 
     let mut attempt = send_image_generation_post(
@@ -528,9 +564,9 @@ pub async fn call_ai_image_generation(
     )
     .await;
 
-    if let Err((status, ref msg)) = attempt
+    if let Err((status, _, compat_hint)) = attempt
         && status == 400
-        && (msg.contains("response_format") || msg.contains("size"))
+        && compat_hint
     {
         attempt = send_image_generation_post(
             provider,
@@ -595,7 +631,7 @@ pub async fn call_ai_image_generation(
                 }
             }
         }
-        Err((status, msg)) => {
+        Err((status, msg, _)) => {
             let unsupported = matches!(status, 404 | 405 | 501);
             let try_chat_modalities = (unsupported || is_image_capable_model(model)) && chat_endpoint.is_some();
             if try_chat_modalities && let Some(ref chat_url) = chat_endpoint {
@@ -706,9 +742,9 @@ pub struct AiChatCompletionRequest<'a> {
 
 /// Calls an OpenAI-compatible chat completions endpoint without redirects.
 pub async fn call_ai_chat_completion(params: AiChatCompletionRequest<'_>) -> AiCompletionResult {
-    if !is_safe_ai_endpoint_url(Some(params.endpoint)) {
+    if let Err(reason) = validate_safe_ai_endpoint_dns(params.endpoint).await {
         return AiCompletionResult::Err {
-            error: "Endpoint AI tidak diizinkan (harus domain HTTPS publik).".to_owned(),
+            error: reason,
             status_code: 400,
             latency_ms: 0,
         };
@@ -753,15 +789,8 @@ pub async fn call_ai_chat_completion(params: AiChatCompletionRequest<'_>) -> AiC
     match response {
         Ok(resp) if !resp.successful() => {
             let status = resp.status().as_u16();
-            let err_text = resp.text();
-            let snippet: String = err_text.chars().take(180).collect();
-            let error = if snippet.is_empty() {
-                format!("Provider mengembalikan HTTP {status}")
-            } else {
-                format!("Provider mengembalikan HTTP {status}: {snippet}")
-            };
             AiCompletionResult::Err {
-                error,
+                error: format!("Provider mengembalikan HTTP {status}."),
                 status_code: status,
                 latency_ms,
             }

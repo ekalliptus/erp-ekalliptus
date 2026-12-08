@@ -136,23 +136,56 @@ function checkTcpPort(ip, port, timeoutMs = 350) {
   });
 }
 
-async function scanSubnetForPort631(localIp) {
-  const octets = localIp.split('.');
-  if (octets.length !== 4) return [];
-  const prefix = `${octets[0]}.${octets[1]}.${octets[2]}`;
+function parseIpv4ToUint32(ip) {
+  const parts = String(ip).split('.').map((n) => Number.parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return (((parts[0] << 24) >>> 0) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+function uint32ToIpv4(num) {
+  return [
+    (num >>> 24) & 0xff,
+    (num >>> 16) & 0xff,
+    (num >>> 8) & 0xff,
+    num & 0xff,
+  ].join('.');
+}
+
+function computeScanCandidates(localIp, netmask) {
+  const ipNum = parseIpv4ToUint32(localIp);
+  if (ipNum === null) return [];
+  const maskNum = parseIpv4ToUint32(netmask) ?? 0xffffff00;
+  let network = (ipNum & maskNum) >>> 0;
+  let broadcast = (network | (~maskNum >>> 0)) >>> 0;
+  if (broadcast <= network + 1) return [];
+  // Cap scan window to the surrounding /24 block if netmask is wider than /24
+  if (broadcast - network > 256) {
+    network = (ipNum & 0xffffff00) >>> 0;
+    broadcast = (network | 0xff) >>> 0;
+  }
+  const ips = [];
+  for (let addr = network + 1; addr < broadcast && ips.length < 254; addr++) {
+    ips.push(uint32ToIpv4(addr >>> 0));
+  }
+  return ips;
+}
+
+async function scanSubnetForPort631(localIp, netmask = '255.255.255.0') {
+  const scanIps = computeScanCandidates(localIp, netmask);
+  if (scanIps.length === 0) return [];
   const openIps = [];
   const batchSize = 64;
-  for (let start = 1; start <= 254; start += batchSize) {
-    const tasks = [];
-    for (let i = start; i < start + batchSize && i <= 254; i++) {
-      const ip = `${prefix}.${i}`;
-      tasks.push(
+  for (let start = 0; start < scanIps.length; start += batchSize) {
+    const chunk = scanIps.slice(start, start + batchSize);
+    await Promise.all(
+      chunk.map((ip) =>
         checkTcpPort(ip, 631, 350).then((open) => {
           if (open) openIps.push(ip);
         })
-      );
-    }
-    await Promise.all(tasks);
+      )
+    );
   }
   return openIps;
 }
@@ -245,6 +278,7 @@ async function resolveHostnameIpv4(hostname) {
  */
 export async function discoverPrinters({
   preferredModel = /HP Smart Tank 58/i,
+  mdnsHost = null,
   subnetScan = false,
   timeoutMs = 2200,
 } = {}) {
@@ -252,21 +286,37 @@ export async function discoverPrinters({
   const cache = await readCache();
   const candidates = new Set();
   const knownHostnames = new Set(DEFAULT_MDNS_HOSTS);
+  const ipToHostname = new Map();
+  if (typeof mdnsHost === 'string' && mdnsHost.trim()) {
+    knownHostnames.add(mdnsHost.trim());
+  }
   if (cache?.mdnsHost) knownHostnames.add(cache.mdnsHost);
-  if (cache?.ip) candidates.add(cache.ip);
+  if (cache?.ip) {
+    candidates.add(cache.ip);
+    if (cache?.mdnsHost) ipToHostname.set(cache.ip, cache.mdnsHost);
+  }
 
   const probeTasks = [];
   for (const h of knownHostnames) {
     probeTasks.push(
       resolveHostnameIpv4(h).then((ip) => {
-        if (ip) candidates.add(ip);
+        if (ip) {
+          candidates.add(ip);
+          ipToHostname.set(ip, h);
+        }
       })
     );
   }
   for (const iface of ifaces) {
     probeTasks.push(
       probeMdns(iface.address, timeoutMs).then(({ ips, localNames }) => {
-        for (const ip of ips) candidates.add(ip);
+        const firstLocal = localNames.length === 1 ? localNames[0] : null;
+        for (const ip of ips) {
+          candidates.add(ip);
+          if (firstLocal && !ipToHostname.has(ip)) {
+            ipToHostname.set(ip, firstLocal);
+          }
+        }
         for (const n of localNames) knownHostnames.add(n);
       })
     );
@@ -279,7 +329,9 @@ export async function discoverPrinters({
   await Promise.all(probeTasks);
 
   if (subnetScan || candidates.size === 0) {
-    const scanResults = await Promise.all(ifaces.map((iface) => scanSubnetForPort631(iface.address)));
+    const scanResults = await Promise.all(
+      ifaces.map((iface) => scanSubnetForPort631(iface.address, iface.netmask))
+    );
     for (const ips of scanResults) {
       for (const ip of ips) candidates.add(ip);
     }
@@ -291,7 +343,11 @@ export async function discoverPrinters({
       try {
         const res = await getPrinterAttributes(ip, { timeoutMs: 3000 });
         if (res.ok && res.printerAttributes && Object.keys(res.printerAttributes).length > 0) {
-          printers.push(summarizePrinter(ip, res, [...knownHostnames][0] || null));
+          const matchedMdns =
+            ipToHostname.get(ip) ||
+            (typeof mdnsHost === 'string' && mdnsHost.trim() ? mdnsHost.trim() : null) ||
+            null;
+          printers.push(summarizePrinter(ip, res, matchedMdns));
         }
       } catch {
         // Not an IPP printer or unreachable
@@ -312,40 +368,65 @@ export async function discoverPrinters({
   return printers;
 }
 
+async function probeTargetHost(targetHost, mdnsHostLabel = null, timeoutMs = 3000) {
+  let targetIp = targetHost;
+  if (!net.isIPv4(targetHost)) {
+    const resolved = await resolveHostnameIpv4(targetHost);
+    if (!resolved) return null;
+    targetIp = resolved;
+  }
+  const res = await getPrinterAttributes(targetIp, { timeoutMs });
+  if (!res.ok || !res.printerAttributes || Object.keys(res.printerAttributes).length === 0) {
+    return null;
+  }
+  const p = summarizePrinter(targetIp, res, net.isIPv4(targetHost) ? mdnsHostLabel : targetHost);
+  await writeCache(p);
+  return p;
+}
+
 /**
- * Resolve target printer quickly (explicit host -> cache -> full discovery + subnet fallback).
+ * Resolve target printer quickly (explicit host -> mDNS host -> cache -> full discovery + subnet fallback).
  */
-export async function resolvePrinter({ host = null, subnetScan = false } = {}) {
-  if (host) {
-    let targetIp = host;
-    if (!net.isIPv4(host)) {
-      const resolved = await resolveHostnameIpv4(host);
-      if (resolved) targetIp = resolved;
+export async function resolvePrinter({ host = null, mdnsHost = null, subnetScan = false } = {}) {
+  const cleanHost = typeof host === 'string' && host.trim() ? host.trim() : null;
+  const cleanMdns = typeof mdnsHost === 'string' && mdnsHost.trim() ? mdnsHost.trim() : null;
+  const failedTargets = new Set();
+
+  if (cleanHost) {
+    try {
+      const hit = await probeTargetHost(cleanHost, cleanMdns, 3000);
+      if (hit) return hit;
+    } catch {
+      // Configured host may have shifted via DHCP; fall through to mDNS / cache / discovery
     }
-    const res = await getPrinterAttributes(targetIp, { timeoutMs: 4000 });
-    if (!res.ok || !res.printerAttributes) {
-      throw new Error(`Printer di ${host} tidak merespons IPP Get-Printer-Attributes (status: ${res.statusName})`);
+    failedTargets.add(cleanHost);
+  }
+
+  if (cleanMdns && !failedTargets.has(cleanMdns)) {
+    try {
+      const hit = await probeTargetHost(cleanMdns, cleanMdns, 2500);
+      if (hit) return hit;
+    } catch {
+      // mDNS fallback failed; continue to cache / full discovery
     }
-    const p = summarizePrinter(targetIp, res, net.isIPv4(host) ? null : host);
-    await writeCache(p);
-    return p;
+    failedTargets.add(cleanMdns);
   }
 
   const cache = await readCache();
-  if (cache?.ip && !subnetScan) {
+  if (cache?.ip && !subnetScan && !failedTargets.has(cache.ip)) {
     try {
       const res = await getPrinterAttributes(cache.ip, { timeoutMs: 1500 });
-      if (res.ok && res.printerAttributes && /HP/i.test(res.printerAttributes['printer-make-and-model'] || '')) {
-        return summarizePrinter(cache.ip, res, cache.mdnsHost || null);
+      if (res.ok && res.printerAttributes && Object.keys(res.printerAttributes).length > 0) {
+        return summarizePrinter(cache.ip, res, cleanMdns || cache.mdnsHost || null);
       }
     } catch {
       // Cache stale; fall back to full discovery
     }
   }
 
-  let printers = await discoverPrinters({ subnetScan });
+  let printers = await discoverPrinters({ mdnsHost: cleanMdns, subnetScan });
   if (printers.length === 0 && !subnetScan) {
-    printers = await discoverPrinters({ subnetScan: true });
+    printers = await discoverPrinters({ mdnsHost: cleanMdns, subnetScan: true });
   }
 
   if (printers.length === 0) {

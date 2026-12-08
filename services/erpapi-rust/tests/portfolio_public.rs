@@ -185,24 +185,28 @@ async fn public_portfolio_enforces_ip_rate_limit_120_per_minute(app: Application
     let ip = "198.51.100.25";
     for _ in 0..120 {
         app.get(PUBLIC_PORTFOLIO)
+            .header("cf-ray", "test-ray")
             .header("cf-connecting-ip", ip)
             .await
             .assert_ok();
     }
 
     app.get(PUBLIC_PORTFOLIO)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", ip)
         .await
         .assert_status(429)
         .assert_exact_json(json!({ "error": "Terlalu banyak permintaan. Coba lagi sebentar." }));
 
     app.get(PUBLIC_PORTFOLIO)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", "198.51.100.26")
         .await
         .assert_ok();
 
     app.travel(61.seconds());
     app.get(PUBLIC_PORTFOLIO)
+        .header("cf-ray", "test-ray")
         .header("cf-connecting-ip", ip)
         .await
         .assert_ok();

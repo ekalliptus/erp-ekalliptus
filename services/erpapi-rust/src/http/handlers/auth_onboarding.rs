@@ -60,6 +60,7 @@ struct ClaimedRow {
 #[derive(db::FromRow)]
 struct ExistingClaimRow {
     auth_user_id: Option<String>,
+    is_active: bool,
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response {
@@ -298,8 +299,11 @@ pub async fn activate_account(request: Request) -> laravel::Result<Response> {
     .await
     {
         Ok(user) => user,
-        Err(error) => {
-            return Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()));
+        Err(_) => {
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Gagal mengaktifkan akun login. Silakan coba lagi atau hubungi admin.",
+            ));
         }
     };
 
@@ -411,29 +415,59 @@ pub async fn claim(request: Request) -> laravel::Result<Response> {
     }
     let code_hash = hash_activation_code(&code.expect("validated"));
 
-    let claimed = db::query!(
-        "UPDATE employees
-         SET auth_user_id = {sub}, claim_code_hash = NULL
-         WHERE lower(email) = {email}
-           AND auth_user_id IS NULL
-           AND claim_code_hash = {code_hash}
-         RETURNING id, employee_code"
-    )
-    .update_returning_as::<ClaimedRow>()
+    let platform = match request.header("x-platform") {
+        Some("flutter") => "flutter",
+        Some("system") => "system",
+        _ => "web",
+    };
+
+    let claimed = db::transaction(async |tx| {
+        let claimed = db::query!(
+            tx,
+            "UPDATE employees
+             SET auth_user_id = {sub}, claim_code_hash = NULL
+             WHERE lower(email) = {email}
+               AND auth_user_id IS NULL
+               AND is_active = true
+               AND claim_code_hash = {code_hash}
+             RETURNING id, employee_code"
+        )
+        .update_returning_as::<ClaimedRow>()
+        .await?;
+
+        if let Some(ref row) = claimed {
+            let actor_id = row.id;
+            let entity_id = row.id.to_string();
+            let after_data = json!({
+                "employee_code": row.employee_code,
+            });
+            db::query!(
+                tx,
+                "INSERT INTO audit_logs (actor_id, platform, module, action, entity_id, after_data)
+                 VALUES ({actor_id}, {platform}, 'auth', 'claim_employee_account', {entity_id}, {after_data})"
+            )
+            .insert()
+            .await?;
+        }
+
+        Ok(claimed)
+    })
     .await?;
 
     let Some(claimed) = claimed else {
-        let existing = db::query!("SELECT auth_user_id FROM employees WHERE lower(email) = {email} LIMIT 1")
+        let existing = db::query!("SELECT auth_user_id, is_active FROM employees WHERE lower(email) = {email} LIMIT 1")
             .select_one_as::<ExistingClaimRow>()
             .await?;
-        if existing
-            .and_then(|row| row.auth_user_id)
-            .is_some_and(|id| !id.is_empty())
-        {
-            return Ok(json_error(
-                StatusCode::CONFLICT,
-                "Karyawan ini sudah diklaim akun lain.",
-            ));
+        if let Some(ref row) = existing {
+            if !row.is_active {
+                return Ok(json_error(StatusCode::FORBIDDEN, ERR_EMPLOYEE_INACTIVE));
+            }
+            if row.auth_user_id.as_deref().is_some_and(|id| !id.is_empty()) {
+                return Ok(json_error(
+                    StatusCode::CONFLICT,
+                    "Karyawan ini sudah diklaim akun lain.",
+                ));
+            }
         }
         return Ok(json_error(
             StatusCode::FORBIDDEN,

@@ -75,7 +75,7 @@ async fn get_devices_orders_by_created_at_desc_and_gates_pairing_secrets(app: Ap
 
     app.freeze_time();
     let now = laravel::now().timestamp();
-    let older_hb = now.checked_sub(1.hour()).expect("valid ts");
+    let older_hb = now.checked_sub(5.minutes()).expect("valid ts");
     let recent_qr = now.checked_sub(10.seconds()).expect("valid ts");
     let older_created = now.checked_sub(2.hours()).expect("valid ts");
     let newer_created = now.checked_sub(5.minutes()).expect("valid ts");
@@ -119,23 +119,19 @@ async fn get_devices_orders_by_created_at_desc_and_gates_pairing_secrets(app: Ap
         .assert_json_missing_path("devices.1.pending_command_payload");
     assert!(res.json()["devices"][1]["openwa_qr_updated_at"].is_string());
 
-    // Flutter must not receive pairing codes even with update permission.
-    app.get(DEVICES)
-        .token(&token)
-        .header("x-platform", "flutter")
-        .await
-        .assert_ok()
-        .assert_json(json!({
-            "devices": [
-                { "id": "11111111-1111-4111-8111-111111111102" },
-                {
-                    "id": "11111111-1111-4111-8111-111111111101",
-                    "openwa_qr_code": null,
-                    "openwa_link_code": null,
-                    "openwa_qr_updated_at": null,
-                }
-            ]
-        }));
+    // Flutter also receives pairing codes when the caller has update permission.
+    let flutter_res = app.get(DEVICES).token(&token).header("x-platform", "flutter").await;
+    flutter_res.assert_ok().assert_json(json!({
+        "devices": [
+            { "id": "11111111-1111-4111-8111-111111111102" },
+            {
+                "id": "11111111-1111-4111-8111-111111111101",
+                "openwa_qr_code": "2@qr-payload",
+                "openwa_link_code": "ABCD-1234",
+            }
+        ]
+    }));
+    assert!(flutter_res.json()["devices"][1]["openwa_qr_updated_at"].is_string());
 
     // View-only web user must not receive pairing codes.
     db::query!("DELETE FROM role_permissions").delete().await?;
@@ -750,15 +746,15 @@ async fn whatsapp_command_validates_web_only_phone_and_queues_command(app: Appli
         .assert_bad_request()
         .assert_exact_json(json!({ "error": "ID perangkat printer tidak valid." }));
 
-    // Non-web platform gets 403.
+    // Flutter now has full WhatsApp control parity (missing device -> 404 instead of 403).
     app.post(&missing_wa)
         .token(&token)
         .header("x-platform", "flutter")
         .json(json!({ "action": "connect_qr" }))
         .await
-        .assert_forbidden()
+        .assert_not_found()
         .assert_exact_json(json!({
-            "error": "Kontrol koneksi WhatsApp hanya tersedia melalui aplikasi web.",
+            "error": "Perangkat printer tidak ditemukan.",
         }));
 
     // Invalid action / phone length.

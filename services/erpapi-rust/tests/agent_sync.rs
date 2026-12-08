@@ -124,7 +124,7 @@ async fn heartbeat_announces_recovery_and_status_changes_not_routine_telemetry(
     app.freeze_time();
     post(&app, HEARTBEAT, json!({})).await.assert_ok().assert_json(json!({"pending_command":null,"device":{"host":"printer.local","model":"HP","printer_state":"unknown","openwa_status":"disconnected"}}));
     app.assert_database_count("erp_events", 1).await;
-    app.travel(7.hours());
+    app.travel(15.minutes());
     post(
         &app,
         HEARTBEAT,
@@ -133,7 +133,7 @@ async fn heartbeat_announces_recovery_and_status_changes_not_routine_telemetry(
     .await
     .assert_ok();
     app.assert_database_count("erp_events", 1).await;
-    app.travel(7.hours().seconds(1));
+    app.travel(15.minutes().seconds(1));
     post(&app, HEARTBEAT, json!({})).await.assert_ok();
     app.assert_database_count("erp_events", 2).await;
     for (body, count) in [

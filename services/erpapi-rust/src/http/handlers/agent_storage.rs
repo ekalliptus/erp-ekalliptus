@@ -12,7 +12,7 @@ const DOWNLOAD_TTL_SECONDS: i64 = 600;
 const SIGNAL_TTL_SECONDS: i64 = 43_200;
 const SIGNAL_OBJECT_KEY: &str = "print-signals/wakeup.json";
 const MAX_PRINT_FILE_BYTES: i64 = 26_214_400;
-const PRINT_EXTENSIONS: [&str; 25] = [
+const PRINT_EXTENSIONS: [&str; 22] = [
     ".pdf",
     ".png",
     ".jpg",
@@ -34,11 +34,10 @@ const PRINT_EXTENSIONS: [&str; 25] = [
     ".txt",
     ".md",
     ".markdown",
-    ".html",
-    ".htm",
     ".csv",
-    ".svg",
 ];
+const BLOCKED_PRINT_EXTENSIONS: [&str; 6] = [".html", ".htm", ".xhtml", ".mhtml", ".svg", ".svgz"];
+const BLOCKED_PRINT_MIMES: [&str; 3] = ["text/html", "application/xhtml+xml", "image/svg+xml"];
 const INTERNAL_HOSTS: [&str; 3] = ["supabase-envoy", "127.0.0.1", "localhost"];
 
 /// `POST /api/print-agent/jobs/presign-upload`: an upload URL for a file the bridge is about to print.
@@ -73,11 +72,19 @@ pub async fn presign_upload(
     }
     let (filename, content_type) = (filename.expect("validated"), content_type.expect("validated"));
 
-    let printable = PRINT_EXTENSIONS
-        .iter()
-        .any(|extension| filename.to_ascii_lowercase().ends_with(extension))
-        || content_type.starts_with("image/")
-        || content_type == "application/pdf";
+    let lower_name = filename.to_ascii_lowercase();
+    let lower_mime = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if BLOCKED_PRINT_EXTENSIONS.iter().any(|ext| lower_name.ends_with(ext))
+        || BLOCKED_PRINT_MIMES.contains(&lower_mime.as_str())
+    {
+        return Ok(invalid(
+            "Format HTML dan SVG dinonaktifkan demi keamanan. Gunakan PDF atau gambar PNG/JPG.".into(),
+        ));
+    }
+
+    let printable = PRINT_EXTENSIONS.iter().any(|extension| lower_name.ends_with(extension))
+        || lower_mime.starts_with("image/")
+        || lower_mime == "application/pdf";
     if !printable {
         return Ok(invalid(
             format!("Ekstensi atau tipe file \"{filename}\" tidak didukung untuk cetak.").into(),
@@ -107,7 +114,8 @@ pub(super) async fn download(key: &str) -> laravel::Result<String> {
 /// The bytes of a stored object, read with the service role the way `downloadObjectBytes` does in Node.
 pub(crate) async fn download_bytes(key: &str) -> laravel::Result<Vec<u8>> {
     let storage = StorageApi::configured()?;
-    let response = client::get(storage.object_url("authenticated", key))
+    let url = storage.object_url("authenticated", key)?;
+    let response = client::get(url)
         .timeout(30.seconds())
         .headers(storage.headers())
         .ensure_successful()
@@ -156,6 +164,9 @@ pub(crate) async fn sign_download_with_filename(
 
 /// Removes one object from the bucket. A missing object counts as removed.
 pub(crate) async fn delete_object(key: &str) -> laravel::Result<()> {
+    if !super::storage::is_safe_object_key(key) {
+        return Err(laravel::Error::msg("Invalid storage object key."));
+    }
     let storage = StorageApi::configured()?;
     let response = client::delete(format!("{}/storage/v1/object/{}", storage.internal, storage.bucket))
         .timeout(10.seconds())
@@ -182,8 +193,11 @@ pub(crate) async fn touch_print_signal(reason: &str, device_id: Option<Uuid>) {
     let Ok(storage) = StorageApi::configured() else {
         return;
     };
+    let Ok(url) = storage.object_url("", SIGNAL_OBJECT_KEY) else {
+        return;
+    };
     let now = laravel::now().timestamp();
-    let result = client::post(storage.object_url("", SIGNAL_OBJECT_KEY))
+    let result = client::post(url)
         .timeout(10.seconds())
         .headers(storage.headers())
         .header("content-type", "application/json")
@@ -221,14 +235,16 @@ pub(super) async fn signal() -> Option<Value> {
         return None;
     };
     let signal = async {
-        let exists = client::head(storage.object_url("authenticated", SIGNAL_OBJECT_KEY))
+        let auth_url = storage.object_url("authenticated", SIGNAL_OBJECT_KEY)?;
+        let exists = client::head(auth_url)
             .timeout(8.seconds())
             .headers(storage.headers())
             .await?
             .successful();
         if !exists {
             let now = laravel::now().timestamp();
-            client::post(storage.object_url("", SIGNAL_OBJECT_KEY))
+            let post_url = storage.object_url("", SIGNAL_OBJECT_KEY)?;
+            client::post(post_url)
                 .timeout(30.seconds())
                 .headers(storage.headers())
                 .header("content-type", "application/json")
@@ -317,7 +333,10 @@ impl StorageApi {
         ]
     }
 
-    fn object_url(&self, prefix: &str, key: &str) -> String {
+    fn object_url(&self, prefix: &str, key: &str) -> laravel::Result<String> {
+        if !super::storage::is_safe_object_key(key) {
+            return Err(laravel::Error::msg("Invalid storage object key."));
+        }
         let prefix = if prefix.is_empty() {
             String::new()
         } else {
@@ -328,17 +347,18 @@ impl StorageApi {
             .filter(|segment| !segment.is_empty())
             .map(encode_segment)
             .collect();
-        format!(
+        Ok(format!(
             "{}/storage/v1/object{}/{}/{}",
             self.internal,
             prefix,
             self.bucket,
             key.join("/")
-        )
+        ))
     }
 
     async fn upload_object(&self, key: &str, bytes: Vec<u8>, content_type: &str) -> laravel::Result<()> {
-        client::post(self.object_url("", key))
+        let url = self.object_url("", key)?;
+        client::post(url)
             .timeout(30.seconds())
             .headers(self.headers())
             .header("x-upsert", "true")
@@ -360,7 +380,8 @@ impl StorageApi {
         upsert: bool,
         download_filename: Option<&str>,
     ) -> laravel::Result<String> {
-        let mut request = client::post(self.object_url(kind, key)).timeout(10.seconds());
+        let url = self.object_url(kind, key)?;
+        let mut request = client::post(url).timeout(10.seconds());
         for (name, value) in self.headers() {
             request = request.header(name, value);
         }

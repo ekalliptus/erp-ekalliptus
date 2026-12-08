@@ -130,7 +130,7 @@ pub async fn update(
 
     if let Some(Some(ref key)) = input.avatar_object_key
         && !key.is_empty()
-        && !key.starts_with(&format!("avatar/{}/", user.employee.id))
+        && (!super::storage::is_safe_object_key(key) || !key.starts_with(&format!("avatar/{}/", user.employee.id)))
     {
         return Ok((
             StatusCode::FORBIDDEN,

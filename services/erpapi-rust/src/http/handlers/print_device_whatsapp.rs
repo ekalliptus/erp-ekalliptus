@@ -4,13 +4,13 @@ use serde_json::{Map, Value, json};
 
 use super::agent_storage::touch_print_signal;
 use crate::actions::realtime::emit_erp_event_in_tx;
-use crate::http::guards::{AuthenticatedEmployee, Platform};
+use crate::http::guards::AuthenticatedEmployee;
 use crate::models::PrintDevice;
 use crate::models::print_device::parse_uuid;
 
 const WA_ACTIONS: [&str; 4] = ["connect_qr", "reset_qr", "pair_link_code", "logout_wa"];
 
-/// `POST /api/print/devices/{id}/whatsapp`: queues a web-only WhatsApp pairing/logout command on the device.
+/// `POST /api/print/devices/{id}/whatsapp`: queues a WhatsApp pairing/logout command on the device.
 pub async fn store(
     Authenticated(user): Authenticated<AuthenticatedEmployee>,
     Params(id): Params<String>,
@@ -23,14 +23,6 @@ pub async fn store(
         )
             .into_response());
     };
-
-    if user.platform != Platform::Web {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Kontrol koneksi WhatsApp hanya tersedia melalui aplikasi web." })),
-        )
-            .into_response());
-    }
 
     let input = match WhatsappCommandInput::read(&request) {
         Ok(input) => input,

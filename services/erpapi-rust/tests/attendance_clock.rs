@@ -253,7 +253,7 @@ async fn clock_in_guards_verification_mock_gps_geofence_and_duplicates(app: Appl
     assert_eq!(record["clock_in_lat"], 0.0);
     assert_eq!(record["clock_in_lng"], 0.001);
     assert_eq!(record["clock_in_selfie_key"], Value::Null);
-    assert_eq!(record["approval_status"], "approved");
+    assert_eq!(record["approval_status"], "pending");
     assert_eq!(
         record["clock_in_device"],
         json!({ "gps_accuracy_meters": 20, "brand": "Samsung" })
@@ -325,9 +325,22 @@ async fn clock_in_before_work_start_records_biometric_device_and_proxy_ip(app: A
     app.travel_to("2026-12-04T01:30:00Z".parse::<Timestamp>()?);
     let tokens = seed().await?;
 
+    // Web callers must not spoof mobile biometric_verified.
+    app.post(CLOCK_IN)
+        .token(&tokens.staff)
+        .json(json!({
+            "office_id": OFFICE_JKT,
+            "latitude": -6.2,
+            "longitude": 106.8,
+            "biometric_verified": true
+        }))
+        .await
+        .assert_forbidden();
+
     let created = app
         .post(CLOCK_IN)
         .token(&tokens.staff)
+        .header("x-platform", "flutter")
         .header("x-real-ip", "203.0.113.7")
         .json(json!({
             "office_id": OFFICE_JKT,

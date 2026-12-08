@@ -225,7 +225,7 @@ async fn result_requires_a_valid_report_and_an_owned_printing_job(app: Applicati
 }
 
 #[laravel::test(app = support::with_database)]
-async fn failed_result_clears_explicit_null_ipp_and_notifies_only_its_approver(
+async fn failed_result_clears_explicit_null_ipp_and_isolates_dry_run_wa_outbox(
     app: Application,
 ) -> laravel::Result<()> {
     printing_job().await?;
@@ -234,31 +234,63 @@ async fn failed_result_clears_explicit_null_ipp_and_notifies_only_its_approver(
         .update()
         .await?;
     let message = "Printer menolak atau gagal memproses job.";
-    app.post(format!("{JOBS}/{JOB}/result")).header(HEADER,TOKEN)
-        .json(json!({"status":"failed","error_message":"  ","ipp_job_id":null,"dry_run":true,"rendered_pages":null})).await
-        .assert_ok().assert_json(json!({"finance_transaction":null,"job":{"id":JOB,"status":"failed","ipp_job_id":null,"printed_at":null,"error_message":message}}));
-    app.assert_database_has(
-        "print_wa_outbox",
-        json!({"kind":"failed","device_id":DEVICE,"job_id":JOB}),
-    )
-    .await;
+    app.post(format!("{JOBS}/{JOB}/result"))
+        .header(HEADER, TOKEN)
+        .json(json!({"status":"failed","error_message":"  ","ipp_job_id":null,"dry_run":true,"rendered_pages":null}))
+        .await
+        .assert_ok()
+        .assert_json(json!({"finance_transaction":null,"job":{"id":JOB,"status":"failed","ipp_job_id":null,"printed_at":null,"error_message":message}}));
+    // dry_run=true must not enqueue real WhatsApp customer messages.
+    app.assert_database_count("print_wa_outbox", 0).await;
     app.assert_database_count("notifications", 1).await;
     app.assert_database_has(
         "notifications",
         json!({"recipient_auth_user_id":"approver","event_type":"print_job_failed","entity_id":JOB}),
     )
     .await;
-    app.assert_database_has("erp_events",json!({"channel":"erp:printer","event_type":"job_failed","payload":{"job_code":"PRT-TEST","job_id":JOB,"total_price":"2500","status":"failed"}})).await;
-    app.assert_database_has("audit_logs",json!({"module":"printer","platform":"system","action":"complete_job_failed","before_data":{"status":"printing"},"after_data":{"status":"failed","dry_run":true,"ipp_job_id":null,"error_message":message,"finance_transaction_id":null}})).await;
+    app.assert_database_has(
+        "erp_events",
+        json!({"channel":"erp:printer","event_type":"job_failed","payload":{"job_code":"PRT-TEST","job_id":JOB,"total_price":"2500","status":"failed"}}),
+    )
+    .await;
+    app.assert_database_has(
+        "audit_logs",
+        json!({"module":"printer","platform":"system","action":"complete_job_failed","before_data":{"status":"printing"},"after_data":{"status":"failed","dry_run":true,"ipp_job_id":null,"error_message":message,"finance_error":null,"finance_transaction_id":null}}),
+    )
+    .await;
+
+    // Live failed job (dry_run=false) enqueues WA failure notice.
+    db::query!("UPDATE print_jobs SET status = 'printing' WHERE id = {JOB}::uuid")
+        .update()
+        .await?;
+    app.post(format!("{JOBS}/{JOB}/result"))
+        .header(HEADER, TOKEN)
+        .json(json!({"status":"failed","error_message":"Kertas habis","dry_run":false}))
+        .await
+        .assert_ok();
+    app.assert_database_has(
+        "print_wa_outbox",
+        json!({"kind":"failed","device_id":DEVICE,"job_id":JOB}),
+    )
+    .await;
     Ok(())
 }
 
-#[laravel::test(app = support::with_database)]
-async fn finance_error_preserves_claim_for_retry_and_success_posts_income_once(
-    app: Application,
-) -> laravel::Result<()> {
+#[laravel::test(app = support::with_sessions)]
+async fn finance_error_preserves_printed_status_and_allows_manual_post_once(app: Application) -> laravel::Result<()> {
     printing_job().await?;
     approvers().await?;
+    db::query!("INSERT INTO permissions (module, action) VALUES ('finance', 'create') ON CONFLICT DO NOTHING")
+        .insert()
+        .await?;
+    db::query!(
+        "INSERT INTO role_permissions (role_id, permission_id)
+         SELECT r.id, p.id FROM roles r, permissions p
+         WHERE r.code = 'printer_test' AND p.module = 'finance' AND p.action = 'create'
+         ON CONFLICT DO NOTHING"
+    )
+    .insert()
+    .await?;
     db::query!(
         "INSERT INTO finance_accounts (id,name,type,balance,is_active) VALUES ({ACCOUNT}::uuid,'Kas','cash',100,false)"
     )
@@ -267,53 +299,34 @@ async fn finance_error_preserves_claim_for_retry_and_success_posts_income_once(
     db::query!("INSERT INTO finance_categories (name,kind) VALUES ('Jasa Cetak & Print','income')")
         .insert()
         .await?;
-    db::query!("UPDATE print_jobs SET approved_by = {APPROVER}::uuid, finance_account_id = {ACCOUNT}::uuid WHERE id = {JOB}::uuid").update().await?;
-    let path = format!("{JOBS}/{JOB}/result");
-    app.post(&path)
-        .header(HEADER, TOKEN)
-        .json(json!({"status":"printed","ipp_job_id":88}))
-        .await
-        .assert_bad_request()
-        .assert_exact_json(json!({"error":"Akun kas \"Kas\" sedang nonaktif."}));
-    app.assert_database_has(
-        "print_jobs",
-        json!({"id":JOB,"status":"printing","printed_at":null,"ipp_job_id":17,"finance_transaction_id":null}),
+    db::query!(
+        "UPDATE print_jobs SET approved_by = {APPROVER}::uuid, finance_account_id = {ACCOUNT}::uuid WHERE id = {JOB}::uuid"
     )
-    .await;
-    for table in [
-        "notifications",
-        "audit_logs",
-        "erp_events",
-        "print_wa_outbox",
-        "finance_transactions",
-    ] {
-        app.assert_database_count(table, 0).await;
-    }
-    db::query!("UPDATE finance_accounts SET is_active = true WHERE id = {ACCOUNT}::uuid")
-        .update()
-        .await?;
-    let done = app
+    .update()
+    .await?;
+
+    let path = format!("{JOBS}/{JOB}/result");
+    let res = app
         .post(&path)
         .header(HEADER, TOKEN)
-        .json(json!({"status":"printed"}))
+        .json(json!({"status":"printed","ipp_job_id":88}))
         .await;
-    done.assert_ok().assert_json(json!({"job":{"status":"printed","error_message":null,"ipp_job_id":17},
-        "finance_transaction":{"reference_type":"print_job","reference_id":JOB,"amount":"2500","created_by":APPROVER,"account_id":ACCOUNT}}));
-    let response = done.json();
-    assert!(response["job"]["printed_at"].is_string());
-    assert!(response["finance_transaction"]["id"].is_string());
-    assert_eq!(
-        response["job"]["finance_transaction_id"],
-        response["finance_transaction"]["id"]
-    );
-    app.post(&path)
-        .header(HEADER, TOKEN)
-        .json(json!({"status":"failed"}))
-        .await
-        .assert_status(409);
-    app.assert_database_has("finance_accounts", json!({"id":ACCOUNT,"balance":2600}))
+    res.assert_ok().assert_json(json!({
+        "job":{"status":"printed","ipp_job_id":88,"error_message":null,"finance_transaction_id":null},
+        "finance_transaction":null,
+        "finance_error":"Akun kas \"Kas\" sedang nonaktif."
+    }));
+    assert!(res.json()["job"]["printed_at"].is_string());
+
+    // Printed status is preserved (no physical reprint loop) and WA receipt is still queued.
+    app.assert_database_has(
+        "print_jobs",
+        json!({"id":JOB,"status":"printed","ipp_job_id":88,"finance_transaction_id":null}),
+    )
+    .await;
+    app.assert_database_count("finance_transactions", 0).await;
+    app.assert_database_has("print_wa_outbox", json!({"kind":"printed","job_id":JOB}))
         .await;
-    app.assert_database_count("finance_transactions", 1).await;
     app.assert_database_has(
         "erp_events",
         json!({"event_type":"job_printed","channel":"erp:printer"}),
@@ -329,7 +342,37 @@ async fn finance_error_preserves_claim_for_retry_and_success_posts_income_once(
         json!({"recipient_auth_user_id":"approver","event_type":"print_job_printed","entity_id":JOB}),
     )
     .await;
-    app.assert_database_has("print_wa_outbox", json!({"kind":"printed","job_id":JOB}))
+
+    // Duplicate callback after printed is rejected 409.
+    app.post(&path)
+        .header(HEADER, TOKEN)
+        .json(json!({"status":"failed"}))
+        .await
+        .assert_status(409);
+
+    // Once account is active, manual post-finance records revenue cleanly and idempotently.
+    db::query!("UPDATE finance_accounts SET is_active = true WHERE id = {ACCOUNT}::uuid")
+        .update()
+        .await?;
+    let approver_tok = support::session_token("approver").await;
+    let posted = app
+        .post(format!("/api/print/jobs/{JOB}/post-finance"))
+        .token(&approver_tok)
+        .json(json!({"finance_account_id": ACCOUNT}))
         .await;
+    posted.assert_ok().assert_json(json!({
+        "job":{"id":JOB,"status":"printed"},
+        "account_balance":"2600"
+    }));
+    app.assert_database_has("finance_accounts", json!({"id":ACCOUNT,"balance":2600}))
+        .await;
+    app.assert_database_count("finance_transactions", 1).await;
+
+    // Second manual post is rejected 409.
+    app.post(format!("/api/print/jobs/{JOB}/post-finance"))
+        .token(&approver_tok)
+        .json(json!({"finance_account_id": ACCOUNT}))
+        .await
+        .assert_status(409);
     Ok(())
 }

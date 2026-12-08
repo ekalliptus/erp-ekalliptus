@@ -10,20 +10,29 @@ use super::payroll_runs::can_view_all;
 use super::rbac_employees_input::{body_of, invalid};
 use crate::actions::finance::parse_required_enum;
 use crate::actions::realtime::{RealtimeErpEvent, RealtimeHub};
-use crate::http::guards::AuthenticatedEmployee;
+use crate::http::guards::{AuthenticatedEmployee, SseTicketStore};
 
-const ALLOWED_FEEDS: [&str; 8] = [
+const ALLOWED_FEEDS: [&str; 10] = [
     "erp:finance",
     "erp:inventory",
     "erp:attendance",
     "erp:printer",
+    "erp:blog",
+    "erp:portfolio",
     "finance_accounts",
     "finance_transactions",
     "inventory_stocks",
     "attendances",
 ];
 
-const ALLOWED_CHANNELS: [&str; 4] = ["erp:finance", "erp:inventory", "erp:attendance", "erp:printer"];
+const ALLOWED_CHANNELS: [&str; 6] = [
+    "erp:finance",
+    "erp:inventory",
+    "erp:attendance",
+    "erp:printer",
+    "erp:blog",
+    "erp:portfolio",
+];
 
 #[laravel::query]
 pub struct RealtimeEventsQuery {
@@ -54,6 +63,8 @@ pub async fn seal(
         "erp:finance" | "finance_accounts" | "finance_transactions" => ("finance", "erp:finance"),
         "erp:inventory" | "inventory_stocks" => ("inventory", "erp:inventory"),
         "erp:printer" => ("printer", "erp:printer"),
+        "erp:blog" => ("blog", "erp:blog"),
+        "erp:portfolio" => ("portfolio", "erp:portfolio"),
         _ => ("attendance", "erp:attendance"),
     };
 
@@ -66,10 +77,16 @@ pub async fn seal(
             .into_response());
     }
 
+    let auth_user_id = user.employee.auth_user_id.as_deref().unwrap_or("");
+    let store = laravel::resolve::<SseTicketStore>().await?;
+    let ticket = store.issue(auth_user_id, channel);
+
     Ok(Json(json!({
         "mode": "sse",
         "channel": channel,
         "stream_path": "/api/realtime/events",
+        "ticket": ticket,
+        "expires_in": 60,
     }))
     .into_response())
 }
@@ -94,6 +111,8 @@ pub async fn events(
         "erp:finance" => "finance",
         "erp:inventory" => "inventory",
         "erp:printer" => "printer",
+        "erp:blog" => "blog",
+        "erp:portfolio" => "portfolio",
         _ => "attendance",
     };
     let permission = format!("{required_module}:view");
@@ -246,5 +265,8 @@ fn resolve_sse_allow_origin(request: &Request) -> String {
         return origin.to_owned();
     }
 
-    allowed.into_iter().next().unwrap_or_else(|| "*".to_owned())
+    allowed
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "https://my.ekalliptus.com".to_owned())
 }

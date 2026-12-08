@@ -23,13 +23,18 @@ pub async fn destroy(
     let platform = user.platform.as_str();
     let now = laravel::now().timestamp();
 
-    let updated = db::transaction(async |tx| {
-        let Some(existing) = db::query!(tx, "SELECT * FROM print_jobs WHERE id = {job_id} LIMIT 1")
+    let outcome = db::transaction(async |tx| {
+        let Some(existing) = db::query!(tx, "SELECT * FROM print_jobs WHERE id = {job_id} LIMIT 1 FOR UPDATE")
             .select_one_as::<PrintJob>()
             .await?
         else {
             return Ok(None);
         };
+        if existing.status == "queued" || existing.status == "printing" {
+            return Ok(Some(Err(
+                "File tidak dapat dihapus saat job sedang antre atau dicetak.",
+            )));
+        }
 
         let should_delete = existing.file_deleted_at.is_none() && is_safe_print_object_key(&existing.file_object_key);
         let next_deleted_at = existing.file_deleted_at.unwrap_or(now);
@@ -64,17 +69,18 @@ pub async fn destroy(
         });
         emit_erp_event_in_tx(tx, "erp:printer", "job_file_deleted", &event).await?;
 
-        Ok(Some((row, should_delete)))
+        Ok(Some(Ok((row, should_delete))))
     })
     .await?;
 
-    match updated {
-        Some((job, should_delete)) => {
+    match outcome {
+        Some(Ok((job, should_delete))) => {
             if should_delete {
                 delete_object_optional(&job.file_object_key).await;
             }
             Ok(Json(json!({ "job": job.to_json() })).into_response())
         }
+        Some(Err(msg)) => Ok((StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response()),
         None => Ok(job_not_found_response()),
     }
 }

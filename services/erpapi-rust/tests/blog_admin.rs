@@ -210,3 +210,47 @@ async fn storage_presign_supports_blog_category_with_permission_and_mime_checks(
 
     Ok(())
 }
+
+#[laravel::test(app = with_blog_sessions)]
+async fn blog_admin_sanitizes_xss_from_body_html_on_create_and_update(app: Application) -> laravel::Result<()> {
+    let actors = seed_actors().await?;
+
+    let created = app
+        .post(ADMIN_BLOG)
+        .token(&actors.owner)
+        .json(json!({
+            "title": "Artikel Aman XSS",
+            "slug": "artikel-aman-xss",
+            "category": "Web Development",
+            "description": "Pengujian sanitasi HTML pada endpoint admin blog.",
+            "body_html": "<h2>Aman</h2><p onclick=\"alert(1)\">Isi paragraf</p><script>alert(1)</script><img src=\"x\" onerror=\"alert(2)\">",
+            "status": "draft"
+        }))
+        .await;
+    created.assert_status(201);
+    let post = created.json()["item"].clone();
+    let post_id = post["id"].as_str().expect("post id").to_owned();
+    let stored_html = post["body_html"].as_str().expect("body_html").to_ascii_lowercase();
+    assert!(!stored_html.contains("<script"));
+    assert!(!stored_html.contains("onclick"));
+    assert!(!stored_html.contains("onerror"));
+    assert!(stored_html.contains("<h2>aman</h2>"));
+
+    let updated = app
+        .patch(format!("{ADMIN_BLOG}/{post_id}"))
+        .token(&actors.owner)
+        .json(json!({
+            "body_html": "<a href=\"javascript:alert(1)\">Klik</a><svg onload=alert(1)></svg><p>Update aman</p>"
+        }))
+        .await;
+    updated.assert_ok();
+    let next_html = updated.json()["item"]["body_html"]
+        .as_str()
+        .expect("updated body_html")
+        .to_ascii_lowercase();
+    assert!(!next_html.contains("javascript:"));
+    assert!(!next_html.contains("<svg"));
+    assert!(next_html.contains("<p>update aman</p>"));
+
+    Ok(())
+}

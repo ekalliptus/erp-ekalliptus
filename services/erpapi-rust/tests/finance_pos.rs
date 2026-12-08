@@ -532,3 +532,70 @@ async fn pos_receipt_pdf_uploads_updates_sale_and_returns_signed_url(app: Applic
     });
     Ok(())
 }
+
+#[laravel::test(app = support::with_sessions)]
+async fn pos_enforces_catalog_sell_price_and_blocks_double_void_via_finance_transactions(
+    app: Application,
+) -> laravel::Result<()> {
+    app.travel_to("2026-12-03T18:00:00Z".parse::<Timestamp>()?);
+    let (token, _nop_token) = seed_pos().await?;
+
+    // Separate kasir role WITHOUT `finance:approve`: unit_price tampering is overridden to catalog sell_price (50000).
+    let role_kasir = "00000000-0000-4000-8000-00000000ea09";
+    let emp_kasir = "00000000-0000-4000-8000-00000000ea19";
+    db::query!("INSERT INTO roles (id, code, name) VALUES ({role_kasir}::uuid, 'kasir_basic', 'Kasir')")
+        .insert()
+        .await?;
+    for action in ["view", "create"] {
+        db::query!(
+            "INSERT INTO role_permissions (role_id, permission_id)
+             SELECT {role_kasir}::uuid, id FROM permissions WHERE module = 'finance' AND action = {action}"
+        )
+        .insert()
+        .await?;
+    }
+    db::query!(
+        "INSERT INTO employees (id, role_id, auth_user_id, employee_code, full_name, email)
+         VALUES ({emp_kasir}::uuid, {role_kasir}::uuid, 'pos-kasir', 'EK-PS9', 'Kasir Biasa', 'kasir@example.test')"
+    )
+    .insert()
+    .await?;
+    let kasir_token = support::session_token("pos-kasir").await;
+
+    let created = app
+        .post(SALES)
+        .token(&kasir_token)
+        .json(json!({
+            "account_id": ACC_ACTIVE,
+            "payment_method": "cash",
+            "items": [{ "inventory_item_id": ITEM_ACTIVE, "item_name": "Kertas F4 Rim", "qty": 1, "unit_price": 1 }]
+        }))
+        .await;
+    created.assert_created();
+    let sale = created.json()["sale"].clone();
+    let sale_id = sale["id"].as_str().expect("sale_id").to_owned();
+    let fin_tx_id = sale["finance_transaction_id"].as_str().expect("fin_tx_id").to_owned();
+    assert_eq!(sale["total_amount"], "50000");
+
+    // Voiding linked pos_sale transaction directly via finance/transactions/{id}/void must be rejected 400.
+    app.post(format!("/api/finance/transactions/{fin_tx_id}/void"))
+        .token(&token)
+        .await
+        .assert_bad_request();
+
+    // POS void succeeds once and second void fails cleanly without double deduction.
+    app.post(format!("{SALES}/{sale_id}/void"))
+        .token(&token)
+        .json(json!({ "reason": "Tes void tunggal" }))
+        .await
+        .assert_ok();
+    app.post(format!("{SALES}/{sale_id}/void"))
+        .token(&token)
+        .json(json!({ "reason": "Tes void ganda" }))
+        .await
+        .assert_bad_request();
+
+    app.assert_database_has("finance_accounts", json!({ "id": ACC_ACTIVE, "balance": 100000 }))
+        .await;
+    Ok(())
+}

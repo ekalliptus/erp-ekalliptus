@@ -157,6 +157,60 @@ function getStatusMeta(status: PrintJobStatus): { label: string; tone: BadgeTone
   return STATUS_META[status] ?? { label: status, tone: 'neutral' };
 }
 
+const REASON_LABELS: Record<string, string> = {
+  'media-empty-report': 'Baki kertas kosong (cek & isi ulang kertas)',
+  'media-empty': 'Kertas printer habis',
+  'media-needed': 'Printer menunggu kertas dimasukkan',
+  'media-jam': 'Kertas macet di dalam printer',
+  'toner-empty': 'Tinta / toner habis',
+  'marker-supply-empty': 'Tinta warna printer habis',
+  'marker-supply-low': 'Tinta printer menipis',
+  'toner-low': 'Tinta / toner menipis',
+  offline: 'Printer tidak merespons di Wi-Fi',
+  paused: 'Antrean printer sedang dijeda',
+  'door-open': 'Penutup printer terbuka',
+  'cover-open': 'Penutup printer terbuka',
+};
+
+function formatPrinterReasons(reasons?: string[] | null): string | null {
+  if (!reasons || reasons.length === 0) return null;
+  const normalized = reasons
+    .map((r) => r.trim())
+    .filter((r) => r && r !== 'none' && r !== 'other');
+  if (normalized.length === 0) return null;
+  return normalized.map((r) => REASON_LABELS[r.toLowerCase()] ?? r).join('; ');
+}
+
+function getDeviceHealthMeta(dev: PrintDeviceRow): { tone: BadgeTone; label: string } {
+  if (!dev.is_online) {
+    return { tone: 'danger', label: 'Bridge Offline' };
+  }
+  const reasons = new Set((dev.printer_state_reasons ?? []).map((r) => r.trim().toLowerCase()));
+  if (
+    dev.printer_state === 'stopped' ||
+    reasons.has('media-jam') ||
+    reasons.has('door-open') ||
+    reasons.has('cover-open') ||
+    reasons.has('offline')
+  ) {
+    return { tone: 'danger', label: `Printer Bermasalah (${dev.printer_state})` };
+  }
+  if (
+    reasons.has('media-empty-report') ||
+    reasons.has('media-empty') ||
+    reasons.has('media-needed') ||
+    reasons.has('marker-supply-empty') ||
+    reasons.has('marker-supply-low') ||
+    reasons.has('toner-low')
+  ) {
+    return { tone: 'warning', label: `Perlu Cek Printer (${dev.printer_state})` };
+  }
+  if (dev.printer_state === 'processing') {
+    return { tone: 'info', label: 'Sedang Mencetak' };
+  }
+  return { tone: 'success', label: `Bridge Online (${dev.printer_state})` };
+}
+
 const props = defineProps<{
   me?: MeResponse;
 }>();
@@ -276,6 +330,7 @@ const summary = computed(
       pending_approval: 0,
       queued: 0,
       printing: 0,
+      failed: 0,
       printed_today: 0,
       revenue_today: '0',
     },
@@ -492,7 +547,7 @@ watch(
     jobDuplex.value = job.duplex;
     jobPageRange.value = job.page_range ?? '';
     jobDiscountDigits.value = job.discount_amount || '0';
-    jobDeviceId.value = job.device_id ?? devices.value[0]?.id ?? '';
+    jobDeviceId.value = job.device_id ?? primaryDevice.value?.id ?? devices.value[0]?.id ?? '';
     jobAutoPostFinance.value = true;
     jobFinanceAccountId.value = job.finance_account_id ?? accounts.value[0]?.id ?? '';
     jobRejectReason.value = '';
@@ -511,7 +566,7 @@ watch(accounts, (list) => {
 
 watch(devices, (list) => {
   if (!jobDeviceId.value && list.length > 0) {
-    jobDeviceId.value = list[0].id;
+    jobDeviceId.value = (list.find((d) => d.is_online) ?? list[0]).id;
   }
 });
 
@@ -548,6 +603,19 @@ const jobIsPdf = computed(() =>
     activeJob.value &&
       (activeJob.value.file_mime === 'application/pdf' ||
         activeJob.value.file_name.toLowerCase().endsWith('.pdf')),
+  ),
+);
+const jobCanReject = computed(() =>
+  Boolean(
+    activeJob.value &&
+      ['pending_approval', 'queued', 'printing'].includes(activeJob.value.status),
+  ),
+);
+const jobCanReprint = computed(() =>
+  Boolean(
+    activeJob.value &&
+      ['printed', 'failed', 'printing'].includes(activeJob.value.status) &&
+      !activeJob.value.file_deleted_at,
   ),
 );
 
@@ -626,7 +694,9 @@ const reprintJobMut = useMutation({
   mutationFn: () => {
     const job = activeJob.value;
     if (!job) throw new Error('Detail job tidak tersedia.');
-    return erpApi.printer.reprintJob(job.id);
+    return erpApi.printer.reprintJob(job.id, {
+      device_id: jobDeviceId.value || null,
+    });
   },
   onSuccess: (res) =>
     handleJobCompleted(`Job ${res.job.job_code} dimasukkan ke antrean cetak ulang.`),
@@ -702,6 +772,20 @@ function handleManualFileChange(event: Event) {
   const input = event.target as HTMLInputElement;
   const picked = input.files?.[0] ?? null;
   if (!picked) return;
+  const lower = picked.name.toLowerCase();
+  if (
+    lower.endsWith('.html') ||
+    lower.endsWith('.htm') ||
+    lower.endsWith('.xhtml') ||
+    lower.endsWith('.svg') ||
+    picked.type === 'text/html' ||
+    picked.type === 'image/svg+xml'
+  ) {
+    setBanner('error', 'Format HTML/SVG diblokir demi keamanan. Gunakan PDF, gambar (PNG/JPG/WEBP), teks, atau dokumen Office.');
+    input.value = '';
+    manualFile.value = null;
+    return;
+  }
   if (picked.size > 26_214_400) {
     setBanner('error', 'Ukuran file maksimal 25 MB.');
     input.value = '';
@@ -759,13 +843,13 @@ async function handleManualSubmit() {
 
 // Register bridge device state & mutation
 const regDeviceName = ref('HP Smart Tank 583 Kasir');
-const regHost = ref('192.168.0.5');
+const regHost = ref('');
 const regMdnsHost = ref('HP48EA6283D5C2.local');
 
 watch(deviceModalOpen, (isOpen) => {
   if (isOpen) {
     regDeviceName.value = 'HP Smart Tank 583 Kasir';
-    regHost.value = '192.168.0.5';
+    regHost.value = '';
     regMdnsHost.value = 'HP48EA6283D5C2.local';
   }
 });
@@ -952,12 +1036,8 @@ onUnmounted(() => {
                 {{ primaryDevice.device_name }}
               </span>
               <StatusBadge
-                :tone="primaryDevice.is_online ? 'success' : 'danger'"
-                :label="
-                  primaryDevice.is_online
-                    ? `Bridge Online (${primaryDevice.printer_state})`
-                    : 'Bridge Offline'
-                "
+                :tone="getDeviceHealthMeta(primaryDevice).tone"
+                :label="getDeviceHealthMeta(primaryDevice).label"
               />
               <StatusBadge
                 :tone="
@@ -997,13 +1077,20 @@ onUnmounted(() => {
               </button>
             </div>
             <p class="text-xs text-text-secondary">
-              {{ primaryDevice.model }} | Host:
-              <span class="font-mono">{{ primaryDevice.host || '-' }}</span> | Heartbeat:
+              {{ primaryDevice.model }} | IP:
+              <span class="font-mono">{{ primaryDevice.host || 'Auto-discovery' }}</span> | mDNS:
+              <span class="font-mono">{{ primaryDevice.mdns_host || '-' }}</span> | Heartbeat:
               {{
                 primaryDevice.last_heartbeat_at
                   ? formatDateTimeId(primaryDevice.last_heartbeat_at)
                   : 'Belum pernah'
               }}
+            </p>
+            <p
+              v-if="formatPrinterReasons(primaryDevice.printer_state_reasons)"
+              class="text-xs font-semibold text-[#B45309] dark:text-[#FCD34D]"
+            >
+              Peringatan Printer: {{ formatPrinterReasons(primaryDevice.printer_state_reasons) }}
             </p>
           </div>
         </div>
@@ -1178,6 +1265,12 @@ onUnmounted(() => {
         <p class="mt-1 font-display text-2xl font-bold tabular-nums text-text-primary">
           {{ summary.queued + summary.printing }}
         </p>
+        <p
+          v-if="summary.failed > 0"
+          class="mt-1 text-[11px] font-semibold text-[#991B1B] dark:text-[#FCA5A5]"
+        >
+          {{ summary.failed }} job gagal (cek Detail)
+        </p>
       </div>
       <div class="rounded-xl border border-border bg-surface p-4">
         <p class="text-xs font-medium text-text-secondary">Selesai Hari Ini</p>
@@ -1332,6 +1425,13 @@ onUnmounted(() => {
                   :tone="getStatusMeta(job.status).tone"
                   :label="getStatusMeta(job.status).label"
                 />
+                <p
+                  v-if="job.status === 'failed' && job.error_message"
+                  :title="job.error_message"
+                  class="mt-1 max-w-[220px] truncate text-[11px] font-medium text-[#991B1B] dark:text-[#FCA5A5]"
+                >
+                  {{ job.error_message }}
+                </p>
               </td>
               <td class="px-4 py-3 text-right align-top">
                 <button
@@ -1466,14 +1566,14 @@ onUnmounted(() => {
               <StatusBadge v-if="dev.dry_run_mode" tone="info" label="Dry-Run" />
               <StatusBadge v-if="!dev.is_active" tone="neutral" label="Nonaktif" />
               <StatusBadge
-                :tone="dev.is_online ? 'success' : 'danger'"
-                :label="dev.is_online ? 'Online' : 'Offline'"
+                :tone="getDeviceHealthMeta(dev).tone"
+                :label="getDeviceHealthMeta(dev).label"
               />
             </div>
           </div>
           <div class="space-y-1 text-xs text-text-secondary">
             <p>
-              Host IP: <span class="font-mono text-text-primary">{{ dev.host || '-' }}</span> |
+              IP: <span class="font-mono text-text-primary">{{ dev.host || 'Auto-discovery' }}</span> |
               mDNS:
               <span class="font-mono text-text-primary">{{ dev.mdns_host || '-' }}</span>
             </p>
@@ -1483,6 +1583,12 @@ onUnmounted(() => {
               <span class="font-semibold text-text-primary">
                 {{ dev.dry_run_mode ? 'Uji Tanpa Kertas' : 'Cetak Fisik' }}
               </span>
+            </p>
+            <p
+              v-if="formatPrinterReasons(dev.printer_state_reasons)"
+              class="font-semibold text-[#B45309] dark:text-[#FCD34D]"
+            >
+              Alert: {{ formatPrinterReasons(dev.printer_state_reasons) }}
             </p>
             <p>
               OpenWA:
@@ -1640,6 +1746,7 @@ onUnmounted(() => {
           />
           <iframe
             v-else-if="jobIsPdf"
+            sandbox="allow-same-origin"
             :title="`Preview ${activeJob.file_name}`"
             :src="activeJobDownloadUrl"
             class="h-72 w-full rounded-lg border border-border bg-white"
@@ -1903,24 +2010,67 @@ onUnmounted(() => {
         </div>
 
         <!-- Secondary Actions -->
-        <div class="flex flex-wrap gap-2">
-          <button
-            v-if="
-              canApprove &&
-              (activeJob.status === 'printed' || activeJob.status === 'failed') &&
-              !activeJob.file_deleted_at
-            "
-            type="button"
-            :disabled="reprintJobMut.isPending.value"
-            class="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 font-semibold text-text-primary hover:border-accent disabled:opacity-50 sm:min-h-[38px]"
-            @click="reprintJobMut.mutate()"
-          >
-            <RotateCcw class="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Cetak Ulang</span>
-          </button>
+        <div
+          v-if="canApprove && !jobIsPending && (jobCanReprint || jobCanReject)"
+          class="space-y-3 rounded-lg border border-border bg-canvas p-3.5"
+        >
+          <label v-if="jobCanReprint && devices.length > 0" class="block space-y-1">
+            <span class="block font-medium text-text-secondary">Target Print Bridge Cetak Ulang</span>
+            <select
+              v-model="jobDeviceId"
+              class="h-11 w-full rounded-md border border-border bg-surface px-2.5 text-text-primary sm:h-10"
+            >
+              <option v-for="d in devices" :key="d.id" :value="d.id">
+                {{ d.device_name }} ({{ d.is_online ? 'Online' : 'Offline' }})
+              </option>
+            </select>
+          </label>
 
+          <div class="flex flex-wrap gap-2">
+            <button
+              v-if="jobCanReprint"
+              type="button"
+              :disabled="reprintJobMut.isPending.value"
+              class="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 font-semibold text-text-primary hover:border-accent disabled:opacity-50 sm:min-h-[38px]"
+              @click="reprintJobMut.mutate()"
+            >
+              <RotateCcw class="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{{ activeJob.status === 'printing' ? 'Reset & Cetak Ulang' : 'Cetak Ulang' }}</span>
+            </button>
+
+            <button
+              v-if="canDelete && !activeJob.file_deleted_at"
+              type="button"
+              :disabled="delFileMut.isPending.value"
+              class="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 font-semibold text-[#991B1B] hover:border-[#FCA5A5] disabled:opacity-50 dark:text-[#FCA5A5] sm:min-h-[38px]"
+              @click="delFileMut.mutate()"
+            >
+              <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Hapus File Storage</span>
+            </button>
+          </div>
+
+          <div v-if="jobCanReject" class="space-y-2 border-t border-border pt-3">
+            <input
+              v-model="jobRejectReason"
+              type="text"
+              placeholder="Alasan pembatalan antrean (min 2 karakter)..."
+              class="h-11 w-full rounded-md border border-border bg-surface px-2.5 text-text-primary placeholder:text-text-secondary sm:h-10"
+            />
+            <button
+              type="button"
+              :disabled="rejectJobMut.isPending.value || jobRejectReason.trim().length < 2"
+              class="inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-[#FCA5A5] bg-danger-soft px-3 font-semibold text-[#991B1B] disabled:opacity-50 dark:text-[#FCA5A5] sm:min-h-[38px]"
+              @click="rejectJobMut.mutate()"
+            >
+              <XCircle class="h-4 w-4" aria-hidden="true" />
+              <span>{{ rejectJobMut.isPending.value ? 'Membatalkan...' : 'Batalkan & Hapus File' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-else-if="canDelete && !activeJob.file_deleted_at" class="flex flex-wrap gap-2">
           <button
-            v-if="canDelete && !activeJob.file_deleted_at"
             type="button"
             :disabled="delFileMut.isPending.value"
             class="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 font-semibold text-[#991B1B] hover:border-[#FCA5A5] disabled:opacity-50 dark:text-[#FCA5A5] sm:min-h-[38px]"
@@ -1950,7 +2100,7 @@ onUnmounted(() => {
             ref="manualFileInputRef"
             type="file"
             required
-            accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.html,.docx,.xlsx,.pptx"
+            accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.docx,.xlsx,.pptx"
             class="block w-full rounded-md border border-border bg-canvas p-2 text-text-primary"
             @change="handleManualFileChange"
           />
@@ -2087,7 +2237,7 @@ onUnmounted(() => {
           <input
             v-model="regHost"
             type="text"
-            placeholder="192.168.0.5"
+            placeholder="Kosongkan untuk auto-discovery Wi-Fi"
             class="h-11 w-full rounded-md border border-border bg-canvas px-3 font-mono text-text-primary sm:h-10"
           />
         </label>
@@ -2149,7 +2299,7 @@ onUnmounted(() => {
           <input
             v-model="editHost"
             type="text"
-            placeholder="192.168.0.5"
+            placeholder="Kosongkan untuk auto-discovery Wi-Fi"
             class="h-11 w-full rounded-md border border-border bg-canvas px-3 font-mono text-text-primary sm:h-10"
           />
         </label>

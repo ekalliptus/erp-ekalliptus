@@ -1511,16 +1511,26 @@ async fn try_microlink_screenshot(url: &str, variant: DemoCaptureVariant) -> Cap
         .and_then(|d| d.get("screenshot"))
         .and_then(|s| s.get("url"))
         .and_then(Value::as_str);
-    if payload.get("status").and_then(Value::as_str) != Some("success")
-        || !screenshot_url.is_some_and(is_safe_https_url)
-    {
+    if payload.get("status").and_then(Value::as_str) != Some("success") {
         return CaptureVariantResult::Err {
             reason: "Microlink tidak mengembalikan URL screenshot yang valid.".to_owned(),
         };
     }
-    let screenshot_url = screenshot_url.expect("checked");
+    let Some(raw_screenshot_url) = screenshot_url else {
+        return CaptureVariantResult::Err {
+            reason: "Microlink tidak mengembalikan URL screenshot yang valid.".to_owned(),
+        };
+    };
+    let validated_screenshot = match validate_public_capture_url(raw_screenshot_url).await {
+        Ok(v) => v,
+        Err(_) => {
+            return CaptureVariantResult::Err {
+                reason: "URL screenshot Microlink tidak valid atau tidak aman.".to_owned(),
+            };
+        }
+    };
 
-    let img_res = match client::get(screenshot_url)
+    let img_res = match client::get(&validated_screenshot.url)
         .timeout(10.seconds())
         .configure_transport(|t| t.redirect(Policy::none()))
         .await

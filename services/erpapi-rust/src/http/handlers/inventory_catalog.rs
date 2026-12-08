@@ -121,6 +121,15 @@ pub async fn items_store(
     let sell_price = parse_required_rupiah(object, "sell_price", &mut field_errors);
     let min_stock = parse_optional_i32_range(object, "min_stock", 0, i32::MAX, &mut field_errors).unwrap_or(0);
     let image_object_key = parse_optional_nullable_string(object, "image_object_key", 255, &mut field_errors);
+    if let Some(ref key) = image_object_key
+        && !key.is_empty()
+        && (!super::storage::is_safe_object_key(key) || !key.starts_with("product/"))
+    {
+        field_errors.insert(
+            "image_object_key".into(),
+            json!(["image_object_key tidak valid atau harus berawalan product/."]),
+        );
+    }
     if !field_errors.is_empty() {
         return Ok(invalid(json!({ "formErrors": [], "fieldErrors": field_errors })));
     }
@@ -208,6 +217,15 @@ pub async fn items_update(
     let sell_price = parse_optional_rupiah(object, "sell_price", &mut field_errors);
     let min_stock = parse_optional_i32_range(object, "min_stock", 0, i32::MAX, &mut field_errors);
     let image_object_key = parse_nullable_string_patch(object, "image_object_key", 255, &mut field_errors);
+    if let Some(Some(ref key)) = image_object_key
+        && !key.is_empty()
+        && (!super::storage::is_safe_object_key(key) || !key.starts_with("product/"))
+    {
+        field_errors.insert(
+            "image_object_key".into(),
+            json!(["image_object_key tidak valid atau harus berawalan product/."]),
+        );
+    }
     let is_active = parse_optional_bool(object, "is_active", &mut field_errors);
     if !field_errors.is_empty() {
         return Ok(invalid(json!({ "formErrors": [], "fieldErrors": field_errors })));

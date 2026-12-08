@@ -10,6 +10,8 @@ import { loadBridgeEnv } from '../src/env-loader.mjs';
 import { computeBackoffDelayMs, shouldUseBurstMode } from '../src/index.mjs';
 import { classifyIncomingMessage, MAX_PRINT_FILE_BYTES } from '../src/message-filter.mjs';
 import { decodeDecryptedMedia } from '../src/openwa-worker.mjs';
+import { compressPwgPage, decodePwgRaster, encodePwgRaster } from '../src/printer/pwg-raster.mjs';
+import { parsePageRanges, renderInputToPwg } from '../src/printer/render.mjs';
 
 describe('OpenWA personal print filter (Option B)', () => {
   it('ignores group chats, broadcasts, fromMe, stickers, voice notes, video, and plain text', () => {
@@ -125,6 +127,60 @@ describe('OpenWA personal print filter (Option B)', () => {
     });
     assert.equal(okPhoto.action, 'ingest');
     assert.ok(okPhoto.filename.endsWith('.jpg'));
+
+    for (const blocked of [
+      { filename: 'evil.html', mimetype: 'text/html' },
+      { filename: 'evil.htm', mimetype: 'text/html' },
+      { filename: 'diagram.svg', mimetype: 'image/svg+xml' },
+    ]) {
+      assert.equal(
+        classifyIncomingMessage({
+          id: `m-${blocked.filename}`,
+          chatId: '628123456789@c.us',
+          type: 'document',
+          hasMedia: true,
+          mimetype: blocked.mimetype,
+          filename: blocked.filename,
+          size: 1024,
+        }).action,
+        'ignore',
+      );
+    }
+  });
+});
+
+describe('PWG Raster PackBits compression capacity', () => {
+  it('compresses and round-trips worst-case alternating 2480x4 grayscale pixels without truncation', () => {
+    const width = 2480;
+    const height = 4;
+    const raw = Buffer.alloc(width * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        // Alternate literals and 2-pixel runs to exceed +16 control bytes per row
+        raw[y * width + x] = x % 3 === 0 ? (x & 0xff) : ((x + y) % 251);
+      }
+    }
+    const compressed = compressPwgPage(raw, width, height, 1);
+    assert.ok(compressed.length > raw.length);
+    const stream = encodePwgRaster([raw], { width, height, colorMode: 'sgray', dpi: 300 });
+    const decoded = decodePwgRaster(stream);
+    assert.equal(decoded.pages.length, 1);
+    assert.deepEqual(decoded.pages[0].pixels, raw);
+  });
+
+  it('rejects untrusted .html/.svg file rendering and enforces page range caps', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ekp-render-sec-'));
+    try {
+      const htmlPath = path.join(tmpDir, 'payload.html');
+      await fs.writeFile(htmlPath, '<script>fetch("http://192.168.0.1")</script>', 'utf8');
+      await assert.rejects(
+        renderInputToPwg({ filePath: htmlPath }),
+        /dinonaktifkan demi keamanan/i,
+      );
+      assert.throws(() => parsePageRanges('1-99999'), /maksimal 2000/i);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

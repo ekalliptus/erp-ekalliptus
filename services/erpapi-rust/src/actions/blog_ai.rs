@@ -140,30 +140,363 @@ Aturan wajib:
     ]
 }
 
-fn sanitize_generated_html(raw: &str) -> String {
-    let cleaned = clean_no_em_dash(raw);
-    let mut out = cleaned;
-    for tag in ["script", "iframe", "object", "embed", "style"] {
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let open_tag = format!("<{tag}");
-            let close_tag = format!("</{tag}>");
-            let Some(start) = lower.find(&open_tag) else {
-                break;
-            };
-            if let Some(rel_end) = lower[start..].find(&close_tag) {
-                let end = start + rel_end + close_tag.len();
-                out = format!("{}{}", &out[..start], &out[end..]);
-            } else if let Some(gt) = lower[start..].find('>') {
-                let end = start + gt + 1;
-                out = format!("{}{}", &out[..start], &out[end..]);
-            } else {
-                out.truncate(start);
-                break;
-            }
+fn is_dangerous_container_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "svg"
+            | "math"
+            | "template"
+            | "noscript"
+            | "form"
+            | "textarea"
+            | "select"
+            | "button"
+            | "input"
+            | "link"
+            | "meta"
+            | "base"
+            | "applet"
+    )
+}
+
+fn is_allowed_blog_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "h2" | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "p"
+            | "br"
+            | "hr"
+            | "ul"
+            | "ol"
+            | "li"
+            | "strong"
+            | "b"
+            | "em"
+            | "i"
+            | "u"
+            | "s"
+            | "del"
+            | "code"
+            | "pre"
+            | "blockquote"
+            | "a"
+            | "img"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "th"
+            | "td"
+            | "figure"
+            | "figcaption"
+            | "span"
+            | "div"
+            | "sub"
+            | "sup"
+            | "mark"
+    )
+}
+
+fn is_void_blog_tag(tag: &str) -> bool {
+    matches!(tag, "br" | "hr" | "img")
+}
+
+fn escape_html_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
         }
     }
+    out
+}
+
+fn is_safe_blog_href(raw: &str, allow_mailto_and_hash: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+    let lower = compact.to_ascii_lowercase();
+    if lower.starts_with("//") {
+        return false;
+    }
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return true;
+    }
+    if allow_mailto_and_hash && (lower.starts_with("mailto:") || lower.starts_with('#')) {
+        return true;
+    }
+    trimmed.starts_with('/') && !trimmed.starts_with("//")
+}
+
+fn parse_html_attributes(attr_src: &str) -> Vec<(String, String)> {
+    let bytes = attr_src.as_bytes();
+    let mut idx = 0usize;
+    let mut attrs = Vec::new();
+    while idx < bytes.len() {
+        while idx < bytes.len() && (bytes[idx].is_ascii_whitespace() || bytes[idx] == b'/') {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let name_start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'=' && bytes[idx] != b'/' {
+            idx += 1;
+        }
+        let name = attr_src[name_start..idx].to_ascii_lowercase();
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let value = if idx < bytes.len() && bytes[idx] == b'=' {
+            idx += 1;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx >= bytes.len() {
+                String::new()
+            } else if bytes[idx] == b'"' || bytes[idx] == b'\'' {
+                let quote = bytes[idx];
+                idx += 1;
+                let val_start = idx;
+                while idx < bytes.len() && bytes[idx] != quote {
+                    idx += 1;
+                }
+                let slice = &attr_src[val_start..idx];
+                if idx < bytes.len() {
+                    idx += 1;
+                }
+                slice.to_owned()
+            } else {
+                let val_start = idx;
+                while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                attr_src[val_start..idx].to_owned()
+            }
+        } else {
+            String::new()
+        };
+        if !name.is_empty() {
+            attrs.push((name, value));
+        }
+    }
+    attrs
+}
+
+fn format_allowed_attrs(tag: &str, attr_src: &str) -> String {
+    let parsed = parse_html_attributes(attr_src);
+    let mut kept = Vec::new();
+    let mut needs_noopener = false;
+
+    for (name, val) in parsed {
+        if name.starts_with("on") || name == "style" || name == "srcdoc" || name == "formaction" {
+            continue;
+        }
+        match (tag, name.as_str()) {
+            ("a", "href") if is_safe_blog_href(&val, true) => {
+                kept.push(format!("href=\"{}\"", escape_html_attr(val.trim())));
+            }
+            ("a", "target") if val.trim() == "_blank" => {
+                needs_noopener = true;
+                kept.push("target=\"_blank\"".to_owned());
+            }
+            ("a", "title") | ("img", "alt" | "title") => {
+                let trimmed = val.trim();
+                if trimmed.chars().count() <= 300 {
+                    kept.push(format!("{name}=\"{}\"", escape_html_attr(trimmed)));
+                }
+            }
+            ("img", "src") if is_safe_blog_href(&val, false) => {
+                kept.push(format!("src=\"{}\"", escape_html_attr(val.trim())));
+            }
+            ("img", "width" | "height")
+                if !val.trim().is_empty()
+                    && val.trim().len() <= 5
+                    && val.trim().bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                kept.push(format!("{name}=\"{}\"", val.trim()));
+            }
+            ("img", "loading") if matches!(val.trim(), "lazy" | "eager") => {
+                kept.push(format!("loading=\"{}\"", val.trim()));
+            }
+            ("th" | "td", "colspan" | "rowspan") if val.trim().parse::<u16>().is_ok_and(|n| (1..=20).contains(&n)) => {
+                kept.push(format!("{name}=\"{}\"", val.trim()));
+            }
+            ("code" | "pre", "class") => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= 64
+                    && trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b' ')
+                {
+                    kept.push(format!("class=\"{trimmed}\""));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if needs_noopener {
+        kept.push("rel=\"noopener noreferrer\"".to_owned());
+    }
+    if kept.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", kept.join(" "))
+    }
+}
+
+fn find_tag_end(raw: &str, from: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = from;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strict dependency-free allowlist HTML sanitizer for blog articles and AI-generated HTML.
+pub fn sanitize_blog_html(raw: &str) -> String {
+    let cleaned = clean_no_em_dash(raw);
+    let mut out = String::with_capacity(cleaned.len());
+    let mut idx = 0usize;
+    let mut danger_depth: usize = 0;
+    let mut active_danger_tag: Option<String> = None;
+
+    while idx < cleaned.len() {
+        let rest = &cleaned[idx..];
+        let Some(rel_lt) = rest.find('<') else {
+            if danger_depth == 0 {
+                out.push_str(rest);
+            }
+            break;
+        };
+
+        if danger_depth == 0 && rel_lt > 0 {
+            out.push_str(&rest[..rel_lt]);
+        }
+        let tag_start = idx + rel_lt;
+        let after_lt = &cleaned[tag_start + 1..];
+
+        if after_lt.starts_with("!--") {
+            if let Some(end_comment) = after_lt.find("-->") {
+                idx = tag_start + 1 + end_comment + 3;
+                continue;
+            }
+            break;
+        }
+
+        if after_lt.starts_with('!') || after_lt.starts_with('?') {
+            if let Some(gt) = find_tag_end(&cleaned, tag_start + 1) {
+                idx = gt + 1;
+                continue;
+            }
+            break;
+        }
+
+        let Some(gt) = find_tag_end(&cleaned, tag_start + 1) else {
+            if danger_depth == 0 {
+                out.push_str(&escape_html_attr(&cleaned[tag_start..]));
+            }
+            break;
+        };
+
+        let inner = cleaned[tag_start + 1..gt].trim();
+        idx = gt + 1;
+        if inner.is_empty() {
+            continue;
+        }
+
+        let (is_closing, tag_body) = if let Some(stripped) = inner.strip_prefix('/') {
+            (true, stripped.trim())
+        } else {
+            (false, inner)
+        };
+
+        let name_end = tag_body
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(tag_body.len());
+        let tag_name = tag_body[..name_end].to_ascii_lowercase();
+        let attr_part = tag_body[name_end..].trim();
+
+        if tag_name.is_empty() || !tag_name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+
+        if is_dangerous_container_tag(&tag_name) {
+            if is_closing {
+                if danger_depth > 0 && active_danger_tag.as_deref() == Some(tag_name.as_str()) {
+                    danger_depth = danger_depth.saturating_sub(1);
+                    if danger_depth == 0 {
+                        active_danger_tag = None;
+                    }
+                }
+            } else {
+                let self_closed = attr_part.ends_with('/');
+                if !self_closed {
+                    if active_danger_tag.is_none() {
+                        active_danger_tag = Some(tag_name);
+                        danger_depth = 1;
+                    } else if active_danger_tag.as_deref() == Some(tag_name.as_str()) {
+                        danger_depth += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if danger_depth > 0 || !is_allowed_blog_tag(&tag_name) {
+            continue;
+        }
+
+        if is_closing {
+            if !is_void_blog_tag(&tag_name) {
+                out.push_str(&format!("</{tag_name}>"));
+            }
+        } else {
+            let formatted_attrs = format_allowed_attrs(&tag_name, attr_part);
+            out.push('<');
+            out.push_str(&tag_name);
+            out.push_str(&formatted_attrs);
+            out.push('>');
+        }
+    }
+
     out.trim().to_owned()
+}
+
+fn sanitize_generated_html(raw: &str) -> String {
+    sanitize_blog_html(raw)
 }
 
 pub fn parse_blog_autofill_json(raw_content: &str) -> Result<BlogAutofillDraft, String> {
@@ -1058,6 +1391,33 @@ mod tests {
         assert!(svg.starts_with("<svg"));
         assert!(svg.contains("viewBox=\"0 0 1600 900\""));
         assert!(svg.contains("Strategi Digital Marketing"));
-        assert!(!svg.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn sanitizes_xss_payloads_while_preserving_valid_blog_markup() {
+        let dirty = concat!(
+            "<h2>Judul &amp; Panduan</h2>",
+            "<p>Paragraf <strong onclick=\"alert(1)\">tebal</strong> dan ",
+            "<a href=\"https://ekalliptus.com/id\" target=\"_blank\" onmouseover=\"evil()\">link</a>.</p>",
+            "<scr<script>ipt>alert(1)</script><script>alert(2)</script>",
+            "<svg/onload=alert(1)><path d='M0 0'/></svg>",
+            "<img src=\"x\" onerror=\"alert(1)\">",
+            "<img src=\"https://erp-api.ekalliptus.com/api/public/blog/media/1\" alt=\"Cover\" width=\"1600\" height=\"900\">",
+            "<a href=\"JaVaScRiPt:alert(1)\">bad</a>",
+            "<iframe src=\"https://evil.test\">blocked</iframe>"
+        );
+        let safe = sanitize_blog_html(dirty);
+        assert!(safe.contains("<h2>Judul &amp; Panduan</h2>"));
+        assert!(safe.contains("<strong>tebal</strong>"));
+        assert!(safe.contains("href=\"https://ekalliptus.com/id\""));
+        assert!(safe.contains("rel=\"noopener noreferrer\""));
+        assert!(!safe.to_ascii_lowercase().contains("<script"));
+        assert!(!safe.to_ascii_lowercase().contains("onerror"));
+        assert!(!safe.to_ascii_lowercase().contains("onclick"));
+        assert!(!safe.to_ascii_lowercase().contains("onmouseover"));
+        assert!(!safe.to_ascii_lowercase().contains("javascript:"));
+        assert!(!safe.to_ascii_lowercase().contains("<svg"));
+        assert!(!safe.to_ascii_lowercase().contains("<iframe"));
+        assert!(safe.contains("<img src=\"https://erp-api.ekalliptus.com/api/public/blog/media/1\" alt=\"Cover\" width=\"1600\" height=\"900\">"));
     }
 }

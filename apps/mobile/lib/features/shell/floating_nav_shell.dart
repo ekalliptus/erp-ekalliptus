@@ -129,10 +129,7 @@ class _FloatingNavShellState extends ConsumerState<FloatingNavShell> {
         _navigateToDestination(context, ErpDestination.rbacAudit);
       case 'printer':
         if (widget.profile.hasPermission('printer', 'view')) {
-          final router = GoRouter.maybeOf(context);
-          if (router != null) {
-            router.push('/printer');
-          }
+          _navigateToDestination(context, ErpDestination.printer);
         }
       case 'app_update':
         unawaited(_checkAppUpdate(force: true));
@@ -164,6 +161,8 @@ class _FloatingNavShellState extends ConsumerState<FloatingNavShell> {
         return active ? Icons.receipt_long : Icons.receipt_long_outlined;
       case ErpDestination.rbacAudit:
         return active ? Icons.admin_panel_settings : Icons.admin_panel_settings_outlined;
+      case ErpDestination.printer:
+        return active ? Icons.print : Icons.print_outlined;
     }
   }
 
@@ -249,10 +248,7 @@ class _FloatingNavShellState extends ConsumerState<FloatingNavShell> {
                         : const Icon(Icons.chevron_right),
                     onTap: () {
                       Navigator.of(ctx).pop();
-                      final router = GoRouter.maybeOf(context);
-                      if (router != null) {
-                        router.push('/printer');
-                      }
+                      _navigateToDestination(context, ErpDestination.printer);
                     },
                   ),
                 ),
@@ -276,11 +272,11 @@ class _FloatingNavShellState extends ConsumerState<FloatingNavShell> {
                   }
                 },
               ),
-              if (overflow.isNotEmpty) ...[
+              if (overflow.where((d) => d != ErpDestination.printer).isNotEmpty) ...[
                 const SizedBox(height: 16),
                 Text('Modul Lainnya', style: Theme.of(ctx).textTheme.titleMedium),
                 const SizedBox(height: 8),
-                for (final dest in overflow)
+                for (final dest in overflow.where((d) => d != ErpDestination.printer))
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: ErpListRowCard(

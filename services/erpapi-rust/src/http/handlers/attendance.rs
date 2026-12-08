@@ -138,7 +138,7 @@ pub(super) async fn load_record(tx: &mut AnyTransaction<'_>, id: Uuid) -> larave
                 clock_in_lat, clock_in_lng, clock_out_lat, clock_out_lng, clock_in_selfie_key, clock_out_selfie_key,
                 clock_in_method, clock_out_method, clock_in_ip, clock_out_ip, clock_in_device, clock_out_device,
                 status, late_minutes, overtime_minutes, note, approval_status, approved_by
-         FROM attendances WHERE id = {id}"
+         FROM attendances WHERE id = {id} FOR UPDATE"
     )
     .select_one_as::<AttendanceRecord>()
     .await
@@ -156,7 +156,7 @@ pub(super) async fn load_for_date(
                 clock_in_lat, clock_in_lng, clock_out_lat, clock_out_lng, clock_in_selfie_key, clock_out_selfie_key,
                 clock_in_method, clock_out_method, clock_in_ip, clock_out_ip, clock_in_device, clock_out_device,
                 status, late_minutes, overtime_minutes, note, approval_status, approved_by
-         FROM attendances WHERE employee_id = {employee_id} AND attendance_date = {date}::date LIMIT 1"
+         FROM attendances WHERE employee_id = {employee_id} AND attendance_date = {date}::date LIMIT 1 FOR UPDATE"
     )
     .select_one_as::<AttendanceRecord>()
     .await

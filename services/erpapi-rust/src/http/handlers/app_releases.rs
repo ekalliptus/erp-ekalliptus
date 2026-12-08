@@ -130,7 +130,11 @@ pub async fn download_android(Query(query): Query<AndroidDownloadQuery>) -> lara
     let filename = format!("MyEkalliptus-v{}.apk", release.version);
     let size_text = release.file_size_bytes.map(|n| n.to_string());
 
-    if let Some(key) = release.file_object_key.as_deref().filter(|k| !k.is_empty()) {
+    if let Some(key) = release
+        .file_object_key
+        .as_deref()
+        .filter(|k| !k.is_empty() && super::storage::is_safe_object_key(k) && k.starts_with("releases/"))
+    {
         let signed_url = sign_download_with_filename(key, DOWNLOAD_SIGN_TTL_SECONDS, Some(&filename)).await?;
         if format_json {
             return Ok(Json(json!({
@@ -493,6 +497,14 @@ impl CreateAppReleaseInput {
         let changelog = parse_changelog_field(object, "changelog", &mut field_errors);
         let download_url = parse_optional_http_url_field(object, "download_url", &mut field_errors);
         let file_object_key = parse_optional_trimmed_string_field(object, "file_object_key", 3, 255, &mut field_errors);
+        if let Some(ref key) = file_object_key
+            && (!super::storage::is_safe_object_key(key) || !key.starts_with("releases/"))
+        {
+            field_errors.insert(
+                "file_object_key".into(),
+                json!(["file_object_key rilis tidak valid atau harus berawalan releases/."]),
+            );
+        }
         let file_size_bytes = parse_optional_non_negative_bigint(object, "file_size_bytes", &mut field_errors);
         let is_mandatory = parse_optional_bool_field(object, "is_mandatory", false, &mut field_errors);
 

@@ -1,3 +1,7 @@
+const JSON_TIMEOUT_MS = 25_000;
+const BINARY_TIMEOUT_MS = 60_000;
+const MAX_DOWNLOAD_BYTES = 26_214_400; // 25 MiB
+
 export class PrintBridgeApiClient {
   constructor({ baseUrl, agentToken }) {
     this.baseUrl = String(baseUrl || '').replace(/\/+$/, '');
@@ -21,6 +25,7 @@ export class PrintBridgeApiClient {
     const res = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       headers,
+      signal: init.signal || AbortSignal.timeout(JSON_TIMEOUT_MS),
     });
     const text = await res.text();
     let json = null;
@@ -68,6 +73,7 @@ export class PrintBridgeApiClient {
       method: 'GET',
       cache: 'no-store',
       headers,
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
     });
 
     if (res.status === 304) {
@@ -124,6 +130,7 @@ export class PrintBridgeApiClient {
         'Content-Type': contentType || 'application/octet-stream',
       },
       body: buffer,
+      signal: AbortSignal.timeout(BINARY_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`Upload file ke storage gagal dengan HTTP ${res.status}`);
@@ -172,10 +179,18 @@ export class PrintBridgeApiClient {
   }
 
   async downloadFileBuffer(downloadUrl) {
-    const res = await fetch(downloadUrl);
+    const res = await fetch(downloadUrl, { signal: AbortSignal.timeout(BINARY_TIMEOUT_MS) });
     if (!res.ok) {
       throw new Error(`Gagal mengunduh file print job (HTTP ${res.status})`);
     }
-    return Buffer.from(await res.arrayBuffer());
+    const contentLen = Number(res.headers.get('content-length') || '0');
+    if (Number.isFinite(contentLen) && contentLen > MAX_DOWNLOAD_BYTES) {
+      throw new Error('Ukuran file print job melebihi batas 25 MB.');
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > MAX_DOWNLOAD_BYTES) {
+      throw new Error('Ukuran file print job melebihi batas 25 MB.');
+    }
+    return buf;
   }
 }
