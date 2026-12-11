@@ -10,7 +10,7 @@ use crate::http::handlers::{
     blog_ai, blog_public, finance_accounts, finance_obligations, finance_pos, finance_transactions, health,
     inventory_catalog, inventory_operations, me, notifications, portfolio_admin, portfolio_public, print_device_tokens,
     print_device_whatsapp, print_devices, print_job_approvals, print_job_files, print_job_finances, print_job_options,
-    print_job_rejections, print_job_reprints, print_jobs, print_pricing, profile, rbac_employees,
+    print_job_rejections, print_job_reprints, print_jobs, print_maintenance, print_pricing, profile, rbac_employees,
     rbac_employees_delete, rbac_employees_update, rbac_lists, rbac_roles, rbac_system_reset, realtime, site_public,
 };
 use crate::http::permissions::require_permission;
@@ -130,6 +130,12 @@ pub fn routes(route: &mut Router) {
             route
                 .post("/print/devices/{id}/whatsapp", print_device_whatsapp::store)
                 .middleware(require_permission("printer:update"));
+            route
+                .get("/print/devices/{id}/maintenance", print_maintenance::show)
+                .middleware(require_permission("printer:view"));
+            route
+                .post("/print/devices/{id}/maintenance", print_maintenance::store)
+                .middleware(require_permission("printer:maintain"));
             route
                 .get("/print/pricing", print_pricing::index)
                 .middleware(require_permission("printer:view"));
@@ -430,6 +436,7 @@ pub fn routes(route: &mut Router) {
             route.post("/jobs/ingest", agent_jobs::ingest);
             route.post("/jobs/claim-next", agent_queue::claim_next);
             route.post("/jobs/{id}/result", agent_jobs::result);
+            route.post("/maintenance/{id}/result", print_maintenance::result);
             route.get("/wa-outbox/pending", agent_queue::pending_outbox);
             route.post("/wa-outbox/{id}/ack", agent_queue::ack);
         });

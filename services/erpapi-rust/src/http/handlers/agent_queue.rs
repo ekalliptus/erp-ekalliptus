@@ -105,7 +105,12 @@ pub(super) async fn claim(device_id: Uuid) -> laravel::Result<(Option<PrintJob>,
 
 /// `POST /api/print-agent/jobs/claim-next`.
 pub async fn claim_next(Authenticated(device): Authenticated<PrintDevice>) -> laravel::Result<Json<Value>> {
-    let (job, download_url) = claim(device.id).await?;
+    // The bridge also asks for work directly; the same rule applies while maintenance runs.
+    let (job, download_url) = if super::print_maintenance::has_active_run(device.id).await? {
+        (None, None)
+    } else {
+        claim(device.id).await?
+    };
 
     Ok(Json(
         json!({ "job": job.as_ref().map(PrintJob::to_json), "download_url": download_url }),

@@ -34,6 +34,7 @@ import {
   XCircle,
 } from 'lucide-vue-next';
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
+import PrinterMaintenancePanel from '../components/PrinterMaintenancePanel.vue';
 import QrCodeCanvas from '../components/QrCodeCanvas.vue';
 import { ModulePageSkeleton } from '../components/Skeleton.ts';
 import SlideOver from '../components/SlideOver.vue';
@@ -52,7 +53,7 @@ import { formatDateTimeId, formatRupiah } from '../lib/format.ts';
 import { useCurrentMe } from '../lib/me.ts';
 import { useErpRealtime } from '../lib/realtime.ts';
 
-type ActiveTab = 'queue' | 'pricing' | 'devices';
+type ActiveTab = 'queue' | 'pricing' | 'devices' | 'maintenance';
 type StatusFilter = 'all' | 'pending_approval' | 'in_progress' | 'printed' | 'failed' | 'rejected';
 
 interface PricingDraft {
@@ -346,6 +347,7 @@ const canCreate = computed(() => hasPermission(me.value.permissions, 'printer', 
 const canUpdate = computed(() => hasPermission(me.value.permissions, 'printer', 'update'));
 const canDelete = computed(() => hasPermission(me.value.permissions, 'printer', 'delete'));
 const canApprove = computed(() => hasPermission(me.value.permissions, 'printer', 'approve'));
+const canMaintain = computed(() => hasPermission(me.value.permissions, 'printer', 'maintain'));
 const canPairWhatsapp = computed(() => canCreate.value || canUpdate.value);
 const canFinanceView = computed(() => hasPermission(me.value.permissions, 'finance', 'view'));
 const canFinancePost = computed(
@@ -478,6 +480,7 @@ const tabs = computed(() => [
   { id: 'queue' as const, label: `Antrean Cetak (${jobs.value.length})` },
   { id: 'pricing' as const, label: `Tarif Cetak (${pricingRules.value.length})` },
   { id: 'devices' as const, label: `Perangkat & Bridge (${devices.value.length})` },
+  { id: 'maintenance' as const, label: 'Perawatan' },
 ]);
 
 function invalidatePrinter() {
@@ -1660,6 +1663,14 @@ onUnmounted(() => {
         </tbody>
       </table>
     </div>
+
+    <!-- Maintenance Tab -->
+    <PrinterMaintenancePanel
+      v-else-if="tab === 'maintenance'"
+      :devices="devices"
+      :can-maintain="canMaintain"
+      @notice="setBanner"
+    />
 
     <!-- Devices Tab -->
     <div v-else class="space-y-4">

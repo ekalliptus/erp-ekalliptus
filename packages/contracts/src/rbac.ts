@@ -18,6 +18,8 @@ export const ERP_ACTIONS = [
   'delete',
   'approve',
   'export',
+  // Only the printer module has this action today; the permission matrix lists whatever the API returns.
+  'maintain',
 ] as const;
 
 export const ROLE_CODES = [

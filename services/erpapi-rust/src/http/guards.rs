@@ -18,6 +18,8 @@ use crate::models::{Employee, Role};
 /// The modules an owner can do everything in, whether or not `role_permissions` has rows for it.
 const OWNER_MODULES: [&str; 4] = ["portfolio", "blog", "ai", "printer"];
 const ACTIONS: [&str; 6] = ["view", "create", "update", "delete", "approve", "export"];
+/// Actions that only exist for one module, and so are not covered by the loop over `ACTIONS`.
+const MODULE_ACTIONS: [(&str, &str); 1] = [("printer", "maintain")];
 
 /// An employee signed in through Supabase Auth, with what the ERP lets their role do.
 #[derive(Clone, Debug)]
@@ -282,6 +284,11 @@ async fn permissions_of(role_id: Uuid, role_code: &str) -> laravel::Result<BTree
             OWNER_MODULES
                 .into_iter()
                 .flat_map(|module| ACTIONS.iter().map(move |action| format!("{module}:{action}"))),
+        );
+        permissions.extend(
+            MODULE_ACTIONS
+                .into_iter()
+                .map(|(module, action)| format!("{module}:{action}")),
         );
     }
 

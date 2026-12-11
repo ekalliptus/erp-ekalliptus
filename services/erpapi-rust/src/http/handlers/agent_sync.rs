@@ -3,7 +3,7 @@ use laravel::time::Timestamp;
 use laravel::{db, http::Request};
 use serde_json::{Map, Value, json};
 
-use super::{agent_queue, agent_storage};
+use super::{agent_queue, agent_storage, print_maintenance};
 use crate::actions::realtime::emit_erp_event;
 use crate::http::handlers::print_jobs::{parse_optional_bool, parse_required_string};
 use crate::models::PrintJob;
@@ -26,6 +26,8 @@ struct Heartbeat {
     include_job: bool,
     include_outbox: bool,
     wa_connected: bool,
+    /// The bridge just saw this printer awake, idle and able to run maintenance.
+    maintenance_ready: bool,
 }
 
 impl Heartbeat {
@@ -63,6 +65,7 @@ impl Heartbeat {
             include_job: parse_optional_bool(object, "include_job", field_errors).unwrap_or(true),
             include_outbox: parse_optional_bool(object, "include_outbox", field_errors).unwrap_or(true),
             wa_connected: parse_optional_bool(object, "wa_connected", field_errors).unwrap_or(false),
+            maintenance_ready: parse_optional_bool(object, "maintenance_ready", field_errors).unwrap_or(false),
         }
     }
 }
@@ -195,12 +198,18 @@ pub async fn sync(Authenticated(device): Authenticated<PrintDevice>, request: Re
     let now = laravel::now().timestamp();
     let updated = apply_heartbeat(&device, &heartbeat, now).await?;
 
-    let (job, download_url) =
-        if heartbeat.include_job && updated.printer_state != "offline" && updated.printer_state != "unreachable" {
-            agent_queue::claim(updated.id).await?
-        } else {
-            (None, None)
-        };
+    // Maintenance and printing share the printer: a run in progress keeps the next print job waiting.
+    let maintenance_busy = print_maintenance::has_active_run(updated.id).await?;
+    let maintenance = print_maintenance::claim_for_bridge(updated.id, heartbeat.maintenance_ready).await?;
+    let (job, download_url) = if heartbeat.include_job
+        && !maintenance_busy
+        && updated.printer_state != "offline"
+        && updated.printer_state != "unreachable"
+    {
+        agent_queue::claim(updated.id).await?
+    } else {
+        (None, None)
+    };
     let whatsapp_up = heartbeat.wa_connected || updated.openwa_status == "connected";
     let outbox = if heartbeat.include_outbox && whatsapp_up {
         agent_queue::pending(updated.id).await?
@@ -220,6 +229,8 @@ pub async fn sync(Authenticated(device): Authenticated<PrintDevice>, request: Re
 
     let has_active_work = job.is_some()
         || !outbox.is_empty()
+        || maintenance.is_some()
+        || maintenance_busy
         || updated.pending_command.is_some()
         || updated.openwa_status == "qr_required"
         || other_work;
@@ -230,6 +241,9 @@ pub async fn sync(Authenticated(device): Authenticated<PrintDevice>, request: Re
         "device": updated.to_client_json(false),
         "config": { "dry_run_mode": updated.dry_run_mode, "host": updated.host, "mdns_host": updated.mdns_host },
         "pending_command": pending_command_json(&updated),
+        "maintenance": maintenance
+            .as_ref()
+            .map(|(id, action)| json!({ "id": id, "action": action })),
         "job": job.as_ref().map(PrintJob::to_json),
         "download_url": download_url,
         "outbox_messages": outbox,

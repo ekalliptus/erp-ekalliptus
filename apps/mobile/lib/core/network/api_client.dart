@@ -715,6 +715,17 @@ class ApiClient {
     return _request<Map<String, dynamic>>('DELETE', '/api/print/devices/$id');
   }
 
+  Future<Map<String, dynamic>> fetchPrintDeviceMaintenance(String id) async {
+    return _request<Map<String, dynamic>>('GET', '/api/print/devices/$id/maintenance');
+  }
+
+  Future<Map<String, dynamic>> requestPrintDeviceMaintenance(
+    String id,
+    Map<String, dynamic> body,
+  ) async {
+    return _request<Map<String, dynamic>>('POST', '/api/print/devices/$id/maintenance', data: body);
+  }
+
   Future<Map<String, dynamic>> sendPrintDeviceWhatsappAction(
     String id,
     Map<String, dynamic> body,

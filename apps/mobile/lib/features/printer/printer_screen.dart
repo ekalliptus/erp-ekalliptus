@@ -9,11 +9,12 @@ import '../../core/utils/formatters.dart';
 import '../common/erp_widgets.dart';
 import '../common/shimmer_skeleton.dart';
 import 'printer_job_detail_sheet.dart';
+import 'printer_maintenance_tab.dart';
 import 'printer_models.dart';
 import 'printer_providers.dart';
 import 'qr_matrix_widget.dart';
 
-enum _PrinterTab { queue, pricing, devices }
+enum _PrinterTab { queue, pricing, devices, maintenance }
 
 class PrinterScreen extends ConsumerStatefulWidget {
   final ErpProfile profile;
@@ -314,6 +315,7 @@ class _PrinterScreenState extends ConsumerState<PrinterScreen> {
     final canCreate = widget.profile.hasPermission('printer', 'create');
     final canUpdate = widget.profile.hasPermission('printer', 'update');
     final canDelete = widget.profile.hasPermission('printer', 'delete');
+    final canMaintain = widget.profile.hasPermission('printer', 'maintain');
     final asyncBundle = ref.watch(printerDashboardProvider(canViewFinance));
     final bottomInset = MediaQuery.paddingOf(context).bottom;
 
@@ -406,6 +408,12 @@ class _PrinterScreenState extends ConsumerState<PrinterScreen> {
                   bundle: bundle,
                   canUpdate: canUpdate,
                 ),
+              if (_tab == _PrinterTab.maintenance)
+                PrinterMaintenanceTab(
+                  deviceNames: {for (final device in bundle.devices) device.id: device.deviceName},
+                  initialDeviceId: primaryDevice?.id ?? '',
+                  canMaintain: canMaintain,
+                ),
               if (_tab == _PrinterTab.devices)
                 ..._buildDevicesTab(
                   context,
@@ -446,6 +454,11 @@ class _PrinterScreenState extends ConsumerState<PrinterScreen> {
             label: 'Perangkat (${bundle.devices.length})',
             selected: _tab == _PrinterTab.devices,
             onTap: () => setState(() => _tab = _PrinterTab.devices),
+          ),
+          _TabPill(
+            label: 'Perawatan',
+            selected: _tab == _PrinterTab.maintenance,
+            onTap: () => setState(() => _tab = _PrinterTab.maintenance),
           ),
         ],
       ),

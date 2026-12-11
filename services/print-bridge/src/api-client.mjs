@@ -158,6 +158,14 @@ export class PrintBridgeApiClient {
     });
   }
 
+  submitMaintenanceResult(id, { status, message }) {
+    return this._requestJson(`/api/print-agent/maintenance/${encodeURIComponent(id)}/result`, {
+      method: 'POST',
+      redirect: 'error',
+      body: JSON.stringify({ status, message }),
+    });
+  }
+
   getPendingOutbox() {
     return this._requestJson('/api/print-agent/wa-outbox/pending', {
       method: 'GET',

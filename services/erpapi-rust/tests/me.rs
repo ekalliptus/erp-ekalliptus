@@ -137,6 +137,7 @@ async fn an_owner_sees_their_employee_record_and_every_owner_permission(app: App
                 "printer:create",
                 "printer:delete",
                 "printer:export",
+                "printer:maintain",
                 "printer:update",
                 "printer:view",
             ],

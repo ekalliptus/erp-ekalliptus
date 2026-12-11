@@ -64,6 +64,7 @@ async fn roles_and_permissions_require_rbac_view_and_list_in_order(app: Applicat
             { "id": ROLE_HR, "code": "hr", "name": "HR", "permissions": [] },
             { "id": ROLE_OWNER, "code": "owner", "permissions": [
                 { "id": "00000000-0000-4000-8000-00000000cc03", "module": "finance", "action": "view" },
+                { "id": "00000000-0000-4000-8000-00000000cc09", "module": "printer", "action": "maintain" },
                 { "id": ROLE_UPDATE, "module": "rbac", "action": "update" },
                 { "id": VIEW, "module": "rbac", "action": "view" }
             ]},
@@ -72,9 +73,14 @@ async fn roles_and_permissions_require_rbac_view_and_list_in_order(app: Applicat
                 { "id": VIEW }
             ]}
         ]}));
-    app.get("/api/rbac/permissions").token(&token).await.assert_ok().assert_json(json!({ "permissions": [
-        { "module": "finance", "action": "view" }, { "module": "rbac", "action": "update" }, { "module": "rbac", "action": "view" }
-    ]}));
+    app.get("/api/rbac/permissions")
+        .token(&token)
+        .await
+        .assert_ok()
+        .assert_json(json!({ "permissions": [
+            { "module": "finance", "action": "view" }, { "module": "printer", "action": "maintain" },
+            { "module": "rbac", "action": "update" }, { "module": "rbac", "action": "view" }
+        ]}));
 
     db::query!("DELETE FROM role_permissions WHERE permission_id = {VIEW}::uuid")
         .delete()

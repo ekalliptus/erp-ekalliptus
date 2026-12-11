@@ -41,6 +41,7 @@ pub mod print_job_options;
 pub mod print_job_rejections;
 pub mod print_job_reprints;
 pub mod print_jobs;
+pub mod print_maintenance;
 pub mod print_pricing;
 pub mod profile;
 pub mod profile_workspace;

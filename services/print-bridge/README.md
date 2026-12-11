@@ -31,3 +31,41 @@ Layanan daemon lokal di laptop/PC toko yang terhubung satu jaringan Wi-Fi dengan
 - Jika Chrome headless tidak memunculkan QR atau gagal menautkan perangkat, atur `OPENWA_HEADLESS=false` di `services/print-bridge/.env` untuk memindai QR langsung di jendela Chrome.
 - Sebagai alternatif tanpa scan QR, isi `OPENWA_LINK_PHONE=628xxxxxxxxxx` (format angka saja tanpa `+`) untuk menautkan via kode 8 digit.
 - Jika sesi lama rusak, hentikan bridge lalu hapus folder `.openwa-session/` (biarkan `.env` tetap ada) sebelum menjalankan ulang `npm start`.
+
+## Perawatan Printer (Bersihkan Nozzle, dll.)
+
+Tab **Perawatan** di Web ERP dan aplikasi Android mengirim perintah ke bridge, dan bridge
+menjalankannya lewat antarmuka web resmi printer (`/cdm/report/v1/print`), sama seperti
+toolbox HP. Tersedia: bersihkan nozzle tingkat 1-3, halaman verifikasi, halaman uji kualitas
+cetak, penyelarasan kepala cetak, laporan status, bersihkan roda kertas, dan bersihkan noda.
+
+### Cara mengaktifkan
+
+1. Printer memakai sertifikat yang ditandatangani sendiri. Bridge hanya mau menghubungi
+   printer bila sidik jari sertifikatnya sudah disematkan, supaya perintah tidak bisa diarahkan
+   ke perangkat lain. Ambil sidik jarinya dari komputer bridge (ganti IP bila perlu):
+
+   ```powershell
+   node -e "const tls=require('node:tls'),c=require('node:crypto');const s=tls.connect({host:'192.168.0.7',port:443,rejectUnauthorized:false,servername:''},()=>{console.log(c.createHash('sha256').update(s.getPeerCertificate(true).raw).digest('hex'));s.end()});setTimeout(()=>process.exit(0),6000)"
+   ```
+
+2. Salin hasilnya ke `.env` bridge lalu jalankan ulang bridge:
+
+   ```
+   PRINTER_MAINTENANCE_CERT_SHA256=<sidik jari dari langkah 1>
+   ```
+
+3. Pastikan printer dan bridge berada di jaringan yang sama, lalu buka
+   **Smart Printer > Perawatan**. Daftar tindakan hanya muncul bila printer siaga dan
+   bridge sudah menyematkan sidik jari.
+
+### Yang perlu diketahui
+
+- Hanya Owner (dan peran yang diberi izin `printer:maintain`) yang bisa menjalankan perawatan.
+- Mode dry-run tidak menjalankan perawatan.
+- Penyelarasan kepala cetak mencetak satu halaman; halaman itu masih harus dipindai di
+  printer untuk menyelesaikannya, jadi statusnya "Menunggu pindai".
+- Bila bridge berhenti menjawab di tengah perawatan, statusnya "Tidak diketahui". Perintah
+  tidak pernah diulang otomatis, karena bisa memakai tinta dua kali.
+- Sertifikat printer berlaku sampai **11 November 2034**. Bila printer diganti atau
+  sertifikatnya diperbarui, sidik jari di `.env` harus diganti juga.

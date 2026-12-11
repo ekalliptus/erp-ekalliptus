@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../../core/network/api_client.dart';
 import 'printer_models.dart';
+import 'printer_maintenance.dart';
 
 int parsePageRangeCount(String? pageRange, int detectedPageCount) {
   final maxPages = detectedPageCount < 1 ? 1 : detectedPageCount;
@@ -356,6 +357,19 @@ class PrinterRepository {
       if (phone != null && phone.trim().isNotEmpty) 'phone': phone.trim(),
     });
     return PrintDevice.fromJson(Map<String, dynamic>.from(res['device'] as Map));
+  }
+
+  Future<PrintMaintenanceOverview> fetchMaintenance(String deviceId) async {
+    final res = await _api.fetchPrintDeviceMaintenance(deviceId);
+    return PrintMaintenanceOverview.fromJson(res);
+  }
+
+  Future<PrintMaintenanceRun> requestMaintenance(String deviceId, String action, String requestId) async {
+    final res = await _api.requestPrintDeviceMaintenance(deviceId, {
+      'action': action,
+      'request_id': requestId,
+    });
+    return PrintMaintenanceRun.fromJson(Map<String, dynamic>.from(res['run'] as Map));
   }
 
   Future<PrintJob> updateOptions(String id, Map<String, dynamic> body) async {

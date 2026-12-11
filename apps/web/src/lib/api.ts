@@ -1190,8 +1190,38 @@ export interface PrintDeviceRow {
   pending_command?: string | null;
   pending_command_at?: string | null;
   last_command_result?: string | null;
+  capabilities?: { maintenance_actions?: PrintMaintenanceAction[] } & Record<string, unknown>;
   created_at: string;
   updated_at: string;
+}
+
+export type PrintMaintenanceAction =
+  | 'clean_1'
+  | 'clean_2'
+  | 'clean_3'
+  | 'verify_page'
+  | 'quality_report'
+  | 'align'
+  | 'status_report'
+  | 'paper_feed_clean'
+  | 'smear_clean';
+
+export interface PrintMaintenanceRun {
+  id: string;
+  action: PrintMaintenanceAction;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'needs_scan' | 'unknown';
+  requested_by_name: string | null;
+  requested_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  message: string | null;
+}
+
+export interface PrintMaintenanceOverview {
+  actions: PrintMaintenanceAction[];
+  available: boolean;
+  busy: boolean;
+  history: PrintMaintenanceRun[];
 }
 
 export interface PrintPricingRuleRow {
@@ -1881,6 +1911,13 @@ export const erpApi = {
           body: JSON.stringify(body),
         },
       ),
+    maintenance: (id: string) =>
+      apiFetch<PrintMaintenanceOverview>(`/api/print/devices/${id}/maintenance`),
+    requestMaintenance: (id: string, body: { action: PrintMaintenanceAction; request_id: string }) =>
+      apiFetch<{ run: PrintMaintenanceRun }>(`/api/print/devices/${id}/maintenance`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
     pricing: () => apiFetch<{ pricing_rules: PrintPricingRuleRow[] }>('/api/print/pricing'),
     upsertPricing: (body: {
       paper_size: PrintPricingRuleRow['paper_size'];

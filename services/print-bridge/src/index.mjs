@@ -10,9 +10,14 @@ import { startOpenWaWorker } from './openwa-worker.mjs';
 import { resolvePrinter } from './printer/discover.mjs';
 import { printJob, validateJob } from './printer/ipp.mjs';
 import { getMediaSpec } from './printer/pwg-raster.mjs';
+import {
+  createMaintenanceClient,
+  describeMaintenance,
+  pinnedFingerprintFromEnv,
+  pinnedTransport,
+  runMaintenanceCommand,
+} from './printer/maintenance.mjs';
 import { buildTestPageHtml, renderInputToPwg } from './printer/render.mjs';
-
-loadBridgeEnv();
 
 function parseEnvMs(rawValue, fallbackMs, minMs) {
   const n = Number.parseInt(String(rawValue ?? ''), 10);
@@ -267,6 +272,7 @@ async function executeJobPrint(
 }
 
 async function main() {
+  loadBridgeEnv();
   const args = process.argv.slice(2);
   const cliDryRun = args.includes('--dry-run');
   const envDryRun = String(process.env.PRINT_DRY_RUN || 'false').toLowerCase() === 'true';
@@ -560,6 +566,15 @@ async function main() {
     }
   }
 
+  // Maintenance talks to the printer's own web interface, and only with a pinned certificate.
+  const maintenanceFingerprint = pinnedFingerprintFromEnv();
+  const maintenanceClient = () =>
+    createMaintenanceClient({
+      host: effectiveHost,
+      fingerprint: maintenanceFingerprint,
+      transport: pinnedTransport({ host: effectiveHost, fingerprint: maintenanceFingerprint }),
+    });
+
   async function runUnifiedSync() {
     if (shuttingDown) return { ok: false, activeWork: false };
     if (syncInFlight) {
@@ -595,6 +610,19 @@ async function main() {
         include_outbox: openwaStatus === 'connected',
         wa_connected: openwaStatus === 'connected',
       };
+      if (probe.online && p?.ip && !isDryRunActive()) {
+        const maintenance = await describeMaintenance({
+          client: maintenanceClient(),
+          dryRun: false,
+          stateText: p.stateText,
+        });
+        Object.assign(syncPayload, {
+          maintenance_ready: maintenance.maintenance_ready,
+          capabilities: { maintenance_actions: maintenance.maintenance_actions },
+        });
+      } else {
+        syncPayload.maintenance_ready = false;
+      }
       if (probe.online && p?.ip) {
         syncPayload.printer_host = p.ip;
       }
@@ -630,6 +658,17 @@ async function main() {
         console.log(
           `[sync] Terhubung ke ERP API (device online, printer=${probe.online ? p.stateText : 'offline'}, dryRun=${isDryRunActive()}, doorbell=${signalState.url ? 'armed' : 'fallback'}).`,
         );
+      }
+
+      if (syncRes?.maintenance?.id && syncRes.maintenance.action) {
+        extendBurst('maintenance');
+        activeWork = true;
+        isPrinting = true;
+        try {
+          await runMaintenanceCommand({ api: apiClient, client: maintenanceClient() }, syncRes.maintenance);
+        } finally {
+          isPrinting = false;
+        }
       }
 
       if (syncRes?.pending_command) {

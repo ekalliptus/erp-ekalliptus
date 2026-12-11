@@ -5,7 +5,7 @@ use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 
 /// The tables production had in `public` when the test schema was generated.
-const PRODUCTION_TABLES: [&str; 33] = [
+const PRODUCTION_TABLES: [&str; 34] = [
     "ai_feature_configs",
     "ai_usage_logs",
     "app_releases",
@@ -31,6 +31,7 @@ const PRODUCTION_TABLES: [&str; 33] = [
     "pos_sales",
     "print_devices",
     "print_jobs",
+    "print_maintenance_runs",
     "print_pricing_rules",
     "print_wa_outbox",
     "purchase_orders",

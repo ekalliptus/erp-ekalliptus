@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/providers/app_providers.dart';
 import 'printer_models.dart';
+import 'printer_maintenance.dart';
 import 'printer_repository.dart';
 
 final printerRepositoryProvider = Provider<PrinterRepository>((ref) {
@@ -23,6 +24,13 @@ final printerDashboardProvider =
     query: query,
     includeFinanceAccounts: canViewFinance,
   );
+});
+
+/// The maintenance state of one printer, refreshed while a command is in progress.
+final printerMaintenanceProvider =
+    FutureProvider.autoDispose.family<PrintMaintenanceOverview, String>((ref, deviceId) async {
+  final repo = ref.watch(printerRepositoryProvider);
+  return repo.fetchMaintenance(deviceId);
 });
 
 final pendingPrintApprovalCountProvider = FutureProvider.autoDispose<int>((ref) async {

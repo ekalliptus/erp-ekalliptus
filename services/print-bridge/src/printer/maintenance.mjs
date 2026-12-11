@@ -1,0 +1,271 @@
+/**
+ * Printer maintenance over the printer's own web interface (EWS).
+ *
+ * The HP Smart Tank 580-590 series publishes a list of reports it can print, and runs one when asked
+ * with `PATCH /cdm/report/v1/print`. Cleaning and alignment are among those reports, so the bridge can
+ * start them the same way HP's own toolbox does.
+ *
+ * The printer signs its certificate itself, so the bridge only talks to it after checking that the
+ * certificate is the one the operator pinned (`PRINTER_MAINTENANCE_CERT_SHA256`). Without the pin nothing
+ * is sent, not even a read-only request.
+ */
+
+import { createHash } from 'node:crypto';
+import https from 'node:https';
+
+/** ERP action -> the `reportId` the printer publishes for it, in the order the apps list them. */
+export const MAINTENANCE_REPORTS = Object.freeze({
+  clean_1: 'cleaningPage',
+  clean_2: 'cleaningPageLevel2',
+  clean_3: 'cleaningPageLevel3',
+  verify_page: 'cleaningVerificationPage',
+  quality_report: 'printQualityTestReport',
+  align: 'alignmentPage',
+  status_report: 'configurationReport',
+  paper_feed_clean: 'paperFeedCleaningPage',
+  smear_clean: 'ribSmearCleaningPage',
+});
+
+const REPORTS_PATH = '/cdm/report/v1/reports';
+const PRINT_PATH = '/cdm/report/v1/print';
+const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_RESPONSE_BYTES = 256 * 1024;
+/** How long a started action may run before the bridge gives up waiting for the printer. */
+const DEFAULT_MAX_POLLS = 180;
+const DEFAULT_POLL_INTERVAL_MS = 5_000;
+const DEFAULT_POLL_TIMEOUT_MS = 15_000;
+
+/** The fingerprint to compare a certificate against: lowercase hex, with separators removed. */
+export function normalizeFingerprint(value) {
+  const hex = String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^0-9a-f]/g, '');
+  return /^[0-9a-f]{64}$/.test(hex) ? hex : '';
+}
+
+/** The SHA-256 fingerprint of a certificate, computed over its DER bytes. */
+export function fingerprintOf(certificate) {
+  const der = Buffer.isBuffer(certificate)
+    ? certificate
+    : Buffer.from(String(certificate).replace(/-----(BEGIN|END) CERTIFICATE-----|\s+/g, ''), 'base64');
+  return createHash('sha256').update(der).digest('hex');
+}
+
+/**
+ * Talks to one printer. `transport` is swapped out in tests; in production it is an HTTPS request that
+ * refuses to connect unless the printer's certificate matches the pinned fingerprint.
+ */
+export function createMaintenanceClient({
+  host,
+  fingerprint,
+  transport,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+  maxPolls = DEFAULT_MAX_POLLS,
+  requestTimeoutMs = DEFAULT_POLL_TIMEOUT_MS,
+} = {}) {
+  const pinned = normalizeFingerprint(fingerprint);
+  const base = `https://${host}`;
+
+  async function request(path, method = 'GET', body = null) {
+    if (!pinned) {
+      throw new Error(
+        'Sidik jari sertifikat printer belum diatur (PRINTER_MAINTENANCE_CERT_SHA256), jadi bridge tidak mengirim perawatan.'
+      );
+    }
+    return transport(path, method, body);
+  }
+
+  async function readJson(path) {
+    const [status, payload] = await request(path);
+    if (status !== 200) {
+      throw new Error(`Printer menjawab HTTP ${status} saat bridge membaca ${path}.`);
+    }
+    return payload;
+  }
+
+  return {
+    /** The actions this printer advertises, in the order the apps list them. */
+    async supportedActions() {
+      if (!pinned) return [];
+      let listed;
+      try {
+        listed = await readJson(REPORTS_PATH);
+      } catch {
+        return [];
+      }
+      const advertised = new Set(
+        (Array.isArray(listed?.reports) ? listed.reports : [])
+          .map((report) => report?.reportId)
+          .filter((reportId) => typeof reportId === 'string')
+      );
+      return Object.keys(MAINTENANCE_REPORTS).filter((action) => advertised.has(MAINTENANCE_REPORTS[action]));
+    },
+
+    /**
+     * Runs one action and waits for the printer to report how it went. The command is sent exactly once:
+     * if the printer stops answering, the outcome is `unknown` rather than a retry.
+     */
+    async run(action) {
+      const reportId = MAINTENANCE_REPORTS[action];
+      if (!reportId) throw new Error(`Perawatan tidak dikenal: ${action}`);
+
+      const listed = await readJson(REPORTS_PATH);
+      const report = (Array.isArray(listed?.reports) ? listed.reports : []).find(
+        (item) => item?.reportId === reportId
+      );
+      if (!report) throw new Error(`Printer ini tidak mendukung perawatan ${action}.`);
+
+      const before = await readJson(PRINT_PATH);
+      if (before?.state && before.state !== 'idle') {
+        throw new Error(`Printer sedang sibuk (${before.state}). Tunggu sampai selesai lalu coba lagi.`);
+      }
+
+      const [status] = await request(PRINT_PATH, 'PATCH', {
+        state: 'processing',
+        reportId,
+        version: String(report.version ?? '1.0.0'),
+      });
+      if (status !== 204 && status !== 200) {
+        throw new Error(`Printer menolak perawatan ${action} (HTTP ${status}).`);
+      }
+
+      for (let poll = 0; poll < maxPolls; poll += 1) {
+        if (pollIntervalMs > 0 && poll > 0) {
+          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+        }
+        let state;
+        try {
+          state = await readJson(PRINT_PATH);
+        } catch {
+          continue;
+        }
+        if (state?.reportId && state.reportId !== reportId) continue;
+        if (state?.state === 'processing') continue;
+        if (state?.state === 'idle') {
+          // The printer names the report the result belongs to, so a result is this action's when it
+          // says so. Without a reported result there is no way to tell what happened.
+          if (state?.reportId === reportId && state.lastResult === 'success') {
+            return { status: action === 'align' ? 'needs_scan' : 'succeeded' };
+          }
+          if (state?.reportId === reportId && state.lastResult && state.lastResult !== 'success') {
+            return { status: 'failed', message: `Printer melaporkan hasil: ${state.lastResult}.` };
+          }
+          return { status: 'unknown' };
+        }
+      }
+      return { status: 'unknown' };
+    },
+  };
+}
+
+/** The real transport: a pinned HTTPS request with a fixed path, no redirects, and a bounded response. */
+export function pinnedTransport({ host, fingerprint, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  const pinned = normalizeFingerprint(fingerprint);
+  if (!pinned) {
+    return async () => {
+      throw new Error('Sidik jari sertifikat printer belum diatur, jadi bridge tidak menghubungi printer.');
+    };
+  }
+
+  return (path, method = 'GET', body = null) =>
+    new Promise((resolve, reject) => {
+      const payload = body === null ? null : JSON.stringify(body);
+      const headers = { accept: 'application/json' };
+      if (payload) {
+        headers['content-type'] = 'application/json';
+        headers['content-length'] = Buffer.byteLength(payload);
+      }
+
+      const req = https.request(
+        {
+          host,
+          port: 443,
+          method,
+          path,
+          headers,
+          timeout: timeoutMs,
+          agent: false,
+          // Check the certificate before anything is sent. There is no way to turn this off.
+          checkServerIdentity: (servername, cert) => {
+            void servername;
+            const actual = fingerprintOf(cert.raw);
+            if (actual !== pinned) {
+              return new Error(`Sertifikat printer tidak cocok dengan sidik jari yang disematkan.`);
+            }
+            return undefined;
+          },
+          servername: '',
+        },
+        (res) => {
+          const chunks = [];
+          let size = 0;
+          res.on('data', (chunk) => {
+            size += chunk.length;
+            if (size > MAX_RESPONSE_BYTES) {
+              req.destroy(new Error('Respons printer terlalu besar.'));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            let parsed = null;
+            if (text) {
+              try {
+                parsed = JSON.parse(text);
+              } catch {
+                parsed = null;
+              }
+            }
+            if (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 307 || res.statusCode === 308) {
+              reject(new Error('Printer mencoba mengalihkan permintaan perawatan; bridge tidak mengikutinya.'));
+              return;
+            }
+            resolve([res.statusCode, parsed]);
+          });
+          res.on('error', reject);
+        }
+      );
+      req.on('timeout', () => req.destroy(new Error('Printer tidak menjawab tepat waktu.')));
+      req.on('error', reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+}
+
+/**
+ * What the bridge tells the ERP about maintenance on this sync. A printer is ready only when the bridge
+ * just saw it idle, the bridge is not in dry-run mode, and the printer published the actions it supports.
+ */
+export async function describeMaintenance({ client, dryRun, stateText }) {
+  if (dryRun || stateText !== 'idle') {
+    return { maintenance_ready: false, maintenance_actions: [] };
+  }
+  try {
+    const maintenance_actions = await client.supportedActions();
+    return { maintenance_ready: maintenance_actions.length > 0, maintenance_actions };
+  } catch {
+    return { maintenance_ready: false, maintenance_actions: [] };
+  }
+}
+
+/**
+ * Runs one command the ERP handed over and reports the outcome back. The command is never retried: if
+ * the printer does not confirm it, the ERP is told the outcome is unknown.
+ */
+export async function runMaintenanceCommand({ api, client }, command) {
+  let result;
+  try {
+    result = await client.run(command.action);
+  } catch (err) {
+    result = { status: 'failed', message: err instanceof Error ? err.message : 'Bridge gagal menjalankan perawatan.' };
+  }
+  await api.submitMaintenanceResult(command.id, result);
+  return true;
+}
+
+/** Reads the pin from the environment, accepting the usual colon-separated form. */
+export function pinnedFingerprintFromEnv(env = process.env) {
+  return normalizeFingerprint(env.PRINTER_MAINTENANCE_CERT_SHA256);
+}
