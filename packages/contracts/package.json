@@ -6,7 +6,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./rbac": "./src/rbac.ts",
-    "./schemas": "./src/schemas.ts"
+    "./schemas": "./src/schemas.ts",
+    "./pos": "./src/pos.ts"
   },
   "dependencies": {
     "zod": "^3.24.2"

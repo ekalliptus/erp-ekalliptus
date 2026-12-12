@@ -3,36 +3,21 @@ import { hasPermission } from '@ekalliptus/contracts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import {
   AlertTriangle,
-  Banknote,
-  Barcode,
-  Camera,
-  CheckCircle2,
   Download,
-  Minus,
-  Plus,
   Printer,
-  QrCode,
   Receipt,
-  Search,
-  ShoppingCart,
-  Smartphone,
   Store,
-  Trash2,
   TrendingUp,
   Undo2,
-  Wallet,
-  X,
 } from 'lucide-vue-next';
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import SlideOver from '../components/SlideOver.vue';
-import { EmptyState, ErrorState } from '../components/StateViews.ts';
+import PosRegister from '../components/PosRegister.vue';
+import { EmptyState } from '../components/StateViews.ts';
 import { StatusBadge } from '../components/statusBadge.ts';
 import {
   erpApi,
-  type FinanceAccount,
   type MeResponse,
-  type PosCatalogProduct,
-  type PosDiscountType,
   type PosPaymentMethod,
   type PosSaleRow,
 } from '../lib/api.ts';
@@ -41,29 +26,6 @@ import { useCurrentMe } from '../lib/me.ts';
 import { useErpRealtime } from '../lib/realtime.ts';
 
 type PosTab = 'pos' | 'reports';
-
-interface CartItem {
-  key: string;
-  inventory_item_id: string | null;
-  sku: string | null;
-  item_name: string;
-  unit: string;
-  unit_price: number;
-  qty: number;
-  max_stock: number | null;
-}
-
-const PAYMENT_OPTIONS: Array<{
-  id: PosPaymentMethod;
-  label: string;
-  preferredTypes: FinanceAccount['type'][];
-  icon: typeof Banknote;
-}> = [
-  { id: 'cash', label: 'Tunai', preferredTypes: ['cash'], icon: Banknote },
-  { id: 'qris', label: 'QRIS', preferredTypes: ['qris', 'ewallet', 'bank'], icon: QrCode },
-  { id: 'transfer', label: 'Transfer', preferredTypes: ['bank'], icon: Wallet },
-  { id: 'ewallet', label: 'E-Wallet', preferredTypes: ['ewallet', 'qris'], icon: Smartphone },
-];
 
 function paymentMethodLabel(method: PosPaymentMethod): string {
   switch (method) {
@@ -78,21 +40,6 @@ function paymentMethodLabel(method: PosPaymentMethod): string {
   }
 }
 
-function defaultAccountForMethod(
-  accounts: FinanceAccount[],
-  method: PosPaymentMethod,
-): string {
-  if (accounts.length === 0) return '';
-  const spec = PAYMENT_OPTIONS.find((o) => o.id === method);
-  if (spec) {
-    for (const accType of spec.preferredTypes) {
-      const hit = accounts.find((a) => a.is_active && a.type === accType);
-      if (hit) return hit.id;
-    }
-  }
-  return accounts.find((a) => a.is_active)?.id ?? accounts[0]!.id;
-}
-
 const props = defineProps<{
   me?: MeResponse;
 }>();
@@ -105,6 +52,7 @@ const canView = computed(() => hasPermission(me.value.permissions, 'finance', 'v
 const canCreate = computed(() => hasPermission(me.value.permissions, 'finance', 'create'));
 const canApprove = computed(() => hasPermission(me.value.permissions, 'finance', 'approve'));
 
+const posRegister = ref<InstanceType<typeof PosRegister> | null>(null);
 const scannerTitleId = useId();
 const receiptTitleId = useId();
 
@@ -113,7 +61,6 @@ const feedback = ref<{ kind: 'success' | 'error'; text: string } | null>(null);
 
 // Catalog & POS checkout state
 const selectedWarehouseId = ref('');
-const searchQuery = ref('');
 const scannerOpen = ref(false);
 const manualDrawerOpen = ref(false);
 const manualName = ref('');
@@ -121,17 +68,6 @@ const manualPrice = ref('');
 const manualUnit = ref('pcs');
 const manualQty = ref('1');
 
-const cart = ref<CartItem[]>([]);
-const customerName = ref('');
-const saleNote = ref('');
-const discountType = ref<PosDiscountType>('none');
-const discountInput = ref('');
-const taxPercent = ref(0);
-const paymentMethod = ref<PosPaymentMethod>('cash');
-const accountId = ref('');
-const cashPaidInput = ref('');
-
-// Receipt & Void modals
 const activeReceipt = ref<PosSaleRow | null>(null);
 const pdfLoading = ref(false);
 const statusFilter = ref('');
@@ -184,16 +120,6 @@ const activeWarehouseId = computed(
 );
 const accounts = computed(() => catalogQuery.data.value?.accounts ?? []);
 const products = computed(() => catalogQuery.data.value?.products ?? []);
-
-watch(
-  [accounts, accountId, paymentMethod],
-  ([accs, accId, method]) => {
-    if (accs.length > 0 && !accId) {
-      accountId.value = defaultAccountForMethod(accs, method);
-    }
-  },
-  { immediate: true },
-);
 
 function stopScannerStream() {
   if (streamRef) {
@@ -276,7 +202,9 @@ watch(
               const hits = await detector.detect(videoRef.value);
               const val = hits[0]?.rawValue?.trim();
               if (val) {
-                handleBarcodeOrSearchSubmit(val);
+                if (!posRegister.value?.addByCode(val)) {
+                  feedback.value = { kind: 'error', text: `Produk dengan barcode "${val}" tidak ditemukan.` };
+                }
                 scannerOpen.value = false;
                 return;
               }
@@ -359,6 +287,14 @@ watch(
 let printFallbackTimer: number | null = null;
 let afterPrintCleanup: (() => void) | null = null;
 
+function onPosPaid(sale: PosSaleRow, alerts: Array<{ name: string; qty: number }>) {
+  invalidatePos();
+  activeReceipt.value = sale;
+  for (const alert of alerts) {
+    feedback.value = { kind: 'error', text: `Stok ${alert.name} tersisa ${alert.qty}.` };
+  }
+}
+
 function handlePrintReceipt() {
   document.body.classList.add('ep-printing-receipt');
   const cleanup = () => {
@@ -381,6 +317,18 @@ onUnmounted(() => {
   afterPrintCleanup?.();
 });
 
+async function handleDownloadReceiptPdf(saleId: string) {
+  pdfLoading.value = true;
+  try {
+    const res = await erpApi.finance.posReceiptPdf(saleId);
+    window.open(res.download_url, '_blank', 'noopener,noreferrer');
+  } catch (err) {
+    feedback.value = { kind: 'error', text: (err as Error).message };
+  } finally {
+    pdfLoading.value = false;
+  }
+}
+
 async function invalidatePos() {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ['finance'] }),
@@ -388,32 +336,6 @@ async function invalidatePos() {
     queryClient.invalidateQueries({ queryKey: ['me'] }),
   ]);
 }
-
-const createSaleMut = useMutation({
-  mutationFn: erpApi.finance.createPosSale,
-  onSuccess: async (res) => {
-    await invalidatePos();
-    cart.value = [];
-    customerName.value = '';
-    saleNote.value = '';
-    discountType.value = 'none';
-    discountInput.value = '';
-    taxPercent.value = 0;
-    cashPaidInput.value = '';
-    activeReceipt.value = res.sale;
-    const alertInfo =
-      res.low_stock_alerts.length > 0
-        ? ` Peringatan stok menipis: ${res.low_stock_alerts.map((a) => `${a.name} (${a.qty})`).join(', ')}.`
-        : '';
-    feedback.value = {
-      kind: 'success',
-      text: `Transaksi ${res.sale.sale_number} berhasil dicatat.${alertInfo}`,
-    };
-  },
-  onError: (err) => {
-    feedback.value = { kind: 'error', text: (err as Error).message };
-  },
-});
 
 const voidSaleMut = useMutation({
   mutationFn: ({ id, reason }: { id: string; reason: string }) =>
@@ -432,109 +354,27 @@ const voidSaleMut = useMutation({
   },
 });
 
-function productStock(product: PosCatalogProduct): number {
-  if (!activeWarehouseId.value) return product.total_stock;
-  return product.stocks_by_warehouse[activeWarehouseId.value] ?? 0;
-}
-
-function addCatalogProduct(product: PosCatalogProduct) {
-  const avail = productStock(product);
-  if (avail <= 0) {
-    feedback.value = { kind: 'error', text: `Stok ${product.name} di gudang terpilih habis.` };
-    return;
-  }
-  const unitPrice = Number(product.sell_price);
-  if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
-    feedback.value = {
-      kind: 'error',
-      text: `Harga jual ${product.name} belum diatur (> Rp 0) di Inventaris.`,
-    };
-    return;
-  }
-
-  const prev = cart.value;
-  const idx = prev.findIndex((c) => c.inventory_item_id === product.id);
-  if (idx >= 0) {
-    const current = prev[idx]!;
-    if (current.qty + 1 > avail) {
-      feedback.value = {
-        kind: 'error',
-        text: `Stok ${product.name} di gudang tersisa ${avail} ${product.unit}.`,
-      };
-      return;
-    }
-    cart.value = prev.map((c, i) => (i === idx ? { ...c, qty: c.qty + 1, max_stock: avail } : c));
-    return;
-  }
-  cart.value = [
-    ...prev,
-    {
-      key: `inv-${product.id}`,
-      inventory_item_id: product.id,
-      sku: product.sku,
-      item_name: product.name,
-      unit: product.unit,
-      unit_price: unitPrice,
-      qty: 1,
-      max_stock: avail,
-    },
-  ];
-}
-
-function handleBarcodeOrSearchSubmit(rawCode: string) {
-  const q = rawCode.trim().toLowerCase();
-  if (!q) return;
-  const exactMatch = products.value.find(
-    (p) => (p.barcode && p.barcode.toLowerCase() === q) || p.sku.toLowerCase() === q,
-  );
-  if (exactMatch) {
-    addCatalogProduct(exactMatch);
-    searchQuery.value = '';
-    return;
-  }
-  const partialMatches = products.value.filter(
-    (p) =>
-      p.name.toLowerCase().includes(q) ||
-      p.sku.toLowerCase().includes(q) ||
-      (p.barcode && p.barcode.toLowerCase().includes(q)),
-  );
-  if (partialMatches.length === 1) {
-    addCatalogProduct(partialMatches[0]!);
-    searchQuery.value = '';
-  } else if (partialMatches.length === 0) {
-    feedback.value = {
-      kind: 'error',
-      text: `Produk dengan kode/nama "${rawCode}" tidak ditemukan.`,
-    };
-  }
-}
-
 function handleManualBarcodeSubmit() {
-  if (!manualCode.value.trim()) return;
-  handleBarcodeOrSearchSubmit(manualCode.value.trim());
+  const code = manualCode.value.trim();
+  if (code && !posRegister.value?.addByCode(code)) {
+    feedback.value = { kind: 'error', text: `Produk dengan kode "${code}" tidak ditemukan.` };
+  }
+  manualCode.value = '';
   scannerOpen.value = false;
 }
 
 function handleAddManualItem() {
   const price = Math.round(Number(manualPrice.value));
-  const qty = Math.max(1, Math.round(Number(manualQty.value) || 1));
   if (!manualName.value.trim() || !Number.isFinite(price) || price <= 0) {
     feedback.value = { kind: 'error', text: 'Nama item dan harga jual (> 0) wajib diisi.' };
     return;
   }
-  cart.value = [
-    ...cart.value,
-    {
-      key: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      inventory_item_id: null,
-      sku: null,
-      item_name: manualName.value.trim(),
-      unit: manualUnit.value.trim() || 'pcs',
-      unit_price: price,
-      qty,
-      max_stock: null,
-    },
-  ];
+  posRegister.value?.addManualItem({
+    name: manualName.value.trim(),
+    price,
+    qty: Number(manualQty.value) || 1,
+    unit: manualUnit.value.trim() || 'pcs',
+  });
   manualName.value = '';
   manualPrice.value = '';
   manualUnit.value = 'pcs';
@@ -542,115 +382,8 @@ function handleAddManualItem() {
   manualDrawerOpen.value = false;
 }
 
-function updateCartQty(key: string, nextQty: number) {
-  cart.value = cart.value.flatMap((c) => {
-    if (c.key !== key) return [c];
-    if (nextQty <= 0) return [];
-    if (c.max_stock !== null && nextQty > c.max_stock) {
-      feedback.value = {
-        kind: 'error',
-        text: `Qty ${c.item_name} melebihi stok gudang (${c.max_stock} ${c.unit}).`,
-      };
-      return [c];
-    }
-    return [{ ...c, qty: nextQty }];
-  });
-}
-
 function handleWarehouseChange(e: Event) {
   selectedWarehouseId.value = (e.target as HTMLSelectElement).value;
-  cart.value = cart.value.filter((c) => c.inventory_item_id === null);
-}
-
-const filteredProducts = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return products.value;
-  return products.value.filter(
-    (p) =>
-      p.name.toLowerCase().includes(q) ||
-      p.sku.toLowerCase().includes(q) ||
-      (p.barcode && p.barcode.toLowerCase().includes(q)),
-  );
-});
-
-const totals = computed(() => {
-  const subtotal = cart.value.reduce((acc, c) => acc + c.unit_price * c.qty, 0);
-  const rawDisc = Math.max(0, Math.round(Number(discountInput.value) || 0));
-  let discountAmount = 0;
-  if (discountType.value === 'percent') {
-    const pct = Math.min(100, rawDisc);
-    discountAmount = Math.floor((subtotal * pct) / 100);
-  } else if (discountType.value === 'amount') {
-    discountAmount = Math.min(subtotal, rawDisc);
-  }
-  const taxable = Math.max(0, subtotal - discountAmount);
-  const taxAmount = Math.floor((taxable * Math.max(0, taxPercent.value)) / 100);
-  const totalAmount = taxable + taxAmount;
-  const cashPaid = Math.max(0, Math.round(Number(cashPaidInput.value) || 0));
-  const paidAmount =
-    paymentMethod.value === 'cash' ? (cashPaidInput.value ? cashPaid : totalAmount) : totalAmount;
-  const changeAmount = Math.max(0, paidAmount - totalAmount);
-  return {
-    subtotal,
-    rawDisc: discountType.value === 'percent' ? Math.min(100, rawDisc) : discountAmount,
-    discountAmount,
-    taxAmount,
-    totalAmount,
-    paidAmount,
-    changeAmount,
-    cashInsufficient:
-      paymentMethod.value === 'cash' &&
-      cashPaidInput.value.trim() !== '' &&
-      cashPaid < totalAmount,
-  };
-});
-
-async function handleCheckout() {
-  if (!canCreate.value || cart.value.length === 0 || createSaleMut.isPending.value) return;
-  if (!accountId.value) {
-    feedback.value = { kind: 'error', text: 'Pilih akun kas/rekening penerima terlebih dahulu.' };
-    return;
-  }
-  if (totals.value.totalAmount <= 0) {
-    feedback.value = { kind: 'error', text: 'Total transaksi harus lebih dari Rp 0.' };
-    return;
-  }
-  if (totals.value.cashInsufficient) {
-    feedback.value = { kind: 'error', text: 'Uang tunai diterima kurang dari total tagihan.' };
-    return;
-  }
-  feedback.value = null;
-  await createSaleMut.mutateAsync({
-    warehouse_id: activeWarehouseId.value || null,
-    account_id: accountId.value,
-    customer_name: customerName.value.trim() || null,
-    payment_method: paymentMethod.value,
-    discount_type: discountType.value,
-    discount_value: discountType.value === 'none' ? 0 : totals.value.rawDisc,
-    tax_percent: taxPercent.value,
-    paid_amount: totals.value.paidAmount,
-    note: saleNote.value.trim() || null,
-    items: cart.value.map((c) => ({
-      inventory_item_id: c.inventory_item_id,
-      sku: c.sku,
-      item_name: c.item_name,
-      unit: c.unit,
-      qty: c.qty,
-      unit_price: c.unit_price,
-    })),
-  });
-}
-
-async function handleDownloadReceiptPdf(saleId: string) {
-  pdfLoading.value = true;
-  try {
-    const res = await erpApi.finance.posReceiptPdf(saleId);
-    window.open(res.download_url, '_blank', 'noopener,noreferrer');
-  } catch (err) {
-    feedback.value = { kind: 'error', text: (err as Error).message };
-  } finally {
-    pdfLoading.value = false;
-  }
 }
 
 const report = computed(() => salesQuery.data.value?.report);
@@ -666,7 +399,6 @@ const salesList = computed(() => {
   );
 });
 
-const cartTotalCount = computed(() => cart.value.reduce((a, b) => a + b.qty, 0));
 const catalogErrorMessage = computed(() =>
   catalogQuery.error.value instanceof Error
     ? catalogQuery.error.value.message
@@ -749,428 +481,35 @@ const catalogErrorMessage = computed(() =>
       </button>
     </div>
 
-    <div v-if="tab === 'pos'" class="grid grid-cols-1 gap-6 xl:grid-cols-12">
-      <div class="min-w-0 space-y-4 xl:col-span-7">
-        <section class="space-y-3 rounded-xl border border-border bg-surface p-4">
-          <div class="flex flex-wrap items-center gap-2">
-            <form
-              class="relative min-w-[200px] flex-1"
-              @submit.prevent="handleBarcodeOrSearchSubmit(searchQuery)"
-            >
-              <Search
-                class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-secondary"
-                aria-hidden="true"
-              />
-              <input
-                v-model="searchQuery"
-                placeholder="Cari nama produk, SKU, atau scan barcode lalu Enter..."
-                class="h-11 w-full rounded-lg border border-border-strong bg-surface-subtle pl-9 pr-3 text-sm text-text-primary sm:h-10"
-              />
-            </form>
-
-            <button
-              type="button"
-              class="inline-flex h-11 items-center gap-1.5 rounded-lg border border-border-strong bg-surface-subtle px-3 text-xs font-semibold text-text-primary hover:border-accent sm:h-10"
-              @click="scannerOpen = true"
-            >
-              <Camera class="h-4 w-4 text-accent" aria-hidden="true" />
-              <span>Scan Barcode</span>
-            </button>
-
-            <button
-              v-if="canCreate"
-              type="button"
-              class="inline-flex h-11 items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-3 text-xs font-semibold text-text-primary hover:border-accent sm:h-10"
-              @click="manualDrawerOpen = true"
-            >
-              <Plus class="h-4 w-4 text-accent" aria-hidden="true" />
-              <span>Item Manual</span>
-            </button>
-          </div>
-
-          <div
-            v-if="warehouses.length > 0"
-            class="flex flex-wrap items-center justify-between gap-2 text-xs"
+    <div v-if="tab === 'pos'" class="flex min-h-0 flex-1 flex-col gap-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <p class="text-sm text-text-secondary">Penjualan mengurangi stok dan masuk ke akun kas.</p>
+        <label v-if="warehouses.length > 1" class="flex items-center gap-2 text-sm text-text-secondary">
+          Gudang
+          <select
+            :value="activeWarehouseId"
+            class="min-h-11 rounded-lg border border-border-strong bg-surface px-3 text-sm text-text-primary"
+            @change="handleWarehouseChange"
           >
-            <label for="pos-warehouse" class="font-semibold text-text-secondary">
-              Gudang / Outlet Stok:
-            </label>
-            <select
-              id="pos-warehouse"
-              :value="activeWarehouseId"
-              class="h-9 rounded-md border border-border-strong bg-surface px-2.5 text-xs font-medium text-text-primary sm:h-8"
-              @change="handleWarehouseChange"
-            >
-              <option v-for="w in warehouses" :key="w.id" :value="w.id">
-                {{ w.name }}{{ w.is_default ? ' (Utama)' : '' }}
-              </option>
-            </select>
-          </div>
-        </section>
-
-        <div
-          v-if="catalogQuery.isLoading.value"
-          class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
-        >
-          <div v-for="n in [1, 2, 3, 4, 5, 6]" :key="n" class="ep-shimmer h-32 rounded-xl border border-border" />
-        </div>
-
-        <ErrorState
-          v-else-if="catalogQuery.isError.value"
-          :message="catalogErrorMessage"
-          @retry="() => void catalogQuery.refetch()"
-        />
-
-        <EmptyState
-          v-else-if="filteredProducts.length === 0"
-          title="Tidak ada produk ditemukan"
-          description="Tambahkan item di modul Inventaris atau gunakan tombol Item Manual untuk menjual jasa/produk non-stok."
-          :action-label="canCreate ? 'Tambah Item Manual' : undefined"
-          @action="manualDrawerOpen = true"
-        />
-
-        <div v-else class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          <button
-            v-for="p in filteredProducts"
-            :key="p.id"
-            type="button"
-            :disabled="!canCreate || productStock(p) <= 0"
-            class="group flex flex-col justify-between rounded-xl border p-3.5 text-left transition-colors"
-            :class="
-              productStock(p) <= 0
-                ? 'border-border bg-surface-subtle opacity-60'
-                : (cart.find((c) => c.inventory_item_id === p.id)?.qty ?? 0) > 0
-                  ? 'border-accent bg-accent-soft/40 hover:border-accent-hover'
-                  : 'border-border bg-surface hover:border-accent'
-            "
-            @click="addCatalogProduct(p)"
-          >
-            <div class="space-y-1.5">
-              <div class="flex items-start justify-between gap-2">
-                <span class="font-mono text-[11px] font-medium text-text-secondary">
-                  {{ p.sku }}
-                </span>
-                <StatusBadge
-                  :tone="
-                    productStock(p) <= 0
-                      ? 'danger'
-                      : productStock(p) <= p.min_stock
-                        ? 'warning'
-                        : 'success'
-                  "
-                  :label="productStock(p) <= 0 ? 'Habis' : `${productStock(p)} ${p.unit}`"
-                />
-              </div>
-              <p class="line-clamp-2 text-sm font-semibold text-text-primary">
-                {{ p.name }}
-              </p>
-            </div>
-
-            <div class="mt-3 flex items-center justify-between gap-2 border-t border-border pt-2">
-              <span class="font-mono text-sm font-bold text-[#115E59] tabular-nums dark:text-[#34D399]">
-                {{ formatRupiah(p.sell_price) }}
-              </span>
-              <span
-                v-if="(cart.find((c) => c.inventory_item_id === p.id)?.qty ?? 0) > 0"
-                class="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-accent px-2 text-xs font-bold text-on-accent tabular-nums"
-              >
-                {{ cart.find((c) => c.inventory_item_id === p.id)?.qty ?? 0 }}x
-              </span>
-              <span
-                v-else
-                class="inline-flex h-6 w-6 items-center justify-center rounded-full bg-surface-subtle text-text-primary group-hover:bg-accent group-hover:text-on-accent"
-              >
-                <Plus class="h-3.5 w-3.5" aria-hidden="true" />
-              </span>
-            </div>
-          </button>
-        </div>
+            <option v-for="w in warehouses" :key="w.id" :value="w.id">
+              {{ w.name }}{{ w.is_default ? ' (Utama)' : '' }}
+            </option>
+          </select>
+        </label>
       </div>
-
-      <div class="min-w-0 xl:col-span-5">
-        <section class="sticky top-20 space-y-4 rounded-xl border border-border bg-surface p-4 shadow-sm">
-          <div class="flex items-center justify-between gap-2 border-b border-border pb-3">
-            <div class="flex items-center gap-2">
-              <ShoppingCart class="h-4 w-4 text-accent" aria-hidden="true" />
-              <h3 class="font-display text-sm font-bold text-text-primary">
-                Keranjang Belanja
-              </h3>
-              <StatusBadge tone="accent" :label="`${cartTotalCount} item`" />
-            </div>
-            <button
-              v-if="cart.length > 0"
-              type="button"
-              class="text-xs font-semibold text-[#991B1B] hover:underline dark:text-[#FCA5A5]"
-              @click="cart = []"
-            >
-              Kosongkan
-            </button>
-          </div>
-
-          <div
-            v-if="cart.length === 0"
-            class="rounded-lg border border-dashed border-border bg-surface-subtle px-4 py-8 text-center"
-          >
-            <Barcode class="mx-auto h-7 w-7 text-text-secondary" aria-hidden="true" />
-            <p class="mt-2 text-xs font-semibold text-text-primary">
-              Keranjang masih kosong
-            </p>
-            <p class="mt-1 text-xs text-text-secondary">
-              Pilih produk di sebelah kiri, scan barcode, atau tambah item manual.
-            </p>
-          </div>
-
-          <div v-else class="max-h-64 space-y-2 overflow-y-auto pr-1">
-            <div
-              v-for="item in cart"
-              :key="item.key"
-              class="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle px-3 py-2"
-            >
-              <div class="min-w-0 flex-1">
-                <p class="truncate text-xs font-semibold text-text-primary">
-                  {{ item.item_name }}
-                </p>
-                <p class="font-mono text-[11px] text-text-secondary">
-                  {{ formatRupiah(item.unit_price) }} / {{ item.unit }}
-                  {{ item.inventory_item_id === null ? ' · Manual' : '' }}
-                </p>
-              </div>
-
-              <div class="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  :aria-label="`Kurangi ${item.item_name}`"
-                  class="inline-flex h-8 w-8 items-center justify-center rounded border border-border-strong bg-surface text-text-primary sm:h-7 sm:w-7"
-                  @click="updateCartQty(item.key, item.qty - 1)"
-                >
-                  <Minus class="h-3 w-3" aria-hidden="true" />
-                </button>
-                <span class="w-7 text-center font-mono text-xs font-bold tabular-nums">
-                  {{ item.qty }}
-                </span>
-                <button
-                  type="button"
-                  :aria-label="`Tambah ${item.item_name}`"
-                  class="inline-flex h-8 w-8 items-center justify-center rounded border border-border-strong bg-surface text-text-primary sm:h-7 sm:w-7"
-                  @click="updateCartQty(item.key, item.qty + 1)"
-                >
-                  <Plus class="h-3 w-3" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  :aria-label="`Hapus ${item.item_name}`"
-                  class="ml-1 inline-flex h-8 w-8 items-center justify-center rounded text-[#991B1B] hover:bg-danger-soft dark:text-[#FCA5A5] sm:h-7 sm:w-7"
-                  @click="updateCartQty(item.key, 0)"
-                >
-                  <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <div class="space-y-1">
-              <label for="pos-customer" class="block text-[11px] font-semibold text-text-secondary">
-                Nama Pelanggan (Opsional)
-              </label>
-              <input
-                id="pos-customer"
-                v-model="customerName"
-                placeholder="Umum"
-                class="h-9 w-full rounded-md border border-border-strong bg-surface px-2.5 text-xs"
-              />
-            </div>
-            <div class="space-y-1">
-              <label for="pos-note" class="block text-[11px] font-semibold text-text-secondary">
-                Catatan Struk (Opsional)
-              </label>
-              <input
-                id="pos-note"
-                v-model="saleNote"
-                placeholder="Catatan kasir..."
-                class="h-9 w-full rounded-md border border-border-strong bg-surface px-2.5 text-xs"
-              />
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <div class="space-y-1">
-              <span class="block text-[11px] font-semibold text-text-secondary">
-                Diskon
-              </span>
-              <div class="flex items-center gap-1">
-                <select
-                  aria-label="Tipe diskon"
-                  :value="discountType"
-                  class="h-9 rounded-md border border-border-strong bg-surface px-2 text-xs"
-                  @change="
-                    discountType = ($event.target as HTMLSelectElement).value as PosDiscountType;
-                    discountInput = '';
-                  "
-                >
-                  <option value="none">Tanpa</option>
-                  <option value="amount">Rp</option>
-                  <option value="percent">%</option>
-                </select>
-                <input
-                  v-if="discountType !== 'none'"
-                  v-model="discountInput"
-                  type="number"
-                  min="0"
-                  :max="discountType === 'percent' ? 100 : undefined"
-                  :placeholder="discountType === 'percent' ? '0-100' : 'Nominal'"
-                  class="h-9 min-w-0 flex-1 rounded-md border border-border-strong bg-surface px-2.5 font-mono text-xs"
-                />
-              </div>
-            </div>
-
-            <div class="space-y-1">
-              <label for="pos-tax" class="block text-[11px] font-semibold text-text-secondary">
-                PPN / Pajak (%)
-              </label>
-              <select
-                id="pos-tax"
-                :value="taxPercent"
-                class="h-9 w-full rounded-md border border-border-strong bg-surface px-2.5 text-xs"
-                @change="taxPercent = Number(($event.target as HTMLSelectElement).value)"
-              >
-                <option :value="0">0% (Tanpa PPN)</option>
-                <option :value="11">11% (PPN)</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="space-y-2 border-t border-border pt-3">
-            <span class="block text-[11px] font-semibold text-text-secondary">
-              Metode Pembayaran
-            </span>
-            <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-              <button
-                v-for="opt in PAYMENT_OPTIONS"
-                :key="opt.id"
-                type="button"
-                class="flex h-10 items-center justify-center gap-1 rounded-md border text-xs font-semibold sm:h-9"
-                :class="
-                  paymentMethod === opt.id
-                    ? 'border-accent bg-accent-soft text-[#115E59] dark:text-[#34D399]'
-                    : 'border-border-strong bg-surface-subtle text-text-primary'
-                "
-                @click="
-                  paymentMethod = opt.id;
-                  accountId = defaultAccountForMethod(accounts, opt.id);
-                "
-              >
-                <component :is="opt.icon" class="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{{ opt.label }}</span>
-              </button>
-            </div>
-
-            <div class="space-y-1">
-              <label for="pos-account" class="block text-[11px] font-semibold text-text-secondary">
-                Masuk ke Akun Kas / Rekening
-              </label>
-              <select
-                id="pos-account"
-                v-model="accountId"
-                class="h-9 w-full rounded-md border border-border-strong bg-surface px-2.5 text-xs"
-              >
-                <option v-for="acc in accounts" :key="acc.id" :value="acc.id">
-                  {{ acc.name }} ({{ acc.type.toUpperCase() }}) · {{ formatRupiah(acc.balance) }}
-                </option>
-              </select>
-            </div>
-          </div>
-
-          <div
-            v-if="paymentMethod === 'cash'"
-            class="space-y-2 rounded-lg border border-border bg-surface-subtle p-3"
-          >
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <label for="pos-cash-paid" class="text-[11px] font-semibold text-text-secondary">
-                Uang Tunai Diterima
-              </label>
-              <div class="flex flex-wrap gap-1">
-                <button
-                  type="button"
-                  class="rounded border border-border-strong bg-surface px-2 py-0.5 text-[11px] font-semibold text-text-primary hover:border-accent"
-                  @click="cashPaidInput = String(totals.totalAmount || '')"
-                >
-                  Pas
-                </button>
-                <button
-                  v-for="amt in [50000, 100000, 200000]"
-                  :key="amt"
-                  type="button"
-                  class="rounded border border-border-strong bg-surface px-2 py-0.5 font-mono text-[11px] font-semibold text-text-primary hover:border-accent"
-                  @click="cashPaidInput = String(amt)"
-                >
-                  {{ amt / 1000 }}rb
-                </button>
-              </div>
-            </div>
-            <input
-              id="pos-cash-paid"
-              v-model="cashPaidInput"
-              type="number"
-              min="0"
-              :placeholder="totals.totalAmount > 0 ? String(totals.totalAmount) : 'Nominal tunai'"
-              class="h-9 w-full rounded-md border border-border-strong bg-surface px-2.5 font-mono text-sm font-semibold"
-            />
-            <p
-              v-if="totals.cashInsufficient"
-              class="text-[11px] font-semibold text-[#991B1B] dark:text-[#FCA5A5]"
-            >
-              Nominal kurang dari total tagihan.
-            </p>
-            <div v-else class="flex items-center justify-between text-xs">
-              <span class="text-text-secondary">Kembalian</span>
-              <span class="font-mono font-bold text-[#115E59] tabular-nums dark:text-[#34D399]">
-                {{ formatRupiah(totals.changeAmount) }}
-              </span>
-            </div>
-          </div>
-
-          <div class="space-y-1.5 border-t border-border pt-3 text-xs">
-            <div class="flex justify-between text-text-secondary">
-              <span>Subtotal</span>
-              <span class="font-mono tabular-nums">{{ formatRupiah(totals.subtotal) }}</span>
-            </div>
-            <div
-              v-if="totals.discountAmount > 0"
-              class="flex justify-between text-[#115E59] dark:text-[#34D399]"
-            >
-              <span>Diskon</span>
-              <span class="font-mono tabular-nums">-{{ formatRupiah(totals.discountAmount) }}</span>
-            </div>
-            <div v-if="totals.taxAmount > 0" class="flex justify-between text-text-secondary">
-              <span>PPN ({{ taxPercent }}%)</span>
-              <span class="font-mono tabular-nums">{{ formatRupiah(totals.taxAmount) }}</span>
-            </div>
-            <div class="flex items-baseline justify-between border-t border-border pt-2">
-              <span class="font-display text-sm font-bold text-text-primary">Total Bayar</span>
-              <span class="font-mono text-xl font-bold text-[#115E59] tabular-nums dark:text-[#34D399]">
-                {{ formatRupiah(totals.totalAmount) }}
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            :disabled="
-              !canCreate ||
-              cart.length === 0 ||
-              totals.totalAmount <= 0 ||
-              totals.cashInsufficient ||
-              createSaleMut.isPending.value
-            "
-            class="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 text-sm font-semibold text-on-accent hover:bg-accent-hover disabled:opacity-50"
-            @click="() => void handleCheckout()"
-          >
-            <CheckCircle2 class="h-4 w-4" aria-hidden="true" />
-            {{ createSaleMut.isPending.value ? 'Memproses Penjualan...' : 'Bayar & Terbitkan Struk' }}
-          </button>
-        </section>
-      </div>
+      <PosRegister
+        :products="products"
+        :accounts="accounts"
+        :warehouse-id="activeWarehouseId"
+        :can-create="canCreate"
+        :loading="catalogQuery.isLoading.value && products.length === 0"
+        :load-error="catalogQuery.isError.value ? catalogErrorMessage : null"
+        @retry="() => void catalogQuery.refetch()"
+        @notice="(kind, text) => (feedback = { kind, text })"
+        @paid="onPosPaid"
+        @scan="scannerOpen = true"
+        @manual="manualDrawerOpen = true"
+      />
     </div>
 
     <div v-else class="space-y-6">
