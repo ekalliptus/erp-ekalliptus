@@ -209,49 +209,66 @@ it('runs the command the ERP handed over and reports how it went', async () => {
   assert.equal(idle.requests.length, 0);
 });
 
-it('the real transport reaches a self-signed printer only when its fingerprint is pinned', async (t) => {
+
+/** A stand-in printer on HTTPS with a self-signed certificate; records what it is asked. */
+async function standInPrinter(t) {
   const { createHash, X509Certificate } = await import('node:crypto');
   const fs = await import('node:fs');
   const https = await import('node:https');
-  const { pinnedTransport } = await import('../src/printer/maintenance.mjs');
-
-  // A stand-in printer with a self-signed certificate, the way the real one is served.
   const dir = process.env.MAINT_TEST_CERT_DIR;
   if (!dir || !fs.existsSync(`${dir}/cert.pem`)) {
-    t.skip('set MAINT_TEST_CERT_DIR to a folder with cert.pem and key.pem');
-    return;
+    return null;
   }
   const certPem = fs.readFileSync(`${dir}/cert.pem`);
-  const keyPem = fs.readFileSync(`${dir}/key.pem`);
-  const fingerprint = createHash('sha256').update(new X509Certificate(certPem).raw).digest('hex');
-
-  const server = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ version: '1.0.0', reports: [{ reportId: 'cleaningPage', version: '1.0.0' }] }));
+  const seen = [];
+  const server = https.createServer({ key: fs.readFileSync(`${dir}/key.pem`), cert: certPem }, (req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      seen.push({ method: req.method, path: req.url, headers: req.headers, body });
+      res.writeHead(204);
+      res.end();
+    });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
-  const port = server.address().port;
+  const fingerprint = createHash('sha256').update(new X509Certificate(certPem).raw).digest('hex');
+  return { port: server.address().port, fingerprint, seen };
+}
 
-  // The transport always uses port 443, so point this test's connection at the stand-in through a tiny forwarder.
-  const net = await import('node:net');
-  const forwarder = net.createServer((client) => {
-    const upstream = net.connect(port, '127.0.0.1');
-    client.pipe(upstream).pipe(client);
-    client.on('error', () => upstream.destroy());
-    upstream.on('error', () => client.destroy());
-  });
-  await new Promise((resolve, reject) => {
-    forwarder.once('error', reject);
-    forwarder.listen(443, '127.0.0.1', resolve);
-  });
-  t.after(() => new Promise((resolve) => forwarder.close(resolve)));
+it('the real transport reaches a self-signed printer only when its fingerprint is pinned', async (t) => {
+  const printer = await standInPrinter(t);
+  if (!printer) { t.skip('set MAINT_TEST_CERT_DIR to a folder with cert.pem and key.pem'); return; }
+  const { pinnedTransport } = await import('../src/printer/maintenance.mjs');
+  const body = { state: 'processing', reportId: 'configurationReport', version: '1.0.0' };
 
-  const wrong = pinnedTransport({ host: '127.0.0.1', fingerprint: '00'.repeat(32), timeoutMs: 4_000 });
-  await assert.rejects(() => wrong('/cdm/report/v1/reports', 'GET', null));
+  const wrong = pinnedTransport({ host: '127.0.0.1', port: printer.port, fingerprint: '00'.repeat(32), timeoutMs: 4_000 });
+  await assert.rejects(() => wrong('/cdm/report/v1/print', 'PATCH', body), /sidik jari/i);
+  assert.deepEqual(printer.seen, [], 'nothing is sent to a printer that is not the pinned one');
 
-  const right = pinnedTransport({ host: '127.0.0.1', fingerprint, timeoutMs: 4_000 });
-  const [status, body] = await right('/cdm/report/v1/reports', 'GET', null);
-  assert.equal(status, 200);
-  assert.equal(body.reports[0].reportId, 'cleaningPage');
+  const right = pinnedTransport({ host: '127.0.0.1', port: printer.port, fingerprint: printer.fingerprint, timeoutMs: 4_000 });
+  const [status] = await right('/cdm/report/v1/print', 'PATCH', body);
+  assert.equal(status, 204);
+  assert.equal(printer.seen.length, 1);
+  assert.equal(printer.seen[0].method, 'PATCH');
+  assert.deepEqual(JSON.parse(printer.seen[0].body), body);
+  // The real printer only answers requests that say who is asking and how the reply may be encoded.
+  assert.match(String(printer.seen[0].headers['user-agent'] ?? ''), /\S/);
+  assert.match(String(printer.seen[0].headers['accept-encoding'] ?? ''), /gzip/);
+});
+
+it('formats the request body the way the printer accepts it', async (t) => {
+  const printer = await standInPrinter(t);
+  if (!printer) { t.skip('set MAINT_TEST_CERT_DIR to a folder with cert.pem and key.pem'); return; }
+  const { pinnedTransport } = await import('../src/printer/maintenance.mjs');
+
+  const transport = pinnedTransport({ host: '127.0.0.1', port: printer.port, fingerprint: printer.fingerprint, timeoutMs: 4_000 });
+  await transport('/cdm/report/v1/print', 'PATCH', { state: 'processing', reportId: 'configurationReport', version: '1.0.0' });
+
+  // The printer rejects the compact form. It accepts the body written with a space after each
+  // colon and comma, which is what its own web interface sends.
+  assert.equal(
+    printer.seen[0].body,
+    '{"state": "processing", "reportId": "configurationReport", "version": "1.0.0"}',
+  );
 });

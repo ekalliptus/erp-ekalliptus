@@ -11,8 +11,8 @@
  */
 
 import { createHash } from 'node:crypto';
+import tls from 'node:tls';
 import { gunzipSync } from 'node:zlib';
-import https from 'node:https';
 
 /** ERP action -> the `reportId` the printer publishes for it, in the order the apps list them. */
 export const MAINTENANCE_REPORTS = Object.freeze({
@@ -161,7 +161,7 @@ export function createMaintenanceClient({
 }
 
 /** The real transport: a pinned HTTPS request with a fixed path, no redirects, and a bounded response. */
-export function pinnedTransport({ host, fingerprint, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+export function pinnedTransport({ host, port = 443, fingerprint, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const pinned = normalizeFingerprint(fingerprint);
   if (!pinned) {
     return async () => {
@@ -171,80 +171,119 @@ export function pinnedTransport({ host, fingerprint, timeoutMs = REQUEST_TIMEOUT
 
   return (path, method = 'GET', body = null) =>
     new Promise((resolve, reject) => {
-      const payload = body === null ? null : JSON.stringify(body);
-      // The printer only answers once it is told how it may encode the reply.
-      const headers = { accept: 'application/json', 'accept-encoding': 'gzip' };
-      if (payload) {
-        headers['content-type'] = 'application/json';
-        headers['content-length'] = Buffer.byteLength(payload);
+      // The printer only accepts the request written the way its own web interface sends it: the body
+      // with a space after each colon and comma, and the whole request arriving as one piece.
+      const payload = body === null ? null : JSON.stringify(body).replace(/([,:])/g, '$1 ');
+      const lines = [
+        `${method} ${path} HTTP/1.1`,
+        `Host: ${host}`,
+        'User-Agent: Mozilla/5.0 (EkalliptusPrintBridge)',
+        'Accept: application/json',
+        'Accept-Encoding: gzip',
+      ];
+      if (payload !== null) {
+        lines.push('Content-Type: application/json', `Content-Length: ${Buffer.byteLength(payload)}`);
       }
+      lines.push('Connection: close');
+      const request = `${lines.join('\r\n')}\r\n\r\n${payload ?? ''}`;
 
-      const req = https.request(
-        {
-          host,
-          port: 443,
-          method,
-          path,
-          headers,
-          timeout: timeoutMs,
-          agent: false,
-          // The printer signs its own certificate, so Node's own check cannot pass and is skipped for this
-          // one connection. The fingerprint check below is what guards it: it runs before anything is
-          // sent and refuses any printer that is not the pinned one.
-          rejectUnauthorized: false,
-          checkServerIdentity: (servername, cert) => {
-            void servername;
-            const actual = fingerprintOf(cert.raw);
-            if (actual !== pinned) {
-              return new Error(`Sertifikat printer tidak cocok dengan sidik jari yang disematkan.`);
-            }
-            return undefined;
-          },
-          servername: '',
-        },
-        (res) => {
-          const chunks = [];
-          let size = 0;
-          res.on('data', (chunk) => {
-            size += chunk.length;
-            if (size > MAX_RESPONSE_BYTES) {
-              req.destroy(new Error('Respons printer terlalu besar.'));
-              return;
-            }
-            chunks.push(chunk);
-          });
-          res.on('end', () => {
-            const raw = Buffer.concat(chunks);
-            const packed = String(res.headers['content-encoding'] ?? '').includes('gzip') || raw[0] === 0x1f;
-            const text = (packed && raw.length > 1 ? gunzipSync(raw) : raw).toString('utf8');
-            let parsed = null;
-            if (text) {
-              try {
-                parsed = JSON.parse(text);
-              } catch {
-                parsed = null;
-              }
-            }
-            if (res.statusCode === 301 || res.statusCode === 302 || res.statusCode === 307 || res.statusCode === 308) {
-              reject(new Error('Printer mencoba mengalihkan permintaan perawatan; bridge tidak mengikutinya.'));
-              return;
-            }
-            resolve([res.statusCode, parsed]);
-          });
-          res.on('error', reject);
+      // The printer signs its own certificate, so Node's own check is skipped; the fingerprint check
+      // below is what guards this connection.
+      const socket = tls.connect({ host, port, servername: '', rejectUnauthorized: false }, () => {
+        // Check the certificate before sending anything. A printer that is not the pinned one is
+        // disconnected here, so it never receives the request.
+        const cert = socket.getPeerCertificate?.();
+        if (!cert?.raw || fingerprintOf(cert.raw) !== pinned) {
+          socket.destroy(new Error('Sertifikat printer tidak cocok dengan sidik jari yang disematkan.'));
+          return;
         }
-      );
-      req.on('timeout', () => req.destroy(new Error('Printer tidak menjawab tepat waktu.')));
-      req.on('error', reject);
-      if (payload) req.write(payload);
-      req.end();
+        socket.write(request);
+      });
+
+      // Give up if the printer neither answers nor closes the connection.
+      const timer = setTimeout(() => {
+        socket.destroy(new Error('Printer tidak menjawab tepat waktu.'));
+      }, timeoutMs);
+
+      // The printer sends its whole answer but does not close the connection afterwards, so the
+      // answer is taken as complete once it is as long as it says it is.
+      const chunks = [];
+      let size = 0;
+      let finished = false;
+      const done = (run) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        run();
+      };
+      const settle = () => {
+        const raw = Buffer.concat(chunks);
+        const divider = raw.indexOf('\r\n\r\n');
+        if (divider < 0) return false;
+        const head = raw.subarray(0, divider).toString('latin1');
+        let rest = raw.subarray(divider + 4);
+
+        // The printer sends long answers in pieces, each opened by its length in hex; rejoin them.
+        if (/transfer-encoding:\s*chunked/i.test(head)) {
+          const joined = [];
+          let cursor = 0;
+          for (;;) {
+            const lineEnd = rest.indexOf('\r\n', cursor);
+            if (lineEnd < 0) return false;
+            const length = Number.parseInt(rest.subarray(cursor, lineEnd).toString('latin1'), 16);
+            if (Number.isNaN(length)) return false;
+            cursor = lineEnd + 2;
+            if (length === 0) break;
+            if (rest.length < cursor + length + 2) return false;
+            joined.push(rest.subarray(cursor, cursor + length));
+            cursor += length + 2;
+          }
+          rest = Buffer.concat(joined);
+        } else {
+          const match = /content-length:\s*(\d+)/i.exec(head);
+          const length = match ? Number.parseInt(match[1], 10) : null;
+          if (length !== null && rest.length < length) return false;
+        }
+
+        const status = Number.parseInt(head.split(' ')[1], 10);
+        const packed = /content-encoding:\s*gzip/i.test(head) || rest[0] === 0x1f;
+        const text = (packed && rest.length > 1 ? gunzipSync(rest) : rest).toString('utf8');
+        let parsed = null;
+        if (text) {
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            parsed = null;
+          }
+        }
+        if (status === 301 || status === 302 || status === 307 || status === 308) {
+          socket.destroy();
+          done(() => reject(new Error('Printer mencoba mengalihkan permintaan perawatan; bridge tidak mengikutinya.')));
+          return true;
+        }
+        socket.destroy();
+        done(() => resolve([status, parsed]));
+        return true;
+      };
+
+      socket.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > MAX_RESPONSE_BYTES) {
+          socket.destroy(new Error('Respons printer terlalu besar.'));
+          return;
+        }
+        chunks.push(chunk);
+        settle();
+      });
+      // When the printer does close the connection, whatever arrived is the whole answer.
+      socket.on('end', () => {
+        if (!settle()) done(() => reject(new Error('Printer menutup koneksi tanpa menjawab.')));
+      });
+      socket.on('error', (error) => done(() => reject(error)));
+      socket.on('close', () => done(() => reject(new Error('Printer menutup koneksi tanpa menjawab.'))));
     });
 }
 
-/**
- * What the bridge tells the ERP about maintenance on this sync. A printer is ready only when the bridge
- * just saw it idle, the bridge is not in dry-run mode, and the printer published the actions it supports.
- */
 export async function describeMaintenance({ client, dryRun, stateText }) {
   if (dryRun || stateText !== 'idle') {
     return { maintenance_ready: false, maintenance_actions: [] };
@@ -272,6 +311,7 @@ export async function runMaintenanceCommand({ api, client }, command) {
   return true;
 }
 
+/** Reads the pin from the environment, accepting the usual colon-separated form. */
 /** Reads the pin from the environment, accepting the usual colon-separated form. */
 export function pinnedFingerprintFromEnv(env = process.env) {
   return normalizeFingerprint(env.PRINTER_MAINTENANCE_CERT_SHA256);
