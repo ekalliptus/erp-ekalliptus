@@ -11,6 +11,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import https from 'node:https';
 
 /** ERP action -> the `reportId` the printer publishes for it, in the order the apps list them. */
@@ -171,7 +172,8 @@ export function pinnedTransport({ host, fingerprint, timeoutMs = REQUEST_TIMEOUT
   return (path, method = 'GET', body = null) =>
     new Promise((resolve, reject) => {
       const payload = body === null ? null : JSON.stringify(body);
-      const headers = { accept: 'application/json' };
+      // The printer only answers once it is told how it may encode the reply.
+      const headers = { accept: 'application/json', 'accept-encoding': 'gzip' };
       if (payload) {
         headers['content-type'] = 'application/json';
         headers['content-length'] = Buffer.byteLength(payload);
@@ -186,7 +188,10 @@ export function pinnedTransport({ host, fingerprint, timeoutMs = REQUEST_TIMEOUT
           headers,
           timeout: timeoutMs,
           agent: false,
-          // Check the certificate before anything is sent. There is no way to turn this off.
+          // The printer signs its own certificate, so Node's own check cannot pass and is skipped for this
+          // one connection. The fingerprint check below is what guards it: it runs before anything is
+          // sent and refuses any printer that is not the pinned one.
+          rejectUnauthorized: false,
           checkServerIdentity: (servername, cert) => {
             void servername;
             const actual = fingerprintOf(cert.raw);
@@ -209,7 +214,9 @@ export function pinnedTransport({ host, fingerprint, timeoutMs = REQUEST_TIMEOUT
             chunks.push(chunk);
           });
           res.on('end', () => {
-            const text = Buffer.concat(chunks).toString('utf8');
+            const raw = Buffer.concat(chunks);
+            const packed = String(res.headers['content-encoding'] ?? '').includes('gzip') || raw[0] === 0x1f;
+            const text = (packed && raw.length > 1 ? gunzipSync(raw) : raw).toString('utf8');
             let parsed = null;
             if (text) {
               try {

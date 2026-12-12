@@ -208,3 +208,50 @@ it('runs the command the ERP handed over and reports how it went', async () => {
   assert.deepEqual(reported[0][1], { status: 'failed', message: 'Perawatan tidak dikenal: explode' });
   assert.equal(idle.requests.length, 0);
 });
+
+it('the real transport reaches a self-signed printer only when its fingerprint is pinned', async (t) => {
+  const { createHash, X509Certificate } = await import('node:crypto');
+  const fs = await import('node:fs');
+  const https = await import('node:https');
+  const { pinnedTransport } = await import('../src/printer/maintenance.mjs');
+
+  // A stand-in printer with a self-signed certificate, the way the real one is served.
+  const dir = process.env.MAINT_TEST_CERT_DIR;
+  if (!dir || !fs.existsSync(`${dir}/cert.pem`)) {
+    t.skip('set MAINT_TEST_CERT_DIR to a folder with cert.pem and key.pem');
+    return;
+  }
+  const certPem = fs.readFileSync(`${dir}/cert.pem`);
+  const keyPem = fs.readFileSync(`${dir}/key.pem`);
+  const fingerprint = createHash('sha256').update(new X509Certificate(certPem).raw).digest('hex');
+
+  const server = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ version: '1.0.0', reports: [{ reportId: 'cleaningPage', version: '1.0.0' }] }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const port = server.address().port;
+
+  // The transport always uses port 443, so point this test's connection at the stand-in through a tiny forwarder.
+  const net = await import('node:net');
+  const forwarder = net.createServer((client) => {
+    const upstream = net.connect(port, '127.0.0.1');
+    client.pipe(upstream).pipe(client);
+    client.on('error', () => upstream.destroy());
+    upstream.on('error', () => client.destroy());
+  });
+  await new Promise((resolve, reject) => {
+    forwarder.once('error', reject);
+    forwarder.listen(443, '127.0.0.1', resolve);
+  });
+  t.after(() => new Promise((resolve) => forwarder.close(resolve)));
+
+  const wrong = pinnedTransport({ host: '127.0.0.1', fingerprint: '00'.repeat(32), timeoutMs: 4_000 });
+  await assert.rejects(() => wrong('/cdm/report/v1/reports', 'GET', null));
+
+  const right = pinnedTransport({ host: '127.0.0.1', fingerprint, timeoutMs: 4_000 });
+  const [status, body] = await right('/cdm/report/v1/reports', 'GET', null);
+  assert.equal(status, 200);
+  assert.equal(body.reports[0].reportId, 'cleaningPage');
+});
