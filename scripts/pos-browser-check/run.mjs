@@ -86,7 +86,7 @@ async function clickText(text, { exact = true, nth = 0 } = {}) {
 }
 
 async function visibleText() {
-  return evaluate(`document.body.innerText`);
+  return evaluate(`(document.body && document.body.innerText) || ''`);
 }
 
 async function scenario(name, fn) {
@@ -113,6 +113,7 @@ const chrome = spawn(
     '--no-default-browser-check',
     '--window-size=1280,860',
     '--disable-extensions',
+    '--no-proxy-server',
     'about:blank',
   ],
   { stdio: 'ignore' },
@@ -207,20 +208,28 @@ try {
     user: { id: 'auth-user-1', aud: 'authenticated', email: 'kasir@example.test', app_metadata: {}, user_metadata: {} },
   };
 
-  async function openFinance({ cashOnly = false } = {}) {
+  async function openFinance({ cashOnly = false, theme = 'light', width = 1280, height = 860 } = {}) {
     sales.length = 0;
     state.cashOnly = cashOnly;
+    await send(
+      'Emulation.setDeviceMetricsOverride',
+      { width, height, deviceScaleFactor: 1, mobile: width < 640 },
+      sid,
+    );
     await send('Page.navigate', { url: `http://127.0.0.1:${VITE_PORT}/login` }, sid);
-    await sleep(1500);
+    await waitUntil(`Boolean(document.body)`, 'login page', 15000);
     const origin = `http://127.0.0.1:${VITE_PORT}`;
     // Supabase keys the session by the hostname's first dotted part, so 127.0.0.1 becomes "127".
     await evaluate(`(() => {
       localStorage.setItem('sb-127-auth-token', JSON.stringify(${JSON.stringify(session)}));
+      localStorage.setItem('ep-theme', ${JSON.stringify(theme)});
       return location.origin;
     })()`);
     await send('Page.navigate', { url: `${origin}/finance` }, sid);
     try {
-      await waitUntil(`document.body.innerText.includes('Kertas HVS A4')`, 'product tile', 20000);
+      await waitUntil(`Boolean(document.body) && document.body.innerText.includes('Kertas HVS A4')`, 'product tile', 20000);
+      await evaluate(`document.documentElement.classList.toggle('dark', ${JSON.stringify(theme === 'dark')})`);
+      await sleep(150);
     } catch (err) {
       const text = await visibleText();
       console.log(`\n[diag] url=${await evaluate('location.href')}`);
@@ -393,6 +402,271 @@ try {
     if ((await cartCount()) !== 0) throw new Error('an unpriced product was added to the cart');
     if (sales.length !== 0) throw new Error('a sale was sent');
   });
+
+  const layoutMatrix = [
+    { name: 'desktop-1280-light', width: 1280, height: 860, theme: 'light' },
+    { name: 'laptop-1024-dark', width: 1024, height: 768, theme: 'dark' },
+    { name: 'tablet-768-light', width: 768, height: 1024, theme: 'light' },
+    { name: 'mobile-390-light', width: 390, height: 844, theme: 'light' },
+    { name: 'mobile-360-dark', width: 360, height: 640, theme: 'dark' },
+  ];
+
+  state.productCount = 6;
+  for (const vp of layoutMatrix) {
+    await scenario(`layout ${vp.name}: desktop-normal / mobile-compact POS without overlap or clipping`, async () => {
+      await openFinance({ width: vp.width, height: vp.height, theme: vp.theme });
+      // Add twice so the tile shows a cart count badge alongside stock bar and price.
+      await clickText('Kertas HVS A4', { exact: false });
+      await clickText('Kertas HVS A4', { exact: false });
+
+      if (vp.width >= 1024) {
+        await inCart('Kertas HVS A4');
+      } else {
+        await waitUntil(
+          `(() => {
+            const bar = document.querySelector('button[data-pos-mobile-cart-bar]');
+            return !!bar && bar.innerText.includes('2 item di keranjang');
+          })()`,
+          'compact mobile cart bar',
+        );
+      }
+
+      const preCheck = await evaluate(`(() => {
+        const problems = [];
+        const isDesktop = ${vp.width} >= 1024;
+        const isPhone = ${vp.width} < 640;
+        const intersects = (a, b) => !(a.right <= b.left + 0.5 || a.left >= b.right - 0.5 || a.bottom <= b.top + 0.5 || a.top >= b.bottom - 0.5);
+
+        if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+          problems.push('page horizontal overflow: ' + document.documentElement.scrollWidth + ' > ' + window.innerWidth);
+        }
+        const isDark = document.documentElement.classList.contains('dark');
+        if (isDark !== ${JSON.stringify(vp.theme === 'dark')}) {
+          problems.push('unexpected dark mode state: ' + isDark);
+        }
+        if (document.body.innerText.includes('Penjualan mengurangi stok dan masuk ke akun kas.')) {
+          problems.push('duplicated POS subtitle still present');
+        }
+
+        const grid = document.querySelector('section[aria-label="Produk"] div.grid.content-start');
+        const gridRect = grid ? grid.getBoundingClientRect() : null;
+        const tiles = grid ? [...grid.querySelectorAll(':scope > button')] : [];
+        if (tiles.length === 0) problems.push('no product tiles found');
+
+        for (const tile of tiles) {
+          const allSpans = [...tile.querySelectorAll('span')];
+          const nameEl = tile.querySelector('[data-pos-tile-name]') || allSpans[0];
+          const stockEl = tile.querySelector('[data-pos-tile-stock]') || allSpans.find((s) => {
+            const t = (s.textContent || '').trim();
+            return t === 'Habis' || t.startsWith('Stok ');
+          });
+          const qtyEl = tile.querySelector('[data-pos-tile-qty]') || allSpans.find((s) => {
+            const t = (s.textContent || '').trim();
+            return /^\\d+$/.test(t) && s !== nameEl && s !== stockEl;
+          });
+          if (!tile.querySelector('[data-pos-stock-bar]')) {
+            problems.push('tile stock indicator bar missing: ' + (nameEl ? nameEl.textContent.trim() : 'tile'));
+          }
+          if (nameEl && stockEl) {
+            const nr = nameEl.getBoundingClientRect();
+            const sr = stockEl.getBoundingClientRect();
+            if (intersects(nr, sr)) problems.push('tile name overlaps stock: ' + nameEl.textContent.trim());
+            if (qtyEl) {
+              const qr = qtyEl.getBoundingClientRect();
+              if (intersects(qr, sr)) problems.push('tile qty badge overlaps stock: ' + nameEl.textContent.trim());
+              if (intersects(qr, nr)) problems.push('tile qty badge overlaps name: ' + nameEl.textContent.trim());
+              if (gridRect && (qr.top < gridRect.top - 1 || qr.right > gridRect.right + 1)) {
+                problems.push('tile qty badge clipped by scroll box: ' + nameEl.textContent.trim());
+              }
+            }
+          }
+        }
+
+        const prodSection = document.querySelector('section[aria-label="Produk"]');
+        const cart = document.querySelector('section[aria-label="Keranjang"]');
+        const bar = document.querySelector('button[data-pos-mobile-cart-bar]');
+        const scanBtn = [...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.textContent || '').trim().includes('Scan barcode'));
+        const manualBtn = [...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.textContent || '').trim().includes('Item manual'));
+        const searchInput = document.querySelector('input[aria-label="Cari produk atau scan barcode"]');
+
+        if (isDesktop) {
+          if (bar && bar.offsetParent !== null) problems.push('mobile cart bar visible on desktop');
+          if (!cart || !prodSection) {
+            problems.push('missing product or cart section on desktop');
+          } else {
+            const pr = prodSection.getBoundingClientRect();
+            const cr = cart.getBoundingClientRect();
+            if (cr.width <= 0 || cr.left < pr.right - 2) {
+              problems.push('cart not positioned beside products on desktop');
+            }
+          }
+          if (!scanBtn || scanBtn.getBoundingClientRect().width < 90 || !manualBtn || manualBtn.getBoundingClientRect().width < 90) {
+            problems.push('desktop action buttons must keep full text labels');
+          }
+        } else {
+          if (!bar || bar.offsetParent === null) {
+            problems.push('compact mobile cart bar missing on < 1024px');
+          } else {
+            const br = bar.getBoundingClientRect();
+            if (!bar.innerText.includes('105.000')) problems.push('mobile cart bar missing formatted total');
+            const nav = document.querySelector('nav[aria-label="Navigasi cepat mobile"]');
+            if (nav && getComputedStyle(nav).display !== 'none') {
+              const nr = nav.getBoundingClientRect();
+              if (br.bottom > nr.top - 1) {
+                problems.push('mobile cart bar overlaps bottom nav: bar.bottom=' + Math.round(br.bottom) + ' nav.top=' + Math.round(nr.top));
+              }
+            }
+            if (${vp.height} <= 660 && tiles.length >= 2) {
+              const row1Visible = tiles.slice(0, 2).every((t) => t.getBoundingClientRect().bottom <= br.top + 4);
+              if (!row1Visible) problems.push('first product tile row covered by compact mobile bar on 360x640');
+            }
+          }
+          if (isPhone && searchInput && scanBtn && manualBtn) {
+            const ir = searchInput.getBoundingClientRect();
+            const sr = scanBtn.getBoundingClientRect();
+            const mr = manualBtn.getBoundingClientRect();
+            if (Math.abs(sr.top - ir.top) >= 8 || Math.abs(mr.top - ir.top) >= 8) {
+              problems.push('phone search and action buttons not on the same compact row');
+            }
+            if (sr.height < 44 || sr.width < 44 || mr.height < 44 || mr.width < 44) {
+              problems.push('phone compact action button below 44px tap target');
+            }
+          }
+          if (cart && getComputedStyle(cart).display !== 'none') {
+            problems.push('cart sheet should start collapsed on mobile/tablet');
+          }
+        }
+        return problems;
+      })()`);
+      if (preCheck.length > 0) {
+        throw new Error(preCheck.join('; '));
+      }
+
+      if (vp.width < 1024) {
+        await evaluate(`document.querySelector('button[data-pos-mobile-cart-bar]').click()`);
+        await inCart('Kertas HVS A4');
+      }
+
+      const cartCheck = await evaluate(`(() => {
+        const problems = [];
+        const intersects = (a, b) => !(a.right <= b.left + 0.5 || a.left >= b.right - 0.5 || a.bottom <= b.top + 0.5 || a.top >= b.bottom - 0.5);
+        const cart = document.querySelector('section[aria-label="Keranjang"]');
+        if (!cart || getComputedStyle(cart).display === 'none') {
+          return ['cart panel not visible'];
+        }
+        const cr = cart.getBoundingClientRect();
+        if (cart.scrollWidth > cart.clientWidth + 1) {
+          problems.push('cart horizontal overflow: ' + cart.scrollWidth + ' > ' + cart.clientWidth);
+        }
+        if (${vp.width} < 1024 && cr.bottom > window.innerHeight + 1) {
+          problems.push('mobile cart sheet exceeds viewport bottom: ' + Math.round(cr.bottom));
+        }
+        const rows = [...cart.querySelectorAll('ul > li')];
+        if (rows.length === 0) problems.push('cart row missing');
+        for (const row of rows) {
+          if (row.scrollWidth > row.clientWidth + 1) {
+            problems.push('cart row horizontal overflow: ' + row.scrollWidth + ' > ' + row.clientWidth);
+          }
+          const nameEl = row.querySelector('[data-pos-cart-name]') || row.querySelector('p');
+          const unitEl = row.querySelector('[data-pos-cart-unit]') || row.querySelectorAll('p')[1];
+          const minusBtn = row.querySelector('button[aria-label^="Kurangi "]');
+          const trashBtn = row.querySelector('button[aria-label^="Hapus "]');
+          if (nameEl && nameEl.getBoundingClientRect().width < 120) {
+            problems.push('cart name too narrow: ' + Math.round(nameEl.getBoundingClientRect().width) + 'px');
+          }
+          if (unitEl && minusBtn && intersects(unitEl.getBoundingClientRect(), minusBtn.getBoundingClientRect())) {
+            problems.push('cart unit price overlaps minus button');
+          }
+          if (trashBtn && trashBtn.getBoundingClientRect().right > cr.right + 1) {
+            problems.push('cart trash button overflows card border');
+          }
+        }
+        const payBtns = [...cart.querySelectorAll('button')].filter((b) => ['Tunai', 'QRIS', 'Transfer', 'E-Wallet'].includes(b.textContent.trim()));
+        if (payBtns.length !== 4) problems.push('missing payment buttons inside cart');
+        for (const pb of payBtns) {
+          if (pb.getBoundingClientRect().bottom > cr.bottom + 1) {
+            problems.push('payment button clipped outside cart card: ' + pb.textContent.trim());
+          }
+          if (${vp.width} >= 1024 && pb.getBoundingClientRect().bottom > window.innerHeight + 1) {
+            problems.push('payment button below fold at y=0: ' + pb.textContent.trim());
+          }
+        }
+        return problems;
+      })()`);
+      if (cartCheck.length > 0) {
+        throw new Error(cartCheck.join('; '));
+      }
+
+      await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((b) => b.textContent.trim() === 'Tunai').click()`);
+      await waitUntil(`!!document.querySelector('[role="dialog"]') && document.body.innerText.includes('Uang pas')`, 'cash dialog');
+
+      const dlgCheck = await evaluate(`(() => {
+        const problems = [];
+        const dlg = document.querySelector('[role="dialog"]');
+        const card = dlg?.firstElementChild;
+        if (!card) return ['dialog card missing'];
+        const cardRect = card.getBoundingClientRect();
+        const scrollBody = [...card.children].find((el) => getComputedStyle(el).overflowY === 'auto') || card.children[1];
+        const scrollRect = scrollBody ? scrollBody.getBoundingClientRect() : cardRect;
+
+        const changeEl = [...card.querySelectorAll('span, p')].find((el) => (el.textContent || '').trim() === 'Kembalian');
+        if (!changeEl) {
+          problems.push('Kembalian label missing');
+        } else {
+          const chRect = changeEl.getBoundingClientRect();
+          const inScroll = scrollBody && scrollBody.contains(changeEl);
+          const maxBottom = inScroll ? scrollRect.bottom + 1 : cardRect.bottom + 1;
+          if (chRect.top < cardRect.top - 1 || chRect.bottom > maxBottom) {
+            problems.push('Kembalian hidden below fold without scrolling');
+          }
+        }
+
+        const key1 = [...card.querySelectorAll('button')].find((b) => b.textContent.trim() === '1');
+        const key9 = [...card.querySelectorAll('button')].find((b) => b.textContent.trim() === '9');
+        const key0 = card.querySelector('button[aria-label="0"]');
+        const backBtn = card.querySelector('button[aria-label="Hapus satu angka"]');
+        if (!key1 || !key9 || !key0 || !backBtn) {
+          problems.push('keypad buttons missing');
+        } else {
+          if (key1.getBoundingClientRect().bottom > scrollRect.bottom + 1) {
+            problems.push('keypad row 1 clipped at bottom of dialog scroll area');
+          }
+          if (key9.getBoundingClientRect().bottom > scrollRect.bottom + 1) {
+            problems.push('keypad row 3 clipped at bottom of dialog scroll area');
+          }
+          if (${vp.height} >= 760) {
+            if (key0.getBoundingClientRect().bottom > scrollRect.bottom + 1 || backBtn.getBoundingClientRect().bottom > scrollRect.bottom + 1) {
+              problems.push('keypad bottom row clipped on desktop/tablet dialog');
+            }
+          }
+        }
+        return problems;
+      })()`);
+      if (dlgCheck.length > 0) {
+        throw new Error(dlgCheck.join('; '));
+      }
+
+      await clickText('Tutup');
+      if (vp.width < 1024) {
+        await clickText('Tutup keranjang', { exact: true });
+        await waitUntil(
+          `(() => {
+            const cart = document.querySelector('section[aria-label="Keranjang"]');
+            return !cart || getComputedStyle(cart).display === 'none';
+          })()`,
+          'cart sheet closed',
+        );
+      }
+    });
+  }
+  state.productCount = 0;
+
+  // Restore desktop viewport for any optional --measure benchmark after the layout matrix.
+  await send(
+    'Emulation.setDeviceMetricsOverride',
+    { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false },
+    sid,
+  );
 
   // Sizes of catalog to time the search on, when asked:
   //   node scripts/pos-browser-check/run.mjs --measure 500,2000,5000

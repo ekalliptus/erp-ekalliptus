@@ -415,13 +415,13 @@ const catalogErrorMessage = computed(() =>
     description="Role akun Anda tidak memiliki izin finance:view."
   />
 
-  <div v-else class="space-y-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+  <div v-else class="space-y-3 sm:space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
       <div>
-        <h2 class="font-display text-lg font-bold text-text-primary">
+        <h2 class="font-display text-base font-bold text-text-primary sm:text-lg">
           Kasir / Point of Sale (POS)
         </h2>
-        <p class="text-xs text-text-secondary">
+        <p class="hidden text-xs text-text-secondary sm:block">
           Penjualan terhubung ke stok Inventaris dan masuk otomatis ke akun kas.
         </p>
       </div>
@@ -429,13 +429,13 @@ const catalogErrorMessage = computed(() =>
       <div
         role="tablist"
         aria-label="Mode kasir dan laporan"
-        class="inline-flex rounded-lg border border-border bg-surface p-1"
+        class="grid w-full grid-cols-2 rounded-lg border border-border bg-surface p-1 sm:inline-flex sm:w-auto"
       >
         <button
           type="button"
           role="tab"
           :aria-selected="tab === 'pos'"
-          class="inline-flex h-11 items-center gap-1.5 rounded-md px-3 text-xs font-semibold sm:h-8"
+          class="inline-flex h-11 items-center justify-center gap-1.5 rounded-md px-3 text-xs font-semibold sm:h-9"
           :class="
             tab === 'pos' ? 'bg-accent text-on-accent' : 'text-text-secondary hover:text-text-primary'
           "
@@ -448,7 +448,7 @@ const catalogErrorMessage = computed(() =>
           type="button"
           role="tab"
           :aria-selected="tab === 'reports'"
-          class="inline-flex h-11 items-center gap-1.5 rounded-md px-3 text-xs font-semibold sm:h-8"
+          class="inline-flex h-11 items-center justify-center gap-1.5 rounded-md px-3 text-xs font-semibold sm:h-9"
           :class="
             tab === 'reports'
               ? 'bg-accent text-on-accent'
@@ -483,14 +483,13 @@ const catalogErrorMessage = computed(() =>
       </button>
     </div>
 
-    <div v-if="tab === 'pos'" class="flex min-h-0 flex-1 flex-col gap-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <p class="text-sm text-text-secondary">Penjualan mengurangi stok dan masuk ke akun kas.</p>
-        <label v-if="warehouses.length > 1" class="flex items-center gap-2 text-sm text-text-secondary">
+    <div v-if="tab === 'pos'" class="flex min-h-0 flex-1 flex-col gap-3 sm:gap-4">
+      <div v-if="warehouses.length > 1" class="flex items-center justify-end">
+        <label class="flex items-center gap-2 text-xs text-text-secondary sm:text-sm">
           Gudang
           <select
             :value="activeWarehouseId"
-            class="min-h-11 rounded-lg border border-border-strong bg-surface px-3 text-sm text-text-primary"
+            class="min-h-11 rounded-lg border border-border-strong bg-surface px-3 text-xs text-text-primary sm:text-sm"
             @change="handleWarehouseChange"
           >
             <option v-for="w in warehouses" :key="w.id" :value="w.id">

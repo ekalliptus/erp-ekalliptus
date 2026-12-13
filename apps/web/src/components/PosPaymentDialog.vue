@@ -58,10 +58,22 @@ function accept() {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (props.submitting) return;
+  if (e.key === 'Escape') {
+    if (props.method === 'cash' && digits.value.length > 0) {
+      press('clear');
+    } else {
+      emit('close');
+    }
+    return;
+  }
   if (props.method !== 'cash') return;
   if (/^\d$/.test(e.key)) press(e.key);
   else if (e.key === 'Backspace') press('back');
-  else if (e.key === 'Escape') press('clear');
+}
+
+function requestClose() {
+  if (!props.submitting) emit('close');
 }
 
 onMounted(() => window.addEventListener('keydown', onKeydown));
@@ -69,61 +81,61 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
 </script>
 
 <template>
-  <div class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-labelledby="pos-pay-title" @click.self="emit('close')">
-    <div class="flex max-h-[92dvh] w-full max-w-lg flex-col rounded-t-2xl bg-surface sm:rounded-2xl">
-      <header class="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+  <div class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-labelledby="pos-pay-title" @click.self="requestClose">
+    <div class="flex max-h-[94dvh] w-full max-w-lg flex-col rounded-t-2xl bg-surface sm:max-h-[92dvh] sm:rounded-2xl">
+      <header class="flex items-center justify-between gap-3 border-b border-border px-4 py-2 sm:px-5 sm:py-3">
         <div class="min-w-0">
-          <p class="text-sm text-text-secondary">Pembayaran</p>
-          <h2 id="pos-pay-title" class="flex items-center gap-2 text-lg font-bold text-text-primary">
+          <p class="text-xs text-text-secondary sm:text-sm">Pembayaran</p>
+          <h2 id="pos-pay-title" class="flex items-center gap-2 text-base font-bold text-text-primary sm:text-lg">
             <component :is="METHOD_ICONS[method]" class="h-5 w-5 text-accent" aria-hidden="true" />
             {{ METHOD_LABELS[method] }}
           </h2>
         </div>
-        <button type="button" class="flex h-11 w-11 items-center justify-center rounded-lg text-text-secondary hover:bg-surface-subtle hover:text-text-primary" aria-label="Tutup" @click="emit('close')">
+        <button
+          type="button"
+          class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-text-secondary hover:bg-surface-subtle hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+          :disabled="submitting"
+          aria-label="Tutup"
+          @click="requestClose"
+        >
           <X class="h-5 w-5" aria-hidden="true" />
         </button>
       </header>
 
-      <div class="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
+      <div class="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-4 py-2 sm:space-y-2.5 sm:px-5 sm:py-3">
         <div class="text-center">
-          <p class="text-sm text-text-secondary">Total tagihan</p>
-          <p class="font-mono text-4xl font-bold tabular-nums text-text-primary">{{ formatRupiah(total) }}</p>
+          <p class="text-xs text-text-secondary sm:text-sm">Total tagihan</p>
+          <p class="font-mono text-2xl font-bold tabular-nums text-text-primary sm:text-3xl">{{ formatRupiah(total) }}</p>
         </div>
 
-        <ul v-if="cart.length" class="max-h-24 divide-y divide-border overflow-y-auto rounded-lg border border-border px-3 text-sm">
-          <li v-for="item in cart" :key="item.key" class="flex justify-between gap-3 py-1.5">
+        <ul v-if="cart.length" class="max-h-16 divide-y divide-border overflow-y-auto rounded-lg border border-border px-3 text-xs sm:max-h-20 sm:text-sm">
+          <li v-for="item in cart" :key="item.key" class="flex justify-between gap-3 py-1 sm:py-1.5">
             <span class="min-w-0 truncate text-text-secondary">{{ item.qty }}× {{ item.item_name }}</span>
             <span class="font-mono tabular-nums text-text-primary">{{ formatRupiah(item.unit_price * item.qty) }}</span>
           </li>
         </ul>
 
         <template v-if="method === 'cash'">
-          <div class="rounded-xl bg-surface-subtle px-4 py-3">
-            <p class="text-sm text-text-secondary">Uang diterima</p>
-            <p class="mt-1 text-right font-mono text-3xl font-bold tabular-nums" :class="paid > 0 ? 'text-text-primary' : 'text-text-muted'">
-              {{ paid > 0 ? formatRupiah(paid) : 'Rp0' }}
+          <div class="flex items-baseline justify-between gap-3 rounded-xl bg-surface-subtle px-3.5 py-2 sm:px-4 sm:py-2.5">
+            <p class="shrink-0 text-xs text-text-secondary sm:text-sm">Uang diterima</p>
+            <p class="min-w-0 truncate text-right font-mono text-xl font-bold tabular-nums sm:text-3xl" :class="paid > 0 ? 'text-text-primary' : 'text-text-muted'">
+              {{ paid > 0 ? formatRupiah(paid) : formatRupiah(0) }}
             </p>
           </div>
 
-          <div class="flex flex-wrap gap-2">
-            <button v-for="amount in quickAmounts" :key="amount" type="button" class="min-h-11 rounded-lg border border-border-strong bg-surface px-3 text-sm font-semibold tabular-nums text-text-primary hover:border-accent" @click="digits = String(amount)">
+          <div class="flex flex-wrap gap-1.5 sm:gap-2">
+            <button v-for="amount in quickAmounts" :key="amount" type="button" class="min-h-11 rounded-lg border border-border-strong bg-surface px-3 text-xs font-semibold tabular-nums text-text-primary hover:border-accent sm:text-sm" @click="digits = String(amount)">
               {{ amount === total ? 'Uang pas' : formatRupiah(amount) }}
             </button>
           </div>
 
-          <div class="grid grid-cols-3 gap-2">
-            <button v-for="key in ['1', '2', '3', '4', '5', '6', '7', '8', '9']" :key="key" type="button" class="h-12 rounded-xl border border-border-strong bg-surface font-mono text-2xl font-semibold text-text-primary hover:bg-surface-subtle active:bg-accent-soft min-[760px]:h-16" @click="press(key)">{{ key }}</button>
-            <button type="button" class="h-12 rounded-xl border border-border-strong bg-surface font-mono text-2xl font-semibold text-text-primary hover:bg-surface-subtle active:bg-accent-soft min-[760px]:h-16" aria-label="0" @click="press('0')">0</button>
-            <button type="button" class="col-span-2 flex h-12 items-center justify-center gap-2 rounded-xl border border-border-strong bg-surface text-text-secondary hover:bg-surface-subtle min-[760px]:h-16" aria-label="Hapus satu angka" @click="press('back')">
-              <Delete class="h-6 w-6" aria-hidden="true" />
+          <div class="grid grid-cols-3 gap-1.5 sm:gap-2">
+            <button v-for="key in ['1', '2', '3', '4', '5', '6', '7', '8', '9']" :key="key" type="button" class="h-11 rounded-xl border border-border-strong bg-surface font-mono text-xl font-semibold text-text-primary hover:bg-surface-subtle active:bg-accent-soft sm:h-12 sm:text-2xl" @click="press(key)">{{ key }}</button>
+            <button type="button" class="h-11 rounded-xl border border-border-strong bg-surface font-mono text-xl font-semibold text-text-primary hover:bg-surface-subtle active:bg-accent-soft sm:h-12 sm:text-2xl" aria-label="0" @click="press('0')">0</button>
+            <button type="button" class="col-span-2 flex h-11 items-center justify-center gap-2 rounded-xl border border-border-strong bg-surface text-text-secondary hover:bg-surface-subtle sm:h-12" aria-label="Hapus satu angka" @click="press('back')">
+              <Delete class="h-5 w-5 sm:h-6 sm:w-6" aria-hidden="true" />
             </button>
           </div>
-
-          <div class="flex items-baseline justify-between rounded-xl px-1">
-            <span class="text-base text-text-secondary">Kembalian</span>
-            <span class="font-mono text-3xl font-bold tabular-nums" :class="shortBy > 0 ? 'text-text-muted' : 'text-accent'">{{ formatRupiah(change) }}</span>
-          </div>
-          <p v-if="shortBy > 0" class="text-sm font-semibold text-danger">Kurang {{ formatRupiah(shortBy) }}</p>
         </template>
 
         <p v-else class="rounded-xl bg-surface-subtle px-4 py-3 text-sm text-text-secondary">
@@ -135,11 +147,15 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
         </p>
       </div>
 
-      <div class="shrink-0 border-t border-border p-4">
-        <button type="button" class="flex min-h-14 w-full items-center justify-center rounded-xl bg-accent px-4 text-lg font-bold text-on-accent hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50" :disabled="Boolean(reason) || submitting" @click="accept">
+      <div class="shrink-0 space-y-1.5 border-t border-border px-4 py-2.5 sm:space-y-2 sm:px-5 sm:py-3">
+        <div v-if="method === 'cash'" data-pos-change-row class="flex items-baseline justify-between gap-2 px-0.5">
+          <span class="text-sm font-medium text-text-secondary sm:text-base">Kembalian</span>
+          <span class="font-mono text-xl font-bold tabular-nums sm:text-2xl" :class="shortBy > 0 ? 'text-text-muted' : 'text-accent'">{{ formatRupiah(change) }}</span>
+        </div>
+        <button type="button" class="flex min-h-12 w-full items-center justify-center rounded-xl bg-accent px-4 text-base font-bold text-on-accent hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-14 sm:text-lg" :disabled="Boolean(reason) || submitting" @click="accept">
           {{ submitting ? 'Menyimpan…' : method === 'cash' ? `Terima ${formatRupiah(paid > 0 ? paid : total)}` : `Konfirmasi ${METHOD_LABELS[method]}` }}
         </button>
-        <p v-if="reason" class="mt-2 text-center text-sm font-semibold text-danger" role="alert">{{ reason }}</p>
+        <p v-if="reason" class="text-center text-xs font-semibold text-danger sm:text-sm" role="alert">{{ reason }}</p>
       </div>
     </div>
   </div>
