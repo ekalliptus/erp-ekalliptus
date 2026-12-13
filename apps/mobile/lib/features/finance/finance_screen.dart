@@ -8,43 +8,10 @@ import '../../core/theme/eucalyptus_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../common/erp_widgets.dart';
 import '../common/shimmer_skeleton.dart';
+import '../pos/pos_register_screen.dart';
+import '../shell/floating_nav_shell.dart';
 
 enum _PosTab { pos, reports }
-
-class _CartLine {
-  final String key;
-  final String? inventoryItemId;
-  final String? sku;
-  final String itemName;
-  final String unit;
-  final int unitPrice;
-  final int qty;
-  final int? maxStock;
-
-  const _CartLine({
-    required this.key,
-    required this.inventoryItemId,
-    required this.sku,
-    required this.itemName,
-    required this.unit,
-    required this.unitPrice,
-    required this.qty,
-    required this.maxStock,
-  });
-
-  _CartLine copyWith({int? qty, int? maxStock}) {
-    return _CartLine(
-      key: key,
-      inventoryItemId: inventoryItemId,
-      sku: sku,
-      itemName: itemName,
-      unit: unit,
-      unitPrice: unitPrice,
-      qty: qty ?? this.qty,
-      maxStock: maxStock ?? this.maxStock,
-    );
-  }
-}
 
 class FinanceScreen extends ConsumerStatefulWidget {
   final ErpProfile profile;
@@ -59,16 +26,16 @@ class _FinanceScreenState extends ConsumerState<FinanceScreen> {
   _PosTab _tab = _PosTab.pos;
   bool _loading = true;
   String? _error;
-  Map<String, dynamic>? _catalog;
   Map<String, dynamic>? _salesData;
   int _observedVersion = 0;
 
-  String _search = '';
+  /// The catalog as last read. Kept while another warehouse's is loading, so the chips that
+  /// switch warehouses stay on screen.
+  PosCatalog? _lastCatalog;
+
   String? _selectedWarehouseId;
   String _statusFilter = '';
   final String _methodFilter = '';
-  final List<_CartLine> _cart = [];
-  final TextEditingController _searchCtrl = TextEditingController();
 
   @override
   void initState() {
@@ -77,45 +44,43 @@ class _FinanceScreenState extends ConsumerState<FinanceScreen> {
     _load();
   }
 
-  @override
-  void dispose() {
-    _searchCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  /// Reads the sales again, and has the catalog behind the tiles read again.
+  ///
+  /// [quietly] keeps what is on screen while reading, so a refresh right after a sale does not
+  /// replace the register with a skeleton; a failure then leaves the old numbers in place.
+  Future<void> _load({bool quietly = false}) async {
+    if (!quietly) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    // The tiles keep their own copy of the stock, so the catalog they were built from is read
+    // again. Nothing is on screen yet on the first read, and another warehouse is read afresh
+    // when it is picked.
+    if (_salesData != null) {
+      ref.invalidate(posCatalogProvider(_selectedWarehouseId ?? ''));
+    }
     try {
       final api = ref.read(apiClientProvider);
-      final results = await Future.wait([
-        api.fetchPosCatalog(),
-        api.fetchPosSales(
-          status: _statusFilter.isEmpty ? null : _statusFilter,
-          paymentMethod: _methodFilter.isEmpty ? null : _methodFilter,
-        ),
-      ]);
+      final salesData = await api.fetchPosSales(
+        status: _statusFilter.isEmpty ? null : _statusFilter,
+        paymentMethod: _methodFilter.isEmpty ? null : _methodFilter,
+      );
       if (!mounted) return;
-      final catalog = results[0];
-      final whList = (catalog['warehouses'] as List<dynamic>?) ?? const [];
-      final defaultWh = catalog['default_warehouse_id']?.toString() ??
-          (whList.isNotEmpty ? (whList.first as Map<String, dynamic>)['id']?.toString() : null);
 
       setState(() {
-        _catalog = catalog;
-        _salesData = results[1];
-        _selectedWarehouseId ??= defaultWh;
+        _salesData = salesData;
         _loading = false;
       });
     } catch (err) {
-      if (mounted) {
-        setState(() {
-          _error = err.toString();
-          _loading = false;
-        });
-      }
+      if (!mounted) return;
+      // A quiet refresh that fails keeps the old numbers on screen; the cashier is not pulled
+      // away from the receipt by a full-page error.
+      setState(() {
+        if (!quietly) _error = err.toString();
+        _loading = false;
+      });
     }
   }
 
@@ -126,161 +91,17 @@ class _FinanceScreenState extends ConsumerState<FinanceScreen> {
     ref.invalidate(sessionProfileProvider);
   }
 
-  int _stockForProduct(Map<String, dynamic> p) {
-    final byWh = (p['stocks_by_warehouse'] as Map<String, dynamic>?) ?? const {};
-    if (_selectedWarehouseId != null && _selectedWarehouseId!.isNotEmpty) {
-      return (byWh[_selectedWarehouseId] as num?)?.toInt() ?? 0;
-    }
-    return (p['total_stock'] as num?)?.toInt() ?? 0;
-  }
-
-  void _addProductToCart(Map<String, dynamic> p) {
-    final avail = _stockForProduct(p);
-    if (avail <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Stok ${p['name']} di gudang terpilih habis.')),
+  /// Opens the camera and returns what it read, or null when cancelled.
+  Future<String?> _scanProductBarcode() => showBarcodeScannerSheet(
+        context,
+        title: 'Scan Barcode / SKU Kasir',
       );
-      return;
-    }
-    final price = int.tryParse((p['sell_price'] ?? '0').toString()) ?? 0;
-    if (price <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Harga jual ${p['name']} belum diatur (> Rp 0) di Inventaris.')),
-      );
-      return;
-    }
 
-    final itemId = p['id'].toString();
-    final idx = _cart.indexWhere((c) => c.inventoryItemId == itemId);
-    if (idx >= 0) {
-      final current = _cart[idx];
-      if (current.qty + 1 > avail) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Stok ${p['name']} tersisa $avail ${p['unit']}.')),
-        );
-        return;
-      }
-      setState(() {
-        _cart[idx] = current.copyWith(qty: current.qty + 1, maxStock: avail);
-      });
-    } else {
-      setState(() {
-        _cart.add(
-          _CartLine(
-            key: 'inv-$itemId',
-            inventoryItemId: itemId,
-            sku: p['sku']?.toString(),
-            itemName: (p['name'] ?? 'Produk').toString(),
-            unit: (p['unit'] ?? 'pcs').toString(),
-            unitPrice: price,
-            qty: 1,
-            maxStock: avail,
-          ),
-        );
-      });
-    }
-    HapticFeedback.selectionClick();
-  }
-
-  Future<void> _scanProductBarcode() async {
-    final code = await showBarcodeScannerSheet(
-      context,
-      title: 'Scan Barcode / SKU Kasir',
-    );
-    if (!mounted || code == null || code.trim().isEmpty) return;
-    final clean = code.trim().toLowerCase();
-    final products = (_catalog?['products'] as List<dynamic>?) ?? const [];
-    Map<String, dynamic>? match;
-    for (final raw in products) {
-      final p = raw as Map<String, dynamic>;
-      final barcode = (p['barcode'] ?? '').toString().toLowerCase();
-      final sku = (p['sku'] ?? '').toString().toLowerCase();
-      if (barcode == clean || sku == clean) {
-        match = p;
-        break;
-      }
-    }
-    if (match != null) {
-      _addProductToCart(match);
-    } else {
-      setState(() {
-        _search = code.trim();
-        _searchCtrl.text = code.trim();
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Kode "$code" tidak cocok persis dengan katalog.')),
-      );
-    }
-  }
-
-  Future<void> _openManualItemSheet() async {
-    final created = await showModalBottomSheet<_CartLine>(
-      context: context,
-      useRootNavigator: true,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => const _ManualItemSheet(),
-    );
-    if (created != null && mounted) {
-      setState(() => _cart.add(created));
-    }
-  }
-
-  void _updateCartQty(String key, int nextQty) {
-    setState(() {
-      final idx = _cart.indexWhere((c) => c.key == key);
-      if (idx < 0) return;
-      if (nextQty <= 0) {
-        _cart.removeAt(idx);
-        return;
-      }
-      final current = _cart[idx];
-      if (current.maxStock != null && nextQty > current.maxStock!) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Stok ${current.itemName} tersisa ${current.maxStock} ${current.unit}.'),
-          ),
-        );
-        return;
-      }
-      _cart[idx] = current.copyWith(qty: nextQty);
-    });
-  }
-
-  Future<void> _openCheckoutSheet() async {
-    if (_cart.isEmpty) return;
-    final accounts = (_catalog?['accounts'] as List<dynamic>?) ?? const [];
-    if (accounts.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Belum ada akun kas/rekening aktif.')),
-      );
-      return;
-    }
-
-    final result = await showModalBottomSheet<Map<String, dynamic>>(
-      context: context,
-      useRootNavigator: true,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => _PosCheckoutSheet(
-        cart: _cart,
-        accounts: accounts,
-        warehouseId: _selectedWarehouseId,
-        onQtyChanged: _updateCartQty,
-      ),
-    );
-
-    if (result != null && mounted) {
-      setState(() => _cart.clear());
-      _markDataMutated();
-      await _load();
-      if (mounted && result['sale'] is Map<String, dynamic>) {
-        final sale = result['sale'] as Map<String, dynamic>;
-        await _openReceiptSheet(sale);
-      }
-    }
+  /// The register saved a sale: read the numbers again behind the receipt, then show it.
+  Future<void> _onPosSale(Map<String, dynamic> sale) async {
+    _markDataMutated();
+    await _load(quietly: true);
+    if (mounted) await _openReceiptSheet(sale);
   }
 
   Future<void> _openReceiptSheet(Map<String, dynamic> sale) async {
@@ -336,6 +157,14 @@ class _FinanceScreenState extends ConsumerState<FinanceScreen> {
       );
     }
 
+    // One read of the catalog serves both the tiles and this screen's warehouse chips. It is
+    // followed while the sales are still loading, so the tiles are ready when they appear.
+    final warehouseId = _selectedWarehouseId ?? '';
+    ref.listen(posCatalogProvider(warehouseId), (previous, next) {
+      final catalog = next.asData?.value;
+      if (catalog != null && mounted) setState(() => _lastCatalog = catalog);
+    });
+
     if (_loading) return const FinanceSkeleton();
     if (_error != null) {
       return Padding(
@@ -344,522 +173,406 @@ class _FinanceScreenState extends ConsumerState<FinanceScreen> {
       );
     }
 
-    final warehouses = (_catalog?['warehouses'] as List<dynamic>?) ?? const [];
-    final products = (_catalog?['products'] as List<dynamic>?) ?? const [];
+    final warehouses = _lastCatalog?.warehouses ?? const <Map<String, dynamic>>[];
+    // The warehouse sold from: the chosen one, or the shop's default.
+    final selectedWarehouseId =
+        _selectedWarehouseId ?? _lastCatalog?.defaultWarehouseId;
     final canCreate = widget.profile.hasPermission('finance', 'create');
-
-    final q = _search.trim().toLowerCase();
-    final filteredProducts = products.where((raw) {
-      if (q.isEmpty) return true;
-      final p = raw as Map<String, dynamic>;
-      return (p['name'] ?? '').toString().toLowerCase().contains(q) ||
-          (p['sku'] ?? '').toString().toLowerCase().contains(q) ||
-          (p['barcode'] ?? '').toString().toLowerCase().contains(q);
-    }).toList(growable: false);
-
-    final cartItemCount = _cart.fold<int>(0, (sum, c) => sum + c.qty);
-    final cartSubtotal = _cart.fold<int>(0, (sum, c) => sum + (c.unitPrice * c.qty));
 
     final sales = (_salesData?['sales'] as List<dynamic>?) ?? const [];
     final report = (_salesData?['report'] as Map<String, dynamic>?) ?? const {};
     final topProducts = (report['top_products'] as List<dynamic>?) ?? const [];
     final accounts = (report['accounts'] as List<dynamic>?) ?? const [];
-    final byMethod = (report['by_payment_method'] as Map<String, dynamic>?) ?? const {};
+    final byMethod =
+        (report['by_payment_method'] as Map<String, dynamic>?) ?? const {};
 
-    return Stack(
+    return Column(
       children: [
-        RefreshIndicator(
-          onRefresh: _load,
-          child: CustomScrollView(
-            slivers: [
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(
-                  16,
-                  14,
-                  16,
-                  (_tab == _PosTab.pos && _cart.isNotEmpty ? 184.0 : 124.0) +
-                      MediaQuery.paddingOf(context).bottom,
+        // The tabs stay put; only the content below them changes.
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+          child: Container(
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: t.surface,
+              borderRadius: BorderRadius.circular(t.radiusMd),
+              border: Border.all(color: t.border),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _PosTabButton(
+                    icon: Icons.point_of_sale_rounded,
+                    label: 'Kasir / POS',
+                    selected: _tab == _PosTab.pos,
+                    onTap: () => setState(() => _tab = _PosTab.pos),
+                  ),
                 ),
-                sliver: SliverList(
-                  delegate: SliverChildListDelegate([
-                    // Segmented tab Kasir vs Laporan
-                    Container(
-                      padding: const EdgeInsets.all(4),
-                      decoration: BoxDecoration(
-                        color: t.surface,
-                        borderRadius: BorderRadius.circular(t.radiusMd),
-                        border: Border.all(color: t.border),
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: _PosTabButton(
-                              icon: Icons.point_of_sale_rounded,
-                              label: 'Kasir / POS',
-                              selected: _tab == _PosTab.pos,
-                              onTap: () => setState(() => _tab = _PosTab.pos),
-                            ),
-                          ),
-                          Expanded(
-                            child: _PosTabButton(
-                              icon: Icons.assessment_outlined,
-                              label: 'Laporan & Riwayat',
-                              selected: _tab == _PosTab.reports,
-                              onTap: () => setState(() => _tab = _PosTab.reports),
-                            ),
-                          ),
-                        ],
-                      ),
+                Expanded(
+                  child: _PosTabButton(
+                    icon: Icons.assessment_outlined,
+                    label: 'Laporan & Riwayat',
+                    selected: _tab == _PosTab.reports,
+                    onTap: () => setState(() => _tab = _PosTab.reports),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (_tab == _PosTab.pos)
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (warehouses.length > 1)
+                  SizedBox(
+                    height: 44,
+                    child: ListView.separated(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      scrollDirection: Axis.horizontal,
+                      itemCount: warehouses.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 8),
+                      itemBuilder: (_, idx) {
+                        final w = warehouses[idx];
+                        final id = w['id'].toString();
+                        return FilterChip(
+                          selected: selectedWarehouseId == id,
+                          label: Text((w['name'] ?? 'Gudang').toString()),
+                          onSelected: (_) =>
+                              setState(() => _selectedWarehouseId = id),
+                        );
+                      },
                     ),
-                    const SizedBox(height: 12),
-
-                    if (_tab == _PosTab.pos) ...[
-                      // Pencarian + Scan Barcode + Item Manual
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: _searchCtrl,
-                              onChanged: (v) => setState(() => _search = v),
-                              decoration: const InputDecoration(
-                                hintText: 'Cari produk, SKU, barcode...',
-                                prefixIcon: Icon(Icons.search, size: 20),
+                  ),
+                // The register fills the rest of the screen, so the cart is always within reach.
+                Expanded(
+                  child: _AboveDock(
+                    child: PosRegisterScreen(
+                      key: ValueKey('pos-$warehouseId'),
+                      canCreate: canCreate,
+                      warehouseId: warehouseId,
+                      onNotice: (message) => ScaffoldMessenger.of(context)
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(SnackBar(content: Text(message))),
+                      onSale: _onPosSale,
+                      onScanBarcode: _scanProductBarcode,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: _load,
+              child: CustomScrollView(
+                slivers: [
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(16, 0, 16,
+                        124.0 + MediaQuery.paddingOf(context).bottom),
+                    sliver: SliverList(
+                      delegate: SliverChildListDelegate([
+                        // TAB LAPORAN & RIWAYAT PENJUALAN
+                        ErpHeroCard(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Omzet Penjualan Hari Ini',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.white.withValues(alpha: 0.85),
+                                ),
                               ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          SizedBox(
-                            height: 46,
-                            width: 46,
-                            child: OutlinedButton(
-                              style: OutlinedButton.styleFrom(
-                                padding: EdgeInsets.zero,
+                              const SizedBox(height: 6),
+                              Text(
+                                formatRupiah(report['today_revenue'] ?? '0'),
+                                style: const TextStyle(
+                                  fontSize: 26,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white,
+                                ),
                               ),
-                              onPressed: _scanProductBarcode,
-                              child: const Icon(Icons.qr_code_scanner, size: 20),
-                            ),
-                          ),
-                          if (canCreate) ...[
-                            const SizedBox(width: 8),
-                            SizedBox(
-                              height: 46,
-                              child: FilledButton.tonalIcon(
-                                onPressed: _openManualItemSheet,
-                                icon: const Icon(Icons.add, size: 18),
-                                label: const Text('Manual'),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-
-                      if (warehouses.isNotEmpty) ...[
-                        const SizedBox(height: 10),
-                        SizedBox(
-                          height: 36,
-                          child: ListView.separated(
-                            scrollDirection: Axis.horizontal,
-                            itemCount: warehouses.length,
-                            separatorBuilder: (_, __) => const SizedBox(width: 8),
-                            itemBuilder: (_, idx) {
-                              final w = warehouses[idx] as Map<String, dynamic>;
-                              final id = w['id'].toString();
-                              final selected = _selectedWarehouseId == id;
-                              return FilterChip(
-                                selected: selected,
-                                label: Text((w['name'] ?? 'Gudang').toString()),
-                                onSelected: (_) => setState(() {
-                                  _selectedWarehouseId = id;
-                                  _cart.removeWhere((c) => c.inventoryItemId != null);
-                                }),
-                              );
-                            },
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 12),
-
-                      if (_cart.any((c) => c.inventoryItemId == null)) ...[
-                        Text(
-                          'Item Manual di Keranjang (${_cart.where((c) => c.inventoryItemId == null).length})',
-                          style: Theme.of(context).textTheme.titleSmall,
-                        ),
-                        const SizedBox(height: 6),
-                        for (final c in _cart.where((x) => x.inventoryItemId == null))
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 8),
-                            child: ErpListRowCard(
-                              leadingIcon: Icons.edit_note_rounded,
-                              leadingColor: t.accent,
-                              leadingBackground: t.accentSoft,
-                              title: c.itemName,
-                              subtitle: '${c.qty} ${c.unit} x ${formatRupiah(c.unitPrice)} (Manual)',
-                              trailing: Text(
-                                formatRupiah(c.qty * c.unitPrice),
-                                style: Theme.of(context).textTheme.labelLarge,
-                              ),
-                              onTap: _openCheckoutSheet,
-                            ),
-                          ),
-                        const SizedBox(height: 8),
-                      ],
-
-                      if (filteredProducts.isEmpty)
-                        ErpEmptyCard(
-                          title: 'Produk tidak ditemukan',
-                          description:
-                              'Tambah produk di Inventaris atau tekan tombol Manual untuk menjual item jasa/non-stok.',
-                          actionLabel: canCreate ? 'Tambah Item Manual' : null,
-                          onAction: canCreate ? _openManualItemSheet : null,
-                        )
-                      else
-                        for (final raw in filteredProducts) ...[
-                          Builder(
-                            builder: (ctx) {
-                              final p = raw as Map<String, dynamic>;
-                              final stock = _stockForProduct(p);
-                              final minStock = (p['min_stock'] as num?)?.toInt() ?? 0;
-                              final outOfStock = stock <= 0;
-                              final itemId = p['id'].toString();
-                              final cartIdx =
-                                  _cart.indexWhere((c) => c.inventoryItemId == itemId);
-                              final inCartQty = cartIdx >= 0 ? _cart[cartIdx].qty : 0;
-
-                              return Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: Opacity(
-                                  opacity: outOfStock ? 0.58 : 1,
-                                  child: ErpListRowCard(
-                                    leadingIcon: Icons.inventory_2_outlined,
-                                    leadingColor: outOfStock ? t.danger : t.accent,
-                                    leadingBackground:
-                                        outOfStock ? t.dangerSoft : t.accentSoft,
-                                    title: (p['name'] ?? 'Produk').toString(),
-                                    subtitle:
-                                        'SKU: ${p['sku']} · Stok $stock ${p['unit']}${stock <= minStock && !outOfStock ? ' (Menipis)' : ''}',
-                                    trailing: Column(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      crossAxisAlignment: CrossAxisAlignment.end,
-                                      children: [
-                                        Text(
-                                          formatRupiah(p['sell_price']),
-                                          style: TextStyle(
-                                            fontWeight: FontWeight.w700,
-                                            color: t.accentHover,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 3),
-                                        if (inCartQty > 0)
-                                          ErpBadge(
-                                            label: '${inCartQty}x di keranjang',
-                                            tone: ErpBadgeTone.info,
-                                          )
-                                        else
-                                          Text(
-                                            outOfStock ? 'Stok habis' : 'Tap +1',
-                                            style: Theme.of(ctx).textTheme.bodySmall,
-                                          ),
-                                      ],
-                                    ),
-                                    onTap: canCreate && !outOfStock
-                                        ? () => _addProductToCart(p)
-                                        : null,
+                              const SizedBox(height: 12),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                children: [
+                                  _HeroChip(
+                                    label:
+                                        '${report['today_count'] ?? 0} Struk Hari Ini',
                                   ),
-                                ),
-                              );
-                            },
-                          ),
-                        ],
-                    ] else ...[
-                      // TAB LAPORAN & RIWAYAT PENJUALAN
-                      ErpHeroCard(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Omzet Penjualan Hari Ini',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: Colors.white.withValues(alpha: 0.85),
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              formatRupiah(report['today_revenue'] ?? '0'),
-                              style: const TextStyle(
-                                fontSize: 26,
-                                fontWeight: FontWeight.w700,
-                                color: Colors.white,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 6,
-                              children: [
-                                _HeroChip(
-                                  label: '${report['today_count'] ?? 0} Struk Hari Ini',
-                                ),
-                                _HeroChip(
-                                  label:
-                                      'Rata-rata ${formatRupiah(report['today_avg_ticket'] ?? '0')}',
-                                ),
-                                _HeroChip(
-                                  label: 'Void: ${report['void_count'] ?? 0}',
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-
-                      Text(
-                        'Per Metode Bayar & Saldo Akun Kas',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 8),
-                      SizedBox(
-                        height: 108,
-                        child: ListView(
-                          scrollDirection: Axis.horizontal,
-                          children: [
-                            for (final m in ['cash', 'qris', 'transfer', 'ewallet']) ...[
-                              Container(
-                                width: 152,
-                                margin: const EdgeInsets.only(right: 10),
-                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                                decoration: BoxDecoration(
-                                  color: t.surface,
-                                  borderRadius: BorderRadius.circular(t.radiusMd),
-                                  border: Border.all(color: t.border),
-                                ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    Text(
-                                      _methodLabel(m),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context).textTheme.bodySmall,
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      formatRupiah((byMethod[m] as Map?)?['total'] ?? '0'),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context).textTheme.titleSmall,
-                                    ),
-                                    Text(
-                                      '${(byMethod[m] as Map?)?['count'] ?? 0} transaksi',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context).textTheme.bodySmall,
-                                    ),
-                                  ],
-                                ),
+                                  _HeroChip(
+                                    label:
+                                        'Rata-rata ${formatRupiah(report['today_avg_ticket'] ?? '0')}',
+                                  ),
+                                  _HeroChip(
+                                    label: 'Void: ${report['void_count'] ?? 0}',
+                                  ),
+                                ],
                               ),
                             ],
-                          ],
+                          ),
                         ),
-                      ),
-                      if (accounts.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: [
-                            for (final rawAcc in accounts)
-                              Builder(
-                                builder: (_) {
-                                  final acc = rawAcc as Map<String, dynamic>;
-                                  return ErpBadge(
-                                    label:
-                                        '${acc['name']}: ${formatRupiah(acc['balance'])}',
-                                    tone: ErpBadgeTone.success,
-                                  );
-                                },
-                              ),
-                          ],
-                        ),
-                      ],
+                        const SizedBox(height: 14),
 
-                      if (topProducts.isNotEmpty) ...[
-                        const SizedBox(height: 16),
                         Text(
-                          'Produk Terlaris',
+                          'Per Metode Bayar & Saldo Akun Kas',
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
                         const SizedBox(height: 8),
-                        for (final rawTp in topProducts)
-                          Builder(
-                            builder: (_) {
-                              final tp = rawTp as Map<String, dynamic>;
-                              return Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: ErpListRowCard(
-                                  leadingIcon: Icons.star_outline_rounded,
-                                  leadingColor: t.accent,
-                                  leadingBackground: t.accentSoft,
-                                  title: (tp['item_name'] ?? '').toString(),
-                                  subtitle: '${tp['qty_sold']} ${tp['unit']} terjual',
-                                  trailing: Text(
-                                    formatRupiah(tp['revenue']),
-                                    style: Theme.of(context).textTheme.labelLarge,
+                        SizedBox(
+                          height: 108,
+                          child: ListView(
+                            scrollDirection: Axis.horizontal,
+                            children: [
+                              for (final m in [
+                                'cash',
+                                'qris',
+                                'transfer',
+                                'ewallet'
+                              ]) ...[
+                                Container(
+                                  width: 152,
+                                  margin: const EdgeInsets.only(right: 10),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 12, vertical: 10),
+                                  decoration: BoxDecoration(
+                                    color: t.surface,
+                                    borderRadius:
+                                        BorderRadius.circular(t.radiusMd),
+                                    border: Border.all(color: t.border),
                                   ),
-                                ),
-                              );
-                            },
-                          ),
-                      ],
-
-                      const SizedBox(height: 16),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              'Riwayat Penjualan',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          DropdownButton<String>(
-                            value: _statusFilter,
-                            underline: const SizedBox.shrink(),
-                            items: const [
-                              DropdownMenuItem(value: '', child: Text('Semua Status')),
-                              DropdownMenuItem(value: 'completed', child: Text('Selesai')),
-                              DropdownMenuItem(value: 'void', child: Text('Void')),
-                            ],
-                            onChanged: (v) {
-                              setState(() => _statusFilter = v ?? '');
-                              _load();
-                            },
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-
-                      if (sales.isEmpty)
-                        ErpEmptyCard(
-                          title: 'Belum ada transaksi POS',
-                          description: 'Catat penjualan pertama melalui tab Kasir / POS.',
-                          actionLabel: 'Buka Kasir',
-                          onAction: () => setState(() => _tab = _PosTab.pos),
-                        )
-                      else
-                        for (final rawSale in sales)
-                          Builder(
-                            builder: (_) {
-                              final s = rawSale as Map<String, dynamic>;
-                              final isVoid = s['status'] == 'void';
-                              final items = (s['items'] as List<dynamic>?) ?? const [];
-                              return Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: ErpListRowCard(
-                                  leadingIcon: Icons.receipt_long_outlined,
-                                  leadingColor: isVoid ? t.danger : t.accent,
-                                  leadingBackground: isVoid ? t.dangerSoft : t.accentSoft,
-                                  title: '${s['sale_number']} · ${_methodLabel((s['payment_method'] ?? 'cash').toString())}',
-                                  subtitle:
-                                      '${formatShortDateTime(s['created_at']?.toString())} · ${items.length} item · ${s['cashier_name']}',
-                                  trailing: Column(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     mainAxisAlignment: MainAxisAlignment.center,
-                                    crossAxisAlignment: CrossAxisAlignment.end,
                                     children: [
                                       Text(
-                                        formatRupiah(s['total_amount']),
-                                        style: Theme.of(context).textTheme.labelLarge,
+                                        _methodLabel(m),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall,
                                       ),
-                                      const SizedBox(height: 2),
-                                      ErpBadge(
-                                        label: isVoid ? 'Void' : 'Selesai',
-                                        tone: isVoid
-                                            ? ErpBadgeTone.danger
-                                            : ErpBadgeTone.success,
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        formatRupiah(
+                                            (byMethod[m] as Map?)?['total'] ??
+                                                '0'),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleSmall,
+                                      ),
+                                      Text(
+                                        '${(byMethod[m] as Map?)?['count'] ?? 0} transaksi',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall,
                                       ),
                                     ],
                                   ),
-                                  onTap: () => _openReceiptSheet(s),
                                 ),
-                              );
-                            },
+                              ],
+                            ],
                           ),
-                    ],
-                  ]),
-                ),
-              ),
-            ],
-          ),
-        ),
+                        ),
+                        if (accounts.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              for (final rawAcc in accounts)
+                                Builder(
+                                  builder: (_) {
+                                    final acc = rawAcc as Map<String, dynamic>;
+                                    return ErpBadge(
+                                      label:
+                                          '${acc['name']}: ${formatRupiah(acc['balance'])}',
+                                      tone: ErpBadgeTone.success,
+                                    );
+                                  },
+                                ),
+                            ],
+                          ),
+                        ],
 
-        // Floating sticky checkout bar above FloatingNavShell
-        if (_tab == _PosTab.pos && _cart.isNotEmpty)
-          Positioned(
-            left: 14,
-            right: 14,
-            bottom: 92,
-            child: Material(
-              elevation: 4,
-              borderRadius: BorderRadius.circular(t.radiusLg),
-              color: t.accent,
-              child: InkWell(
-                borderRadius: BorderRadius.circular(t.radiusLg),
-                onTap: _openCheckoutSheet,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.shopping_cart_checkout, color: Colors.white),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
+                        if (topProducts.isNotEmpty) ...[
+                          const SizedBox(height: 16),
+                          Text(
+                            'Produk Terlaris',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          const SizedBox(height: 8),
+                          for (final rawTp in topProducts)
+                            Builder(
+                              builder: (_) {
+                                final tp = rawTp as Map<String, dynamic>;
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 8),
+                                  child: ErpListRowCard(
+                                    leadingIcon: Icons.star_outline_rounded,
+                                    leadingColor: t.accent,
+                                    leadingBackground: t.accentSoft,
+                                    title: (tp['item_name'] ?? '').toString(),
+                                    subtitle:
+                                        '${tp['qty_sold']} ${tp['unit']} terjual',
+                                    trailing: Text(
+                                      formatRupiah(tp['revenue']),
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelLarge,
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                        ],
+
+                        const SizedBox(height: 16),
+                        Row(
                           children: [
-                            Text(
-                              '$cartItemCount item · Tap untuk Checkout',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
+                            Expanded(
+                              child: Text(
+                                'Riwayat Penjualan',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium,
                               ),
                             ),
-                            Text(
-                              formatRupiah(cartSubtotal),
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                              ),
+                            const SizedBox(width: 8),
+                            DropdownButton<String>(
+                              value: _statusFilter,
+                              underline: const SizedBox.shrink(),
+                              items: const [
+                                DropdownMenuItem(
+                                    value: '', child: Text('Semua Status')),
+                                DropdownMenuItem(
+                                    value: 'completed', child: Text('Selesai')),
+                                DropdownMenuItem(
+                                    value: 'void', child: Text('Void')),
+                              ],
+                              onChanged: (v) {
+                                setState(() => _statusFilter = v ?? '');
+                                _load();
+                              },
                             ),
                           ],
                         ),
-                      ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(t.radiusPill),
-                        ),
-                        child: const Text(
-                          'Bayar',
-                          style: TextStyle(
-                            color: Color(0xFF0B4F4A),
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    ],
+                        const SizedBox(height: 8),
+
+                        if (sales.isEmpty)
+                          ErpEmptyCard(
+                            title: 'Belum ada transaksi POS',
+                            description:
+                                'Catat penjualan pertama melalui tab Kasir / POS.',
+                            actionLabel: 'Buka Kasir',
+                            onAction: () => setState(() => _tab = _PosTab.pos),
+                          )
+                        else
+                          for (final rawSale in sales)
+                            Builder(
+                              builder: (_) {
+                                final s = rawSale as Map<String, dynamic>;
+                                final isVoid = s['status'] == 'void';
+                                final items =
+                                    (s['items'] as List<dynamic>?) ?? const [];
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 8),
+                                  child: ErpListRowCard(
+                                    leadingIcon: Icons.receipt_long_outlined,
+                                    leadingColor: isVoid ? t.danger : t.accent,
+                                    leadingBackground:
+                                        isVoid ? t.dangerSoft : t.accentSoft,
+                                    title:
+                                        '${s['sale_number']} · ${_methodLabel((s['payment_method'] ?? 'cash').toString())}',
+                                    subtitle:
+                                        '${formatShortDateTime(s['created_at']?.toString())} · ${items.length} item · ${s['cashier_name']}',
+                                    trailing: Column(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      children: [
+                                        Text(
+                                          formatRupiah(s['total_amount']),
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelLarge,
+                                        ),
+                                        const SizedBox(height: 2),
+                                        ErpBadge(
+                                          label: isVoid ? 'Void' : 'Selesai',
+                                          tone: isVoid
+                                              ? ErpBadgeTone.danger
+                                              : ErpBadgeTone.success,
+                                        ),
+                                      ],
+                                    ),
+                                    onTap: () => _openReceiptSheet(s),
+                                  ),
+                                );
+                              },
+                            ),
+                      ]),
+                    ),
                   ),
-                ),
+                ],
               ),
             ),
           ),
       ],
+    );
+  }
+}
+
+/// Lifts the register clear of the shell's floating dock, which is painted over the screen.
+///
+/// The cart bar is pinned to the bottom of the register and the cart panel opens from there, so
+/// without this room both end up behind the dock.
+class _AboveDock extends StatelessWidget {
+  const _AboveDock({required this.child});
+
+  /// The least the register needs to be usable: the search field, the cart bar and a first row.
+  static const double _minHeight = 208;
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding:
+          EdgeInsets.only(bottom: FloatingNavShell.dockClearance(context)),
+      // The room already holds the system inset, so the cart bar must not add it a second time.
+      child: MediaQuery.removePadding(
+        context: context,
+        removeBottom: true,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final height = constraints.maxHeight < _minHeight
+                ? _minHeight
+                : constraints.maxHeight;
+            // With the keyboard open, a small phone leaves only a sliver of room. The register
+            // keeps its size and the sliver shows its top, instead of the layout breaking apart.
+            return ClipRect(
+              child: OverflowBox(
+                alignment: Alignment.topCenter,
+                minHeight: height,
+                maxHeight: height,
+                child: child,
+              ),
+            );
+          },
+        ),
+      ),
     );
   }
 }
@@ -893,7 +606,8 @@ class _PosTabButton extends StatelessWidget {
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 15, color: selected ? t.onAccent : t.textSecondary),
+            Icon(icon,
+                size: 15, color: selected ? t.onAccent : t.textSecondary),
             const SizedBox(width: 5),
             Flexible(
               child: Text(
@@ -933,477 +647,6 @@ class _HeroChip extends StatelessWidget {
           fontWeight: FontWeight.w600,
           color: Colors.white,
         ),
-      ),
-    );
-  }
-}
-
-class _ManualItemSheet extends StatefulWidget {
-  const _ManualItemSheet();
-
-  @override
-  State<_ManualItemSheet> createState() => _ManualItemSheetState();
-}
-
-class _ManualItemSheetState extends State<_ManualItemSheet> {
-  final _nameCtrl = TextEditingController();
-  final _priceCtrl = TextEditingController();
-  final _qtyCtrl = TextEditingController(text: '1');
-  final _unitCtrl = TextEditingController(text: 'pcs');
-
-  @override
-  void dispose() {
-    _nameCtrl.dispose();
-    _priceCtrl.dispose();
-    _qtyCtrl.dispose();
-    _unitCtrl.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    final name = _nameCtrl.text.trim();
-    final price = parseRupiahInput(_priceCtrl.text);
-    final qty = int.tryParse(_qtyCtrl.text.trim()) ?? 0;
-    if (name.isEmpty || price == null || price <= 0 || qty <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Isi nama item, harga satuan (> 0), dan qty (> 0).')),
-      );
-      return;
-    }
-    Navigator.of(context).pop(
-      _CartLine(
-        key: 'manual-${DateTime.now().microsecondsSinceEpoch}',
-        inventoryItemId: null,
-        sku: null,
-        itemName: name,
-        unit: _unitCtrl.text.trim().isEmpty ? 'pcs' : _unitCtrl.text.trim(),
-        unitPrice: price,
-        qty: qty,
-        maxStock: null,
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ErpBottomSheetFrame(
-      title: 'Tambah Item Manual',
-      subtitle: 'Untuk jasa atau produk non-stok gudang',
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          TextField(
-            controller: _nameCtrl,
-            decoration: const InputDecoration(labelText: 'Nama Produk / Jasa'),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                flex: 2,
-                child: TextField(
-                  controller: _priceCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'Harga Satuan (Rp)'),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: TextField(
-                  controller: _qtyCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'Qty'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _unitCtrl,
-            decoration: const InputDecoration(labelText: 'Satuan (mis. pcs / jasa)'),
-          ),
-          const SizedBox(height: 16),
-          FilledButton(
-            onPressed: _submit,
-            child: const Text('Tambahkan ke Keranjang'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _PosCheckoutSheet extends ConsumerStatefulWidget {
-  final List<_CartLine> cart;
-  final List<dynamic> accounts;
-  final String? warehouseId;
-  final void Function(String key, int nextQty) onQtyChanged;
-
-  const _PosCheckoutSheet({
-    required this.cart,
-    required this.accounts,
-    required this.warehouseId,
-    required this.onQtyChanged,
-  });
-
-  @override
-  ConsumerState<_PosCheckoutSheet> createState() => _PosCheckoutSheetState();
-}
-
-class _PosCheckoutSheetState extends ConsumerState<_PosCheckoutSheet> {
-  String _paymentMethod = 'cash';
-  late String _accountId;
-  String _discountType = 'none';
-  final _discountCtrl = TextEditingController();
-  int _taxPercent = 0;
-  final _customerCtrl = TextEditingController();
-  final _noteCtrl = TextEditingController();
-  final _cashPaidCtrl = TextEditingController();
-  bool _submitting = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _accountId = _pickAccountForMethod('cash');
-  }
-
-  @override
-  void dispose() {
-    _discountCtrl.dispose();
-    _customerCtrl.dispose();
-    _noteCtrl.dispose();
-    _cashPaidCtrl.dispose();
-    super.dispose();
-  }
-
-  String _pickAccountForMethod(String method) {
-    final pref = switch (method) {
-      'cash' => ['cash'],
-      'qris' => ['qris', 'ewallet', 'bank'],
-      'transfer' => ['bank'],
-      'ewallet' => ['ewallet', 'qris'],
-      _ => ['cash'],
-    };
-    for (final t in pref) {
-      for (final raw in widget.accounts) {
-        final a = raw as Map<String, dynamic>;
-        if (a['type'] == t) return a['id'].toString();
-      }
-    }
-    return (widget.accounts.first as Map<String, dynamic>)['id'].toString();
-  }
-
-  int get _subtotal => widget.cart.fold<int>(0, (s, c) => s + (c.unitPrice * c.qty));
-
-  int get _discountAmount {
-    final raw = int.tryParse(_discountCtrl.text.trim()) ?? 0;
-    if (raw <= 0 || _discountType == 'none') return 0;
-    if (_discountType == 'percent') {
-      final pct = raw.clamp(0, 100);
-      return (_subtotal * pct) ~/ 100;
-    }
-    return raw.clamp(0, _subtotal);
-  }
-
-  int get _taxAmount {
-    final taxable = (_subtotal - _discountAmount).clamp(0, _subtotal);
-    return (taxable * _taxPercent) ~/ 100;
-  }
-
-  int get _totalAmount => (_subtotal - _discountAmount + _taxAmount).clamp(0, 1 << 60);
-
-  int get _paidAmount {
-    if (_paymentMethod != 'cash') return _totalAmount;
-    final typed = parseRupiahInput(_cashPaidCtrl.text);
-    if (typed == null || _cashPaidCtrl.text.trim().isEmpty) return _totalAmount;
-    return typed;
-  }
-
-  int get _changeAmount => (_paidAmount - _totalAmount).clamp(0, 1 << 60);
-
-  Future<void> _submit() async {
-    if (_submitting || widget.cart.isEmpty) return;
-    if (_totalAmount <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Total pembayaran harus lebih besar dari Rp 0.')),
-      );
-      return;
-    }
-    if (_paymentMethod == 'cash' && _paidAmount < _totalAmount) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Nominal tunai kurang dari total belanja.')),
-      );
-      return;
-    }
-
-    setState(() => _submitting = true);
-    try {
-      final rawDisc = int.tryParse(_discountCtrl.text.trim()) ?? 0;
-      final res = await ref.read(apiClientProvider).createPosSale({
-        if (widget.warehouseId != null && widget.warehouseId!.isNotEmpty)
-          'warehouse_id': widget.warehouseId,
-        'account_id': _accountId,
-        if (_customerCtrl.text.trim().isNotEmpty) 'customer_name': _customerCtrl.text.trim(),
-        'payment_method': _paymentMethod,
-        'discount_type': _discountType,
-        'discount_value': _discountType == 'none' ? 0 : rawDisc,
-        'tax_percent': _taxPercent,
-        'paid_amount': _paidAmount,
-        if (_noteCtrl.text.trim().isNotEmpty) 'note': _noteCtrl.text.trim(),
-        'items': widget.cart
-            .map(
-              (c) => {
-                if (c.inventoryItemId != null) 'inventory_item_id': c.inventoryItemId,
-                if (c.sku != null) 'sku': c.sku,
-                'item_name': c.itemName,
-                'unit': c.unit,
-                'qty': c.qty,
-                'unit_price': c.unitPrice,
-              },
-            )
-            .toList(growable: false),
-      });
-      if (mounted) Navigator.of(context).pop(res);
-    } catch (err) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err.toString())));
-      }
-    } finally {
-      if (mounted) setState(() => _submitting = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final t = EucalyptusTokens.of(context);
-    return ErpBottomSheetFrame(
-      title: 'Checkout Kasir',
-      subtitle: '${widget.cart.fold<int>(0, (s, c) => s + c.qty)} item · ${formatRupiah(_totalAmount)}',
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (final item in widget.cart)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(item.itemName, style: Theme.of(context).textTheme.labelLarge),
-                        Text(
-                          '${formatRupiah(item.unitPrice)} / ${item.unit}',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.remove_circle_outline, size: 20),
-                    onPressed: _submitting
-                        ? null
-                        : () {
-                            widget.onQtyChanged(item.key, item.qty - 1);
-                            setState(() {});
-                          },
-                  ),
-                  Text('${item.qty}', style: Theme.of(context).textTheme.titleSmall),
-                  IconButton(
-                    icon: const Icon(Icons.add_circle_outline, size: 20),
-                    onPressed: _submitting
-                        ? null
-                        : () {
-                            widget.onQtyChanged(item.key, item.qty + 1);
-                            setState(() {});
-                          },
-                  ),
-                ],
-              ),
-            ),
-          Divider(color: t.border),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _customerCtrl,
-            decoration: const InputDecoration(labelText: 'Nama Pelanggan (Opsional)'),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: DropdownButtonFormField<String>(
-                  isExpanded: true,
-                  initialValue: _discountType,
-                  decoration: const InputDecoration(labelText: 'Diskon'),
-                  items: const [
-                    DropdownMenuItem(value: 'none', child: Text('Tanpa', maxLines: 1, overflow: TextOverflow.ellipsis)),
-                    DropdownMenuItem(value: 'amount', child: Text('Rp', maxLines: 1, overflow: TextOverflow.ellipsis)),
-                    DropdownMenuItem(value: 'percent', child: Text('%', maxLines: 1, overflow: TextOverflow.ellipsis)),
-                  ],
-                  onChanged: (v) => setState(() {
-                    _discountType = v ?? 'none';
-                    _discountCtrl.clear();
-                  }),
-                ),
-              ),
-              if (_discountType != 'none') ...[
-                const SizedBox(width: 8),
-                Expanded(
-                  child: TextField(
-                    controller: _discountCtrl,
-                    keyboardType: TextInputType.number,
-                    onChanged: (_) => setState(() {}),
-                    decoration: InputDecoration(
-                      labelText: _discountType == 'percent' ? 'Diskon (%)' : 'Diskon (Rp)',
-                    ),
-                  ),
-                ),
-              ],
-              const SizedBox(width: 8),
-              Expanded(
-                child: DropdownButtonFormField<int>(
-                  isExpanded: true,
-                  initialValue: _taxPercent,
-                  decoration: const InputDecoration(labelText: 'PPN'),
-                  items: const [
-                    DropdownMenuItem(value: 0, child: Text('0%', maxLines: 1, overflow: TextOverflow.ellipsis)),
-                    DropdownMenuItem(value: 11, child: Text('11%', maxLines: 1, overflow: TextOverflow.ellipsis)),
-                  ],
-                  onChanged: (v) => setState(() => _taxPercent = v ?? 0),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Text('Metode Pembayaran', style: Theme.of(context).textTheme.titleSmall),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              for (final opt in [
-                ('cash', 'Tunai'),
-                ('qris', 'QRIS'),
-                ('transfer', 'Transfer'),
-                ('ewallet', 'E-Wallet'),
-              ])
-                ChoiceChip(
-                  label: Text(opt.$2),
-                  selected: _paymentMethod == opt.$1,
-                  onSelected: (_) => setState(() {
-                    _paymentMethod = opt.$1;
-                    _accountId = _pickAccountForMethod(opt.$1);
-                  }),
-                ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          DropdownButtonFormField<String>(
-            key: ValueKey('pos-acc-$_accountId'),
-            isExpanded: true,
-            initialValue: _accountId,
-            decoration: const InputDecoration(labelText: 'Akun Kas Penerima'),
-            items: [
-              for (final raw in widget.accounts)
-                DropdownMenuItem(
-                  value: (raw as Map<String, dynamic>)['id'].toString(),
-                  child: Text(
-                    '${raw['name']} (${formatRupiah(raw['balance'])})',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-            ],
-            onChanged: (v) {
-              if (v != null) setState(() => _accountId = v);
-            },
-          ),
-          if (_paymentMethod == 'cash') ...[
-            const SizedBox(height: 10),
-            TextField(
-              controller: _cashPaidCtrl,
-              keyboardType: TextInputType.number,
-              onChanged: (_) => setState(() {}),
-              decoration: InputDecoration(
-                labelText: 'Uang Tunai Diterima (Default: Pas ${formatRupiah(_totalAmount)})',
-              ),
-            ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              children: [
-                ActionChip(
-                  label: const Text('Uang Pas'),
-                  onPressed: () => setState(() => _cashPaidCtrl.text = '$_totalAmount'),
-                ),
-                for (final amt in [50000, 100000])
-                  ActionChip(
-                    label: Text('${amt ~/ 1000}rb'),
-                    onPressed: () => setState(() => _cashPaidCtrl.text = '$amt'),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'Kembalian',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  formatRupiah(_changeAmount),
-                  style: TextStyle(fontWeight: FontWeight.w700, color: t.accentHover),
-                ),
-              ],
-            ),
-          ],
-          const SizedBox(height: 10),
-          TextField(
-            controller: _noteCtrl,
-            decoration: const InputDecoration(labelText: 'Catatan (Opsional)'),
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  'Total Tagihan',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                formatRupiah(_totalAmount),
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                  color: t.accentHover,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          FilledButton.icon(
-            onPressed: _submitting ? null : _submit,
-            icon: _submitting
-                ? const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                  )
-                : const Icon(Icons.check_circle_outline),
-            label: Text(_submitting ? 'Memproses...' : 'Bayar & Terbitkan Struk'),
-          ),
-        ],
       ),
     );
   }

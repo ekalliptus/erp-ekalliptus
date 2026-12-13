@@ -18,6 +18,16 @@ import '../printer/printer_providers.dart';
 import '../profile/profile_models.dart';
 import '../profile/profile_screen.dart';
 
+/// Identifies the floating dock, so a test can measure what it covers.
+const _dockKey = ValueKey('floating-nav-dock');
+
+/// The dock's height and its distance from the system navigation area.
+const double _dockHeight = 68;
+const double _dockBottom = 12;
+
+/// Room left between the dock and what a screen places above it.
+const double _dockGap = 8;
+
 class FloatingNavShell extends ConsumerStatefulWidget {
   final ErpProfile profile;
   final String currentLocation;
@@ -33,6 +43,16 @@ class FloatingNavShell extends ConsumerStatefulWidget {
     required this.child,
     this.onOpenProfile,
   });
+
+  /// Space a screen leaves free at its bottom for something that must stay above the dock.
+  ///
+  /// The dock is painted over the screen, so a bar pinned to the bottom edge without this room
+  /// ends up underneath it, where the cashier can neither see nor tap it.
+  static double dockClearance(BuildContext context) =>
+      _dockBottom +
+      _dockHeight +
+      _dockGap +
+      MediaQuery.paddingOf(context).bottom;
 
   @override
   ConsumerState<FloatingNavShell> createState() => _FloatingNavShellState();
@@ -461,11 +481,12 @@ class _FloatingNavShellState extends ConsumerState<FloatingNavShell> {
           Positioned(
             left: 14,
             right: 14,
-            bottom: 12,
+            bottom: _dockBottom,
             child: SafeArea(
               top: false,
               child: Container(
-                height: 68,
+                key: _dockKey,
+                height: _dockHeight,
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 decoration: BoxDecoration(
                   color: t.surface,

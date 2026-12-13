@@ -3403,39 +3403,42 @@ void registerActivationFlowTests() {
       );
       await tester.pumpAndSettle();
 
+      // Tap the product tile once, then open the cart panel.
       await tester.tap(find.text('Kertas A4 Rim'));
       await tester.pumpAndSettle();
-      expect(find.text('1x di keranjang'), findsOneWidget);
+      await tester.tap(find.text('1 item di keranjang'));
+      await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Manual'));
+      // A typed item is added from the cart panel, which covers the screen's own button.
+      await tester.tap(find.byTooltip('Item manual').last);
       await tester.pumpAndSettle();
       await tester.enterText(
-        find.widgetWithText(TextField, 'Nama Produk / Jasa'),
+        find.widgetWithText(TextFormField, 'Nama item / jasa'),
         'Jasa Packing',
       );
       await tester.enterText(
-        find.widgetWithText(TextField, 'Harga Satuan (Rp)'),
+        find.widgetWithText(TextFormField, 'Harga (Rp)'),
         '30000',
       );
-      await tester.tap(find.text('Tambahkan ke Keranjang'));
+      await tester.tap(find.text('Tambah ke keranjang'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Bayar'), findsOneWidget);
-      await tester.tap(find.text('Bayar'));
+      // 50,000 for the paper and 30,000 for the service.
+      await tester.tap(find.text('Tunai'));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text('100rb'));
-      await tester.tap(find.text('100rb'));
+      await tester.ensureVisible(find.text('Uang pas'));
+      await tester.tap(find.text('Uang pas'));
       await tester.pumpAndSettle();
 
-      await tester.ensureVisible(find.text('Bayar & Terbitkan Struk'));
-      await tester.tap(find.text('Bayar & Terbitkan Struk'));
+      await tester.ensureVisible(find.text('Terima Rp 80.000'));
+      await tester.tap(find.text('Terima Rp 80.000'));
       await tester.pumpAndSettle();
 
       expect(fakeApi.lastCreateSalePayload, isNotNull);
       expect((fakeApi.lastCreateSalePayload?['items'] as List).length, 2);
       expect(fakeApi.lastCreateSalePayload?['payment_method'], 'cash');
-      expect(fakeApi.lastCreateSalePayload?['paid_amount'], 100000);
+      expect(fakeApi.lastCreateSalePayload?['paid_amount'], 80000);
       expect(find.text('Struk POS-TEST-001'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -3501,7 +3504,7 @@ void registerActivationFlowTests() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('FinanceScreen inside nested Navigator opens Tambah Item Manual above FloatingNavShell dock', (
+    testWidgets('FinanceScreen inside nested Navigator opens Item manual above FloatingNavShell dock', (
       tester,
     ) async {
       tester.view.physicalSize = const Size(390, 844);
@@ -3555,24 +3558,29 @@ void registerActivationFlowTests() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Manual'));
+      await tester.tap(find.byTooltip('Item manual').first);
       await tester.pumpAndSettle();
 
-      expect(find.text('Tambah Item Manual'), findsOneWidget);
-      expect(find.text('Tambahkan ke Keranjang'), findsOneWidget);
+      expect(find.text('Item manual'), findsOneWidget);
+      expect(find.text('Tambah ke keranjang'), findsOneWidget);
 
       await tester.enterText(
-        find.widgetWithText(TextField, 'Nama Produk / Jasa'),
+        find.widgetWithText(TextFormField, 'Nama item / jasa'),
         'Ongkir Kurir',
       );
       await tester.enterText(
-        find.widgetWithText(TextField, 'Harga Satuan (Rp)'),
+        find.widgetWithText(TextFormField, 'Harga (Rp)'),
         '25000',
       );
-      await tester.tap(find.text('Tambahkan ke Keranjang'));
+      await tester.tap(find.text('Tambah ke keranjang'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Ongkir Kurir'), findsOneWidget);
+      // The item sits in the cart panel, above the navigation dock.
+      final dockTop = tester
+          .getRect(find.byKey(const ValueKey('floating-nav-dock')))
+          .top;
+      expect(tester.getBottomRight(find.text('Ongkir Kurir')).dy,
+          lessThanOrEqualTo(dockTop));
       expect(tester.takeException(), isNull);
     });
   });
