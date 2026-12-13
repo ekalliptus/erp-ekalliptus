@@ -14,39 +14,8 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// A stand-in for the ERP API that records the sales the cashier sends.
 class _PosApiClient extends ApiClient {
-  _PosApiClient() : super(auth: AuthService());
-
-  final sales = <Map<String, dynamic>>[];
-  Completer<Map<String, dynamic>>? pending;
-  static const response = {
-    'sale': {'id': 'sale-1', 'sale_number': 'POS-001', 'total_amount': '12000'},
-    'txid': 'tx-1',
-    'low_stock_alerts': []
-  };
-
-  @override
-  Future<Map<String, dynamic>> fetchPosCatalog() async => {
-        'warehouses': [
-          {'id': 'wh-1', 'name': 'Gudang Utama', 'is_default': true},
-        ],
-        'default_warehouse_id': 'wh-1',
-        'accounts': [
-          {
-            'id': 'cash-1',
-            'name': 'Kas Kecil',
-            'type': 'cash',
-            'balance': '250000',
-            'is_active': true
-          },
-          {
-            'id': 'bank-1',
-            'name': 'BCA Toko',
-            'type': 'bank',
-            'balance': '5400000',
-            'is_active': true
-          },
-        ],
-        'products': [
+  _PosApiClient({List<Map<String, dynamic>>? extraProducts})
+      : _products = [
           {
             'id': 'p1',
             'sku': 'SKU-001',
@@ -77,7 +46,46 @@ class _PosApiClient extends ApiClient {
             'total_stock': 0,
             'stocks_by_warehouse': {'wh-1': 0}
           },
+          ...?extraProducts,
         ],
+        super(auth: AuthService());
+
+  final List<Map<String, dynamic>> _products;
+  final sales = <Map<String, dynamic>>[];
+  final createdCatalogItems = <Map<String, dynamic>>[];
+  final updatedCatalogItems = <Map<String, dynamic>>[];
+  final deletedCatalogItemIds = <String>[];
+  int _extraSeq = 0;
+  Completer<Map<String, dynamic>>? pending;
+  static const response = {
+    'sale': {'id': 'sale-1', 'sale_number': 'POS-001', 'total_amount': '12000'},
+    'txid': 'tx-1',
+    'low_stock_alerts': []
+  };
+
+  @override
+  Future<Map<String, dynamic>> fetchPosCatalog() async => {
+        'warehouses': [
+          {'id': 'wh-1', 'name': 'Gudang Utama', 'is_default': true},
+        ],
+        'default_warehouse_id': 'wh-1',
+        'accounts': [
+          {
+            'id': 'cash-1',
+            'name': 'Kas Kecil',
+            'type': 'cash',
+            'balance': '250000',
+            'is_active': true
+          },
+          {
+            'id': 'bank-1',
+            'name': 'BCA Toko',
+            'type': 'bank',
+            'balance': '5400000',
+            'is_active': true
+          },
+        ],
+        'products': _products.map((e) => Map<String, dynamic>.from(e)).toList(),
       };
 
   @override
@@ -85,16 +93,73 @@ class _PosApiClient extends ApiClient {
     sales.add(body);
     return pending == null ? response : await pending!.future;
   }
+
+  @override
+  Future<Map<String, dynamic>> createPosCatalogItem(Map<String, dynamic> body) async {
+    createdCatalogItems.add(body);
+    _extraSeq += 1;
+    final isService = body['item_type'] == 'service';
+    final item = <String, dynamic>{
+      'id': 'extra-$_extraSeq',
+      'sku': body['sku'] ?? (isService ? 'SVC-000$_extraSeq' : 'PRD-000$_extraSeq'),
+      'barcode': body['barcode'],
+      'name': body['name'],
+      'unit': body['unit'] ?? (isService ? 'jasa' : 'pcs'),
+      'cost_price': '${body['cost_price'] ?? 0}',
+      'sell_price': '${body['sell_price']}',
+      'min_stock': isService ? 0 : (body['min_stock'] ?? 0),
+      'item_type': isService ? 'service' : 'product',
+      'allow_custom_price': body['allow_custom_price'] ?? isService,
+      'stocks_by_warehouse': isService ? <String, int>{} : {'wh-1': (body['initial_stock'] ?? 0) as int},
+      'total_stock': isService ? 0 : (body['initial_stock'] ?? 0),
+    };
+    _products.insert(0, item);
+    return {'item': item, 'stocks_by_warehouse': item['stocks_by_warehouse'], 'total_stock': item['total_stock']};
+  }
+
+  @override
+  Future<Map<String, dynamic>> updatePosCatalogItem(String id, Map<String, dynamic> body) async {
+    updatedCatalogItems.add({'id': id, ...body});
+    final idx = _products.indexWhere((e) => e['id'] == id);
+    if (idx >= 0) {
+      final cur = Map<String, dynamic>.from(_products[idx]);
+      if (body.containsKey('name')) cur['name'] = body['name'];
+      if (body.containsKey('sell_price')) cur['sell_price'] = '${body['sell_price']}';
+      if (body.containsKey('allow_custom_price')) cur['allow_custom_price'] = body['allow_custom_price'];
+      if (body.containsKey('unit')) cur['unit'] = body['unit'];
+      _products[idx] = cur;
+      return {'item': cur, 'stocks_by_warehouse': cur['stocks_by_warehouse'], 'total_stock': cur['total_stock']};
+    }
+    return {'item': <String, dynamic>{}};
+  }
+
+  @override
+  Future<Map<String, dynamic>> deletePosCatalogItem(String id) async {
+    deletedCatalogItemIds.add(id);
+    _products.removeWhere((e) => e['id'] == id);
+    return {'deleted': true, 'mode': 'hard', 'id': id};
+  }
 }
 
-Future<void> _pumpRegister(WidgetTester tester, _PosApiClient client,
-    {bool canCreate = true}) async {
+Future<void> _pumpRegister(
+  WidgetTester tester,
+  _PosApiClient client, {
+  bool canCreate = true,
+  bool canManageCatalog = false,
+  VoidCallback? onCatalogChanged,
+}) async {
   await tester.pumpWidget(
     ProviderScope(
       overrides: [apiClientProvider.overrideWithValue(client)],
       child: MaterialApp(
         theme: AppTheme.build(Brightness.light),
-        home: Scaffold(body: PosRegisterScreen(canCreate: canCreate)),
+        home: Scaffold(
+          body: PosRegisterScreen(
+            canCreate: canCreate,
+            canManageCatalog: canManageCatalog,
+            onCatalogChanged: onCatalogChanged,
+          ),
+        ),
       ),
     ),
   );
@@ -518,6 +583,134 @@ void main() {
     expect(tester.getSize(total).height,
         lessThanOrEqualTo(_oneLineHeight(tester, total) + 0.5),
         reason: 'the amount is broken across lines');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('service item without stock accepts fixed patokan plus custom add-on',
+      (tester) async {
+    final client = _PosApiClient(extraProducts: [
+      {
+        'id': 'svc-1',
+        'sku': 'SVC-001',
+        'barcode': null,
+        'name': 'Jasa Service HP',
+        'unit': 'jasa',
+        'sell_price': '80000',
+        'item_type': 'service',
+        'allow_custom_price': true,
+        'total_stock': 0,
+        'stocks_by_warehouse': <String, int>{},
+      },
+    ]);
+    await _pumpRegister(tester, client, canManageCatalog: false);
+
+    // Non-owner cannot see Kelola katalog button.
+    expect(find.byTooltip('Kelola katalog'), findsNothing);
+    expect(find.text('Jasa Service HP'), findsOneWidget);
+    expect(find.text('+ Custom'), findsOneWidget);
+
+    await tester.tap(find.text('Jasa Service HP'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Rp 80.000'), findsWidgets);
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Biaya tambahan custom (Rp)'),
+      '150000',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Keterangan tambahan / sparepart (opsional)'),
+      'Baterai ori',
+    );
+    await tester.pump();
+    expect(find.text('Rp 230.000'), findsOneWidget);
+
+    await tester.tap(find.text('Tambah ke keranjang'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 item di keranjang'), findsOneWidget);
+    expect(find.text('Rp 230.000'), findsWidgets);
+
+    await tester.tap(find.text('1 item di keranjang'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Jasa Service HP (+ Baterai ori)'), findsOneWidget);
+
+    await tester.tap(find.text('Tunai'));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    await tester.tap(find.text('Uang pas'));
+    await tester.pump();
+    await tester.tap(find.text('Terima Rp 230.000'));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    expect(client.sales, hasLength(1));
+    final item = (client.sales.single['items'] as List).single as Map;
+    expect(item['inventory_item_id'], 'svc-1');
+    expect(item['unit_price'], 230000);
+    expect(item['item_name'], 'Jasa Service HP (+ Baterai ori)');
+  });
+
+  testWidgets('owner manages catalog create/edit/delete cleanly on 360x640 phone',
+      (tester) async {
+    _useSmallPhone(tester);
+    final client = _PosApiClient(extraProducts: [
+      {
+        'id': 'svc-0',
+        'sku': 'SVC-000',
+        'barcode': null,
+        'name': 'Jasa Diagnostik',
+        'unit': 'jasa',
+        'sell_price': '50000',
+        'item_type': 'service',
+        'allow_custom_price': false,
+        'total_stock': 0,
+        'stocks_by_warehouse': <String, int>{},
+      },
+    ]);
+    var changedCount = 0;
+    await _pumpRegister(
+      tester,
+      client,
+      canManageCatalog: true,
+      onCatalogChanged: () => changedCount += 1,
+    );
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('Semua'), findsOneWidget);
+    expect(find.text('Jasa'), findsWidgets);
+
+    await tester.tap(find.byTooltip('Kelola katalog'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Tambah Produk / Jasa'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextFormField, 'Nama Produk / Jasa'), 'Jasa Service Laptop');
+    await tester.enterText(find.widgetWithText(TextFormField, 'Harga Patokan Fixed (Rp)'), '120000');
+    await tester.tap(find.text('Simpan Item'));
+    await tester.pumpAndSettle();
+
+    expect(client.createdCatalogItems, hasLength(1));
+    expect(client.createdCatalogItems.single['name'], 'Jasa Service Laptop');
+    expect(client.createdCatalogItems.single['item_type'], 'service');
+    expect(client.createdCatalogItems.single['allow_custom_price'], isTrue);
+    expect(changedCount, 1);
+
+    await tester.tap(find.byTooltip('Edit Jasa Service Laptop'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextFormField, 'Harga Patokan Fixed (Rp)'), '135000');
+    await tester.tap(find.text('Simpan Perubahan'));
+    await tester.pumpAndSettle();
+    expect(client.updatedCatalogItems, hasLength(1));
+    expect(client.updatedCatalogItems.single['sell_price'], 135000);
+    expect(changedCount, 2);
+
+    await tester.tap(find.byTooltip('Hapus Jasa Service Laptop'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Konfirmasi Hapus'));
+    await tester.pumpAndSettle();
+    expect(client.deletedCatalogItemIds, ['extra-1']);
+    expect(changedCount, 3);
     expect(tester.takeException(), isNull);
   });
 }

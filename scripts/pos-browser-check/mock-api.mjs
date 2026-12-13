@@ -12,6 +12,8 @@ const PRODUCT = {
   min_stock: 2,
   total_stock: 14,
   stocks_by_warehouse: { 'wh-1': 14 },
+  item_type: 'product',
+  allow_custom_price: false,
 };
 const CATALOG = {
   warehouses: [{ id: 'wh-1', name: 'Gudang Utama', is_default: true }],
@@ -51,9 +53,17 @@ const ME = {
 
 export const sales = [];
 /** When true the shop has no bank or QRIS account, only cash.
- *  `productCount` above zero adds that many made-up products, to time a large catalog. */
-export const state = { cashOnly: false, productCount: 0 };
+ *  `productCount` above zero adds that many made-up products, to time a large catalog.
+ *  `role` controls /api/me role ('owner' | 'finance').
+ *  `extras` holds owner-managed catalog items added during a test. */
+export const state = { cashOnly: false, productCount: 0, role: 'owner', extras: [] };
+let extraSeq = 0;
 const requests = [];
+
+export function resetCatalogExtras(seed = []) {
+  extraSeq = 0;
+  state.extras = seed.map((item) => ({ ...item }));
+}
 
 const generated = new Map();
 
@@ -81,8 +91,16 @@ function json(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+function readJson(req) {
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => resolve(raw ? JSON.parse(raw) : {}));
+  });
+}
+
 export function startMockApi(port) {
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
@@ -93,11 +111,81 @@ export function startMockApi(port) {
       return res.end();
     }
     requests.push(`${req.method} ${url.pathname}`);
-    if (url.pathname === '/api/me') return json(res, 200, ME);
+    if (url.pathname === '/api/me') {
+      return json(res, 200, {
+        ...ME,
+        role: state.role,
+        role_name: state.role === 'owner' ? 'Owner' : 'Finance',
+      });
+    }
     if (url.pathname === '/api/finance/pos/catalog') {
       const accounts = state.cashOnly ? CATALOG.accounts.filter((a) => a.type === 'cash') : CATALOG.accounts;
-      const products = state.productCount ? [...CATALOG.products, ...generatedProducts(state.productCount)] : CATALOG.products;
+      const base = [...CATALOG.products, ...state.extras];
+      const products = state.productCount ? [...base, ...generatedProducts(state.productCount)] : base;
       return json(res, 200, { ...CATALOG, accounts, products });
+    }
+    if (url.pathname === '/api/finance/pos/catalog/items' && req.method === 'POST') {
+      if (state.role !== 'owner') {
+        return json(res, 403, { error: 'Hanya role Owner yang dapat mengelola katalog produk dan jasa POS.' });
+      }
+      const body = await readJson(req);
+      extraSeq += 1;
+      const itemType = body.item_type === 'service' ? 'service' : 'product';
+      const qty = itemType === 'service' ? 0 : Number(body.initial_stock ?? 0);
+      const item = {
+        id: `extra-${extraSeq}`,
+        sku: body.sku?.trim() || `${itemType === 'service' ? 'SVC' : 'PRD'}-${String(extraSeq).padStart(4, '0')}`,
+        barcode: body.barcode?.trim() || null,
+        name: String(body.name ?? ''),
+        unit: body.unit?.trim() || (itemType === 'service' ? 'jasa' : 'pcs'),
+        cost_price: String(body.cost_price ?? 0),
+        sell_price: String(body.sell_price ?? 0),
+        min_stock: itemType === 'service' ? 0 : Number(body.min_stock ?? 0),
+        image_object_key: null,
+        is_active: true,
+        item_type: itemType,
+        allow_custom_price: body.allow_custom_price ?? itemType === 'service',
+        stocks_by_warehouse: itemType === 'service' ? {} : { 'wh-1': qty },
+        total_stock: qty,
+      };
+      state.extras.unshift(item);
+      return json(res, 201, { item, stocks_by_warehouse: item.stocks_by_warehouse, total_stock: qty });
+    }
+    if (url.pathname.startsWith('/api/finance/pos/catalog/items/') && req.method === 'PATCH') {
+      if (state.role !== 'owner') {
+        return json(res, 403, { error: 'Hanya role Owner yang dapat mengelola katalog produk dan jasa POS.' });
+      }
+      const itemId = url.pathname.split('/').pop();
+      const idx = state.extras.findIndex((p) => p.id === itemId);
+      if (idx === -1) return json(res, 404, { error: 'Item katalog tidak ditemukan.' });
+      const body = await readJson(req);
+      const cur = state.extras[idx];
+      const nextType = body.item_type ?? cur.item_type;
+      const nextQty = nextType === 'service' ? 0 : (body.stock_qty !== undefined ? Number(body.stock_qty) : cur.total_stock);
+      const updated = {
+        ...cur,
+        ...(body.name !== undefined ? { name: String(body.name) } : {}),
+        ...(body.item_type !== undefined ? { item_type: nextType } : {}),
+        ...(body.unit !== undefined ? { unit: String(body.unit) } : {}),
+        ...(body.sell_price !== undefined ? { sell_price: String(body.sell_price) } : {}),
+        ...(body.cost_price !== undefined ? { cost_price: String(body.cost_price) } : {}),
+        ...(body.allow_custom_price !== undefined ? { allow_custom_price: Boolean(body.allow_custom_price) } : {}),
+        ...(body.min_stock !== undefined ? { min_stock: Number(body.min_stock) } : {}),
+        stocks_by_warehouse: nextType === 'service' ? {} : { 'wh-1': nextQty },
+        total_stock: nextQty,
+      };
+      state.extras[idx] = updated;
+      return json(res, 200, { item: updated, stocks_by_warehouse: updated.stocks_by_warehouse, total_stock: nextQty });
+    }
+    if (url.pathname.startsWith('/api/finance/pos/catalog/items/') && req.method === 'DELETE') {
+      if (state.role !== 'owner') {
+        return json(res, 403, { error: 'Hanya role Owner yang dapat mengelola katalog produk dan jasa POS.' });
+      }
+      const itemId = url.pathname.split('/').pop();
+      const idx = state.extras.findIndex((p) => p.id === itemId);
+      if (idx === -1) return json(res, 404, { error: 'Item katalog tidak ditemukan.' });
+      state.extras.splice(idx, 1);
+      return json(res, 200, { deleted: true, mode: 'hard', id: itemId });
     }
     if (url.pathname === '/api/finance/pos/sales' && req.method === 'GET') {
       return json(res, 200, { sales: [], report: { today_revenue: '0', today_count: 0, today_avg_ticket: '0', void_count: 0, by_payment_method: {}, top_products: [], accounts: [] } });

@@ -3,7 +3,9 @@ import { it } from 'node:test';
 import {
   accountFor,
   changeFor,
+  computeCatalogUnitPrice,
   createKeypadState,
+  formatCatalogLineName,
   moneyFromKeypad,
   parseMoney,
   posTotals,
@@ -129,4 +131,18 @@ it('books each payment method into an account of a matching type, never a mismat
   assert.equal(accountFor('ewallet', [cash, qris]), null);
   assert.equal(accountFor('qris', []), null);
   assert.equal(accountFor('cash', [{ id: 'x', name: 'Tanpa tipe', type: undefined }]), null);
+});
+
+it('adds custom add-on charge on top of fixed catalog price and formats line name', () => {
+  assert.equal(computeCatalogUnitPrice(75000, 0), 75000);
+  assert.equal(computeCatalogUnitPrice(75000, 150000), 225000);
+  assert.equal(computeCatalogUnitPrice(75000, -5000), 75000);
+  assert.equal(computeCatalogUnitPrice(75000, Number.NaN), 75000);
+
+  assert.equal(formatCatalogLineName('Jasa Service HP', ''), 'Jasa Service HP');
+  assert.equal(formatCatalogLineName('Jasa Service HP', null), 'Jasa Service HP');
+  assert.equal(
+    formatCatalogLineName('Jasa Service HP', '  Baterai iPhone 11  '),
+    'Jasa Service HP (+ Baterai iPhone 11)',
+  );
 });

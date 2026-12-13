@@ -7,6 +7,8 @@ export type PosPaymentMethod = 'cash' | 'qris' | 'transfer' | 'ewallet';
 
 export type PosDiscountType = 'none' | 'amount' | 'percent';
 
+export type PosItemType = 'product' | 'service';
+
 export interface PosDiscount {
   type: PosDiscountType;
   value: number;
@@ -20,8 +22,14 @@ export interface PosCartItem {
   unit: string;
   unit_price: number;
   qty: number;
-  /** Stock available in the chosen warehouse; `null` for an item typed in by hand. */
+  /** Stock available in the chosen warehouse; `null` for an item typed in by hand or a service. */
   max_stock: number | null;
+  item_type?: PosItemType;
+  base_name?: string;
+  base_price?: number;
+  custom_addon?: number;
+  addon_note?: string | null;
+  allow_custom_price?: boolean;
 }
 
 export interface PosTotals {
@@ -184,4 +192,23 @@ export function accountFor(
     if (match) return match.id;
   }
   return null;
+}
+
+/**
+ * Computes the effective unit price for a catalog product or service when an optional custom
+ * add-on is added on top of its fixed base price (`sell_price`). Negative or non-finite add-ons
+ * clamp to 0 so the fixed base price stays intact.
+ */
+export function computeCatalogUnitPrice(basePrice: number, customAddon: number): number {
+  const cleanBase = Number.isFinite(basePrice) ? Math.max(0, Math.round(basePrice)) : 0;
+  const cleanAddon = Number.isFinite(customAddon) ? Math.max(0, Math.round(customAddon)) : 0;
+  return cleanBase + cleanAddon;
+}
+
+/** Formats a catalog line display name with an optional custom add-on note for the receipt. */
+export function formatCatalogLineName(baseName: string, addonNote?: string | null): string {
+  const cleanBase = baseName.trim();
+  const cleanNote = (addonNote ?? '').trim();
+  if (!cleanNote) return cleanBase;
+  return `${cleanBase} (+ ${cleanNote})`;
 }

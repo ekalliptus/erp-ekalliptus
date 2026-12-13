@@ -71,7 +71,7 @@ pub async fn catalog() -> laravel::Result<Json<Value>> {
         .await?;
 
     let item_rows = db::query!(
-        "SELECT id, sku, barcode, name, unit, cost_price, sell_price, min_stock, image_object_key, is_active, created_at
+        "SELECT id, sku, barcode, name, unit, cost_price, sell_price, min_stock, image_object_key, is_active, item_type, allow_custom_price, created_at
          FROM inventory_items WHERE is_active = true ORDER BY name ASC"
     )
     .select_as::<InventoryItemRow>()
@@ -304,7 +304,55 @@ pub async fn sales_store(
             ));
         }
 
-        let needs_warehouse = input.items.iter().any(|i| i.inventory_item_id.is_some());
+        let mut referenced_ids: BTreeMap<String, Uuid> = BTreeMap::new();
+        for item in &input.items {
+            if let Some(item_id) = item.inventory_item_id {
+                referenced_ids.insert(item_id.to_string(), item_id);
+            }
+        }
+
+        let mut item_meta_map: BTreeMap<Uuid, InvMetaRow> = BTreeMap::new();
+        if !referenced_ids.is_empty() {
+            let ids_csv = referenced_ids.keys().cloned().collect::<Vec<_>>().join(",");
+            let inv_rows = db::query!(
+                tx,
+                "SELECT id, sku, name, unit, cost_price, sell_price, min_stock, is_active, item_type, allow_custom_price
+                 FROM inventory_items
+                 WHERE id = ANY(string_to_array({ids_csv}, ',')::uuid[])"
+            )
+            .select_as::<InvMetaRow>()
+            .await?;
+
+            for row in inv_rows {
+                if !row.is_active {
+                    return Err(rejected(
+                        StatusCode::BAD_REQUEST,
+                        format!("Produk {} sedang dinonaktifkan.", row.name),
+                    ));
+                }
+                item_meta_map.insert(row.id, row);
+            }
+        }
+
+        let mut qty_needed_by_item: BTreeMap<String, (Uuid, i32)> = BTreeMap::new();
+        for item in &input.items {
+            if let Some(item_id) = item.inventory_item_id {
+                let Some(meta) = item_meta_map.get(&item_id) else {
+                    return Err(rejected(
+                        StatusCode::NOT_FOUND,
+                        format!("Produk inventaris {item_id} tidak ditemukan."),
+                    ));
+                };
+                if meta.item_type == "product" {
+                    qty_needed_by_item
+                        .entry(item_id.to_string())
+                        .and_modify(|(_, q)| *q += item.qty)
+                        .or_insert((item_id, item.qty));
+                }
+            }
+        }
+
+        let needs_warehouse = !qty_needed_by_item.is_empty();
         let resolved_wh: Option<WhRef> = if let Some(wh_id) = input.warehouse_id {
             let Some(wh) = db::query!(tx, "SELECT id, name FROM warehouses WHERE id = {wh_id} LIMIT 1")
                 .select_one_as::<WhRef>()
@@ -332,50 +380,16 @@ pub async fn sales_store(
         };
 
         let sale_number = build_pos_sale_number();
-        let mut qty_needed_by_item: BTreeMap<String, (Uuid, i32)> = BTreeMap::new();
-        for item in &input.items {
-            if let Some(item_id) = item.inventory_item_id {
-                qty_needed_by_item
-                    .entry(item_id.to_string())
-                    .and_modify(|(_, q)| *q += item.qty)
-                    .or_insert((item_id, item.qty));
-            }
-        }
-
-        let mut item_meta_map: BTreeMap<Uuid, InvMetaRow> = BTreeMap::new();
         let mut low_stock_alerts: Vec<Value> = Vec::new();
         let now = laravel::now().timestamp();
 
         if !qty_needed_by_item.is_empty()
             && let Some(ref wh) = resolved_wh
         {
-            let ids_csv = qty_needed_by_item.keys().cloned().collect::<Vec<_>>().join(",");
-            let inv_rows = db::query!(
-                tx,
-                "SELECT id, sku, name, unit, cost_price, sell_price, min_stock, is_active
-                 FROM inventory_items
-                 WHERE id = ANY(string_to_array({ids_csv}, ',')::uuid[])"
-            )
-            .select_as::<InvMetaRow>()
-            .await?;
-
-            for row in inv_rows {
-                if !row.is_active {
-                    return Err(rejected(
-                        StatusCode::BAD_REQUEST,
-                        format!("Produk {} sedang dinonaktifkan.", row.name),
-                    ));
-                }
-                item_meta_map.insert(row.id, row);
-            }
-
             for &(item_id, need_qty) in qty_needed_by_item.values() {
-                let Some(item_meta) = item_meta_map.get(&item_id) else {
-                    return Err(rejected(
-                        StatusCode::NOT_FOUND,
-                        format!("Produk inventaris {item_id} tidak ditemukan."),
-                    ));
-                };
+                let item_meta = item_meta_map
+                    .get(&item_id)
+                    .expect("product metadata verified above");
 
                 db::query!(
                     tx,
@@ -439,6 +453,19 @@ pub async fn sales_store(
         for line in &input.items {
             let meta = line.inventory_item_id.and_then(|id| item_meta_map.get(&id));
             let unit_price = match meta {
+                Some(m) if m.allow_custom_price => {
+                    if !can_override_price && line.unit_price < m.sell_price {
+                        return Err(rejected(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Harga {} tidak boleh di bawah harga patokan ({}).",
+                                m.name,
+                                format_rupiah(m.sell_price)
+                            ),
+                        ));
+                    }
+                    line.unit_price
+                }
                 Some(m) if !can_override_price => m.sell_price,
                 _ => line.unit_price,
             };
@@ -855,9 +882,31 @@ pub async fn void(
         let mut restored_count = 0usize;
         let now = laravel::now().timestamp();
         if let Some(wh_id) = sale.warehouse_id {
+            let distinct_ids: Vec<String> = sale_items
+                .iter()
+                .filter_map(|it| it.inventory_item_id.map(|id| id.to_string()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut item_type_map: BTreeMap<Uuid, String> = BTreeMap::new();
+            if !distinct_ids.is_empty() {
+                let ids_csv = distinct_ids.join(",");
+                let type_rows = db::query!(
+                    tx,
+                    "SELECT id, item_type FROM inventory_items WHERE id = ANY(string_to_array({ids_csv}, ',')::uuid[])"
+                )
+                .select_as::<ItemTypeRow>()
+                .await?;
+                for row in type_rows {
+                    item_type_map.insert(row.id, row.item_type);
+                }
+            }
+
             let mut restore_by_item: BTreeMap<String, (Uuid, i32, i64)> = BTreeMap::new();
             for it in &sale_items {
-                if let Some(item_id) = it.inventory_item_id {
+                if let Some(item_id) = it.inventory_item_id
+                    && item_type_map.get(&item_id).map(String::as_str) != Some("service")
+                {
                     restore_by_item
                         .entry(item_id.to_string())
                         .and_modify(|(_, q, _)| *q += it.qty)
@@ -1143,6 +1192,8 @@ struct InventoryItemRow {
     min_stock: i32,
     image_object_key: Option<String>,
     is_active: bool,
+    item_type: String,
+    allow_custom_price: bool,
     created_at: Timestamp,
 }
 
@@ -1159,6 +1210,8 @@ impl InventoryItemRow {
             "min_stock": self.min_stock,
             "image_object_key": self.image_object_key,
             "is_active": self.is_active,
+            "item_type": self.item_type,
+            "allow_custom_price": self.allow_custom_price,
             "created_at": format!("{:.3}", self.created_at),
         })
     }
@@ -1174,6 +1227,14 @@ struct InvMetaRow {
     sell_price: i64,
     min_stock: i32,
     is_active: bool,
+    item_type: String,
+    allow_custom_price: bool,
+}
+
+#[derive(db::FromRow)]
+struct ItemTypeRow {
+    id: Uuid,
+    item_type: String,
 }
 
 #[derive(db::FromRow)]

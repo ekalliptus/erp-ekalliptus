@@ -372,6 +372,8 @@ struct InventoryItemRow {
     min_stock: i32,
     image_object_key: Option<String>,
     is_active: bool,
+    item_type: String,
+    allow_custom_price: bool,
     created_at: Timestamp,
 }
 
@@ -388,6 +390,8 @@ impl InventoryItemRow {
             "min_stock": self.min_stock,
             "image_object_key": self.image_object_key,
             "is_active": self.is_active,
+            "item_type": self.item_type,
+            "allow_custom_price": self.allow_custom_price,
             "created_at": format!("{:.3}", self.created_at),
         })
     }

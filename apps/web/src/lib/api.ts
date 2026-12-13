@@ -396,6 +396,7 @@ export interface FinanceObligation {
 
 export type PosPaymentMethod = 'cash' | 'qris' | 'transfer' | 'ewallet';
 export type PosDiscountType = 'none' | 'amount' | 'percent';
+export type PosCatalogItemType = 'product' | 'service';
 
 export interface PosCatalogProduct {
   id: string;
@@ -408,8 +409,39 @@ export interface PosCatalogProduct {
   min_stock: number;
   image_object_key: string | null;
   is_active: boolean;
+  item_type?: PosCatalogItemType;
+  allow_custom_price?: boolean;
   stocks_by_warehouse: Record<string, number>;
   total_stock: number;
+}
+
+export interface PosCatalogItemCreateInput {
+  name: string;
+  item_type: PosCatalogItemType;
+  sell_price: number;
+  cost_price?: number;
+  unit?: string;
+  allow_custom_price?: boolean;
+  sku?: string | null;
+  barcode?: string | null;
+  min_stock?: number;
+  initial_stock?: number;
+  warehouse_id?: string | null;
+}
+
+export interface PosCatalogItemUpdateInput {
+  name?: string;
+  item_type?: PosCatalogItemType;
+  sell_price?: number;
+  cost_price?: number;
+  unit?: string;
+  allow_custom_price?: boolean;
+  sku?: string;
+  barcode?: string | null;
+  min_stock?: number;
+  is_active?: boolean;
+  stock_qty?: number;
+  warehouse_id?: string | null;
 }
 
 export interface PosCatalogResponse {
@@ -1380,6 +1412,29 @@ export const erpApi = {
         { method: 'POST', body: JSON.stringify(body) },
       ),
     posCatalog: () => apiFetch<PosCatalogResponse>('/api/finance/pos/catalog'),
+    createPosCatalogItem: (body: PosCatalogItemCreateInput) =>
+      apiFetch<{
+        item: PosCatalogProduct;
+        stocks_by_warehouse: Record<string, number>;
+        total_stock: number;
+      }>('/api/finance/pos/catalog/items', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    updatePosCatalogItem: (id: string, body: PosCatalogItemUpdateInput) =>
+      apiFetch<{
+        item: PosCatalogProduct;
+        stocks_by_warehouse: Record<string, number>;
+        total_stock: number;
+      }>(`/api/finance/pos/catalog/items/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+    deletePosCatalogItem: (id: string) =>
+      apiFetch<{ deleted: boolean; mode: 'hard' | 'archived'; id: string }>(
+        `/api/finance/pos/catalog/items/${id}`,
+        { method: 'DELETE' },
+      ),
     posSales: (params?: { status?: string; payment_method?: string; limit?: number }) => {
       const qs = new URLSearchParams();
       if (params?.status) qs.set('status', params.status);

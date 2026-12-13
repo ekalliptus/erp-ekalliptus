@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startMockApi, sales, state } from './mock-api.mjs';
+import { startMockApi, resetCatalogExtras, sales, state } from './mock-api.mjs';
 
 // <repo>/scripts/pos-browser-check -> the repo root, whatever it is called and wherever it lives.
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -208,9 +208,11 @@ try {
     user: { id: 'auth-user-1', aud: 'authenticated', email: 'kasir@example.test', app_metadata: {}, user_metadata: {} },
   };
 
-  async function openFinance({ cashOnly = false, theme = 'light', width = 1280, height = 860 } = {}) {
+  async function openFinance({ cashOnly = false, role = 'owner', extras = [], theme = 'light', width = 1280, height = 860 } = {}) {
     sales.length = 0;
     state.cashOnly = cashOnly;
+    state.role = role;
+    resetCatalogExtras(extras);
     await send(
       'Emulation.setDeviceMetricsOverride',
       { width, height, deviceScaleFactor: 1, mobile: width < 640 },
@@ -464,7 +466,8 @@ try {
             const t = (s.textContent || '').trim();
             return /^\\d+$/.test(t) && s !== nameEl && s !== stockEl;
           });
-          if (!tile.querySelector('[data-pos-stock-bar]')) {
+          const isService = tile.getAttribute('data-pos-item-type') === 'service';
+          if (!isService && !tile.querySelector('[data-pos-stock-bar]')) {
             problems.push('tile stock indicator bar missing: ' + (nameEl ? nameEl.textContent.trim() : 'tile'));
           }
           if (nameEl && stockEl) {
@@ -661,12 +664,144 @@ try {
   }
   state.productCount = 0;
 
-  // Restore desktop viewport for any optional --measure benchmark after the layout matrix.
+  // Restore desktop viewport for feature checks & any optional --measure benchmark after the layout matrix.
   await send(
     'Emulation.setDeviceMetricsOverride',
     { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false },
     sid,
   );
+
+  await scenario('large catalog tile cap (3B): shows 60 tiles, expands via Tampilkan lainnya, search narrows and resets cap', async () => {
+    state.productCount = 500;
+    try {
+      await openFinance();
+      const tileCount = () => evaluate(`document.querySelectorAll('section[aria-label="Produk"] div.grid.content-start > button').length`);
+      const initial = await tileCount();
+      if (initial !== 60) throw new Error(`expected 60 initial tiles, got ${initial}`);
+      const moreText = await evaluate(`(document.querySelector('[data-pos-load-more]')?.innerText || '').trim()`);
+      if (!moreText.includes('Tampilkan lainnya') || !moreText.includes('443 tersisa')) {
+        throw new Error(`unexpected load-more button text: "${moreText}"`);
+      }
+      await evaluate(`document.querySelector('[data-pos-load-more]').click()`);
+      await waitUntil(`document.querySelectorAll('section[aria-label="Produk"] div.grid.content-start > button').length === 120`, 'expanded to 120 tiles');
+
+      await typeInto('input[aria-label="Cari produk atau scan barcode"]', 'GEN-00042');
+      await waitUntil(`document.querySelectorAll('section[aria-label="Produk"] div.grid.content-start > button').length === 1`, 'narrowed to 1 tile');
+      if (await evaluate(`!!document.querySelector('[data-pos-load-more]')`)) {
+        throw new Error('load-more button must hide when fewer than cap results match');
+      }
+
+      await typeInto('input[aria-label="Cari produk atau scan barcode"]', '');
+      await waitUntil(`document.querySelectorAll('section[aria-label="Produk"] div.grid.content-start > button').length === 60`, 'reset back to 60 tiles on clear');
+    } finally {
+      state.productCount = 0;
+    }
+  });
+
+  await scenario('owner CRUD & service custom price: create Jasa Service HP, edit fixed base, sell with battery add-on, delete', async () => {
+    await openFinance({ role: 'owner' });
+    await clickText('Kelola Katalog', { exact: false });
+    await waitUntil(`!!document.querySelector('[data-pos-catalog-modal]')`, 'owner catalog slide-over');
+    await clickText('Tambah Produk / Jasa', { exact: false });
+    await clickText('Jasa / Layanan', { exact: false });
+    await typeInto('#pos-manage-name', 'Jasa Service HP');
+    await typeInto('#pos-manage-sell-price', '75000');
+    const customChecked = await evaluate(`Boolean(document.querySelector('#pos-manage-custom-price')?.checked)`);
+    if (!customChecked) throw new Error('service item should default allow_custom_price to true');
+    await clickText('Simpan Item', { exact: false });
+    await waitUntil(`(document.querySelector('[data-pos-catalog-modal]')?.innerText || '').includes('Jasa Service HP')`, 'created service listed');
+
+    await evaluate(`(() => {
+      const btn = [...document.querySelectorAll('[data-pos-catalog-modal] button[data-pos-edit-item]')].find((b) => b.getAttribute('aria-label')?.includes('Jasa Service HP'));
+      if (btn) btn.click();
+    })()`);
+    await waitUntil(`!!document.querySelector('#pos-manage-sell-price')`, 'edit form');
+    await typeInto('#pos-manage-sell-price', '80000');
+    await clickText('Simpan Perubahan', { exact: false });
+    await waitUntil(`(document.querySelector('[data-pos-catalog-modal]')?.innerText || '').includes('80.000')`, 'updated price visible');
+
+    await evaluate(`document.querySelector('[data-pos-catalog-modal] button[aria-label="Tutup panel"]')?.click()`);
+    await waitUntil(`!document.querySelector('[data-pos-catalog-modal]')`, 'catalog modal closed');
+
+    await waitUntil(`(() => {
+      const t = [...document.querySelectorAll('section[aria-label="Produk"] div.grid.content-start > button')].find((b) => b.innerText.includes('Jasa Service HP'));
+      return !!t && !t.disabled && t.innerText.includes('80.000');
+    })()`, 'service tile enabled with updated price');
+
+    await clickText('Jasa Service HP', { exact: false });
+    await waitUntil(`!!document.querySelector('[data-pos-custom-price-dialog]')`, 'custom price dialog');
+    await typeInto('#pos-addon-amount', '150000');
+    await typeInto('#pos-addon-note', 'Baterai ori');
+    const dlgText = await evaluate(`document.querySelector('[data-pos-custom-price-dialog]').innerText`);
+    if (!dlgText.includes('230.000')) throw new Error('live custom total missing 230.000: ' + dlgText);
+    await clickText('Tambah ke Keranjang', { exact: true });
+    await inCart('Jasa Service HP (+ Baterai ori)');
+
+    await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'Tunai').click()`);
+    await waitUntil(`document.body.innerText.includes('Uang pas')`, 'cash dialog');
+    await clickText('Uang pas');
+    await clickText('Terima', { exact: false });
+    await waitSales(1);
+    const sale = sales[0];
+    if (sale.paid_amount !== 230000 || sale.items?.[0]?.unit_price !== 230000 || sale.items?.[0]?.item_name !== 'Jasa Service HP (+ Baterai ori)') {
+      throw new Error('service custom price sale mismatch: ' + JSON.stringify(sale));
+    }
+
+    await sleep(400);
+    await clickText('Kelola Katalog', { exact: false });
+    await waitUntil(`!!document.querySelector('[data-pos-catalog-modal]')`, 'owner catalog slide-over reopen');
+    await evaluate(`(() => {
+      const btn = [...document.querySelectorAll('[data-pos-catalog-modal] button[data-pos-delete-item]')].find((b) => b.getAttribute('aria-label')?.includes('Jasa Service HP'));
+      if (btn) btn.click();
+    })()`);
+    await waitUntil(`(document.querySelector('[data-pos-catalog-modal]')?.innerText || '').includes('Konfirmasi Hapus')`, 'delete confirmation');
+    await clickText('Konfirmasi Hapus', { exact: true });
+    await waitUntil(`!(document.querySelector('[data-pos-catalog-modal]')?.innerText || '').includes('Jasa Service HP')`, 'service removed after delete');
+    await evaluate(`document.querySelector('[data-pos-catalog-modal] button[aria-label="Tutup panel"]')?.click()`);
+  });
+
+  await scenario('non-owner cannot see Kelola Katalog, but can sell service with patokan + custom add-on', async () => {
+    await openFinance({
+      role: 'finance',
+      extras: [
+        {
+          id: 'svc-1',
+          sku: 'SVC-001',
+          barcode: null,
+          name: 'Jasa Service Laptop',
+          unit: 'jasa',
+          cost_price: '0',
+          sell_price: '120000',
+          min_stock: 0,
+          image_object_key: null,
+          is_active: true,
+          item_type: 'service',
+          allow_custom_price: true,
+          stocks_by_warehouse: {},
+          total_stock: 0,
+        },
+      ],
+    });
+    const hasManageBtn = await evaluate(`[...document.querySelectorAll('button')].some((b) => (b.getAttribute('aria-label') || b.textContent || '').includes('Kelola Katalog'))`);
+    if (hasManageBtn) throw new Error('Kelola Katalog button must not render for non-owner role');
+
+    await clickText('Jasa Service Laptop', { exact: false });
+    await waitUntil(`!!document.querySelector('[data-pos-custom-price-dialog]')`, 'service custom price dialog for cashier');
+    await typeInto('#pos-addon-amount', '300000');
+    await typeInto('#pos-addon-note', 'Ganti SSD');
+    await clickText('Tambah ke Keranjang', { exact: true });
+    await inCart('Jasa Service Laptop (+ Ganti SSD)');
+
+    await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'Tunai').click()`);
+    await waitUntil(`document.body.innerText.includes('Uang pas')`, 'cash dialog');
+    await clickText('Uang pas');
+    await clickText('Terima', { exact: false });
+    await waitSales(1);
+    const sale = sales[0];
+    if (sale.paid_amount !== 420000 || sale.items?.[0]?.unit_price !== 420000 || sale.items?.[0]?.item_name !== 'Jasa Service Laptop (+ Ganti SSD)') {
+      throw new Error('non-owner service sale mismatch: ' + JSON.stringify(sale));
+    }
+  });
 
   // Sizes of catalog to time the search on, when asked:
   //   node scripts/pos-browser-check/run.mjs --measure 500,2000,5000
@@ -703,9 +838,12 @@ try {
             `"Uji" -> ${measured.widen.ms} ms (${measured.widen.tiles} tiles), ` +
             `clearing -> ${measured.clear.ms} ms (${measured.clear.tiles} tiles)`,
         );
-        if (measured.tiles !== count + 3) throw new Error(`expected ${count + 3} tiles, got ${measured.tiles}`);
+        const expectedCap = Math.min(60, count + 3);
+        const expectedWiden = Math.min(60, count);
+        if (measured.tiles !== expectedCap) throw new Error(`expected ${expectedCap} capped tiles, got ${measured.tiles}`);
         if (measured.narrow.tiles !== 1) throw new Error(`a narrow search must leave one tile, got ${measured.narrow.tiles}`);
-        if (measured.widen.tiles !== count) throw new Error(`"Uji" must match the ${count} made-up products, got ${measured.widen.tiles}`);
+        if (measured.widen.tiles !== expectedWiden) throw new Error(`"Uji" must cap at ${expectedWiden} tiles, got ${measured.widen.tiles}`);
+        if (measured.clear.tiles !== expectedCap) throw new Error(`clearing search must reset to ${expectedCap} tiles, got ${measured.clear.tiles}`);
       });
       state.productCount = 0;
     }

@@ -670,3 +670,264 @@ async fn pos_enforces_catalog_sell_price_and_blocks_double_void_via_finance_tran
         .await;
     Ok(())
 }
+
+const CATALOG_ITEMS: &str = "/api/finance/pos/catalog/items";
+const ROLE_OWNER: &str = "00000000-0000-4000-8000-00000000ea0a";
+const EMP_OWNER: &str = "00000000-0000-4000-8000-00000000ea1a";
+
+async fn seed_owner() -> laravel::Result<String> {
+    db::query!("INSERT INTO roles (id, code, name) VALUES ({ROLE_OWNER}::uuid, 'owner', 'Owner')")
+        .insert()
+        .await?;
+    for action in ["view", "create", "approve"] {
+        db::query!(
+            "INSERT INTO role_permissions (role_id, permission_id)
+             SELECT {ROLE_OWNER}::uuid, id FROM permissions WHERE module = 'finance' AND action = {action}"
+        )
+        .insert()
+        .await?;
+    }
+    db::query!(
+        "INSERT INTO employees (id, role_id, auth_user_id, employee_code, full_name, email)
+         VALUES ({EMP_OWNER}::uuid, {ROLE_OWNER}::uuid, 'pos-owner', 'EK-OWN', 'Owner Toko', 'owner@example.test')"
+    )
+    .insert()
+    .await?;
+    Ok(support::session_token("pos-owner").await)
+}
+
+#[laravel::test(app = support::with_sessions)]
+async fn owner_pos_catalog_service_crud_custom_addon_and_non_owner_guard(app: Application) -> laravel::Result<()> {
+    let (finance_token, nop_token) = seed_pos().await?;
+    let owner_token = seed_owner().await?;
+
+    // Kasir role without finance:approve, for verifying floor enforcement on allow_custom_price services.
+    let role_kasir = "00000000-0000-4000-8000-00000000ea0b";
+    let emp_kasir = "00000000-0000-4000-8000-00000000ea1b";
+    db::query!("INSERT INTO roles (id, code, name) VALUES ({role_kasir}::uuid, 'cashier_floor', 'Kasir Floor')")
+        .insert()
+        .await?;
+    for action in ["view", "create"] {
+        db::query!(
+            "INSERT INTO role_permissions (role_id, permission_id)
+             SELECT {role_kasir}::uuid, id FROM permissions WHERE module = 'finance' AND action = {action}"
+        )
+        .insert()
+        .await?;
+    }
+    db::query!(
+        "INSERT INTO employees (id, role_id, auth_user_id, employee_code, full_name, email)
+         VALUES ({emp_kasir}::uuid, {role_kasir}::uuid, 'pos-floor', 'EK-FLR', 'Kasir Floor', 'floor@example.test')"
+    )
+    .insert()
+    .await?;
+    let kasir_token = support::session_token("pos-floor").await;
+
+    // 1. Unauthenticated, non-finance, and finance (non-owner) are rejected from POS catalog CRUD.
+    app.post(CATALOG_ITEMS)
+        .json(json!({ "name": "Jasa Service HP", "item_type": "service", "sell_price": 75000 }))
+        .await
+        .assert_unauthorized();
+    app.post(CATALOG_ITEMS)
+        .token(&nop_token)
+        .json(json!({ "name": "Jasa Service HP", "item_type": "service", "sell_price": 75000 }))
+        .await
+        .assert_forbidden();
+    app.post(CATALOG_ITEMS)
+        .token(&finance_token)
+        .json(json!({ "name": "Jasa Service HP", "item_type": "service", "sell_price": 75000 }))
+        .await
+        .assert_forbidden();
+    app.patch(format!("{CATALOG_ITEMS}/{ITEM_ACTIVE}"))
+        .token(&finance_token)
+        .json(json!({ "sell_price": 60000 }))
+        .await
+        .assert_forbidden();
+    app.delete(format!("{CATALOG_ITEMS}/{ITEM_ACTIVE}"))
+        .token(&finance_token)
+        .await
+        .assert_forbidden();
+
+    // 2. Owner creates a service with fixed base price 75000, omitting sku (auto SVC-...) and unit (defaults to "jasa").
+    let created = app
+        .post(CATALOG_ITEMS)
+        .token(&owner_token)
+        .json(json!({
+            "name": "Jasa Service HP",
+            "item_type": "service",
+            "sell_price": 75000
+        }))
+        .await;
+    created.assert_created();
+    let created_json = created.json();
+    let service_id = created_json["item"]["id"].as_str().expect("service id").to_owned();
+    let generated_sku = created_json["item"]["sku"].as_str().expect("sku");
+    assert!(
+        generated_sku.starts_with("SVC-"),
+        "expected SVC- sku, got {generated_sku}"
+    );
+    assert_eq!(created_json["item"]["item_type"], "service");
+    assert_eq!(created_json["item"]["unit"], "jasa");
+    assert_eq!(created_json["item"]["sell_price"], "75000");
+    assert_eq!(created_json["item"]["allow_custom_price"], true);
+
+    // 3. Owner updates fixed base price from 75000 to 80000.
+    let patched = app
+        .patch(format!("{CATALOG_ITEMS}/{service_id}"))
+        .token(&owner_token)
+        .json(json!({ "sell_price": 80000 }))
+        .await;
+    patched.assert_ok();
+    assert_eq!(patched.json()["item"]["sell_price"], "80000");
+
+    // 4. GET catalog reflects item_type and allow_custom_price.
+    let catalog = app.get(CATALOG).token(&kasir_token).await;
+    catalog.assert_ok();
+    let svc_in_catalog = catalog.json()["products"]
+        .as_array()
+        .expect("products")
+        .iter()
+        .find(|p| p["id"] == service_id)
+        .expect("service listed in catalog")
+        .clone();
+    assert_eq!(svc_in_catalog["item_type"], "service");
+    assert_eq!(svc_in_catalog["allow_custom_price"], true);
+    assert_eq!(svc_in_catalog["sell_price"], "80000");
+
+    // 5. Kasir without finance:approve CANNOT go below fixed patokan (50000 < 80000).
+    let below_floor = app
+        .post(SALES)
+        .token(&kasir_token)
+        .json(json!({
+            "account_id": ACC_ACTIVE,
+            "payment_method": "cash",
+            "items": [{
+                "inventory_item_id": service_id,
+                "item_name": "Jasa Service HP",
+                "qty": 1,
+                "unit_price": 50000
+            }]
+        }))
+        .await;
+    below_floor.assert_bad_request();
+    let err_msg = below_floor.json()["error"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        err_msg.contains("tidak boleh di bawah harga patokan"),
+        "unexpected floor error: {err_msg}"
+    );
+
+    // 6. Kasir without finance:approve CAN sell service with patokan + custom battery add-on (80000 + 150000 = 230000).
+    // Even without warehouse_id and with zero stock, checkout succeeds and records zero stock movements.
+    let sale_res = app
+        .post(SALES)
+        .token(&kasir_token)
+        .json(json!({
+            "account_id": ACC_ACTIVE,
+            "payment_method": "cash",
+            "paid_amount": 250000,
+            "items": [{
+                "inventory_item_id": service_id,
+                "item_name": "Jasa Service HP (+ Baterai ori)",
+                "unit": "jasa",
+                "qty": 1,
+                "unit_price": 230000
+            }]
+        }))
+        .await;
+    sale_res.assert_created();
+    let sale = sale_res.json()["sale"].clone();
+    let sale_id = sale["id"].as_str().unwrap().to_owned();
+    assert_eq!(sale["total_amount"], "230000");
+    assert_eq!(sale["change_amount"], "20000");
+    assert_eq!(sale["items"][0]["item_name"], "Jasa Service HP (+ Baterai ori)");
+    assert_eq!(sale["items"][0]["unit_price"], "230000");
+    app.assert_database_count("stock_movements", 0).await;
+    app.assert_database_has("finance_accounts", json!({ "id": ACC_ACTIVE, "balance": 330000 }))
+        .await;
+
+    // 7. Voiding a service sale refunds balance and does NOT create stock restoration movements.
+    app.post(format!("{SALES}/{sale_id}/void"))
+        .token(&finance_token)
+        .json(json!({ "reason": "Batal service" }))
+        .await
+        .assert_ok();
+    app.assert_database_has("finance_accounts", json!({ "id": ACC_ACTIVE, "balance": 100000 }))
+        .await;
+    app.assert_database_count("stock_movements", 0).await;
+
+    // 8. Owner creates a physical product with initial_stock=5, updates stock_qty=8, and unreferenced vs referenced delete.
+    let prod_res = app
+        .post(CATALOG_ITEMS)
+        .token(&owner_token)
+        .json(json!({
+            "name": "Kabel Data Type-C",
+            "item_type": "product",
+            "sell_price": 45000,
+            "cost_price": 20000,
+            "min_stock": 2,
+            "initial_stock": 5
+        }))
+        .await;
+    prod_res.assert_created();
+    let prod_id = prod_res.json()["item"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(prod_res.json()["item"]["item_type"], "product");
+    assert_eq!(prod_res.json()["item"]["allow_custom_price"], false);
+    assert_eq!(prod_res.json()["total_stock"], 5);
+    app.assert_database_has(
+        "inventory_stocks",
+        json!({ "item_id": prod_id, "warehouse_id": WH_DEFAULT, "qty": 5 }),
+    )
+    .await;
+
+    app.patch(format!("{CATALOG_ITEMS}/{prod_id}"))
+        .token(&owner_token)
+        .json(json!({ "stock_qty": 8, "warehouse_id": WH_DEFAULT }))
+        .await
+        .assert_ok();
+    app.assert_database_has(
+        "inventory_stocks",
+        json!({ "item_id": prod_id, "warehouse_id": WH_DEFAULT, "qty": 8 }),
+    )
+    .await;
+
+    // Unreferenced second service hard-deletes cleanly.
+    let unref_svc = app
+        .post(CATALOG_ITEMS)
+        .token(&owner_token)
+        .json(json!({ "name": "Jasa Bersih Debu", "item_type": "service", "sell_price": 25000 }))
+        .await;
+    unref_svc.assert_created();
+    let unref_id = unref_svc.json()["item"]["id"].as_str().unwrap().to_owned();
+    let del_hard = app
+        .delete(format!("{CATALOG_ITEMS}/{unref_id}"))
+        .token(&owner_token)
+        .await;
+    del_hard.assert_ok();
+    assert_eq!(del_hard.json()["deleted"], true);
+    assert_eq!(del_hard.json()["mode"], "hard");
+    app.assert_database_missing("inventory_items", json!({ "id": unref_id }))
+        .await;
+
+    // Referenced service (was sold above) soft-archives cleanly and disappears from active catalog.
+    let del_arch = app
+        .delete(format!("{CATALOG_ITEMS}/{service_id}"))
+        .token(&owner_token)
+        .await;
+    del_arch.assert_ok();
+    assert_eq!(del_arch.json()["deleted"], true);
+    assert_eq!(del_arch.json()["mode"], "archived");
+    app.assert_database_has("inventory_items", json!({ "id": service_id, "is_active": false }))
+        .await;
+    let catalog_after = app.get(CATALOG).token(&kasir_token).await;
+    catalog_after.assert_ok();
+    assert!(
+        !catalog_after.json()["products"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == service_id),
+        "archived service should not remain in active POS catalog"
+    );
+
+    Ok(())
+}

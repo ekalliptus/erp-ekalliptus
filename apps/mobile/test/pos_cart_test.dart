@@ -70,6 +70,47 @@ void main() {
       expect(l.maxStock, isNull);
       expect(l.name, 'Jasa Pasang');
     });
+
+    test('adds a service without stock and supports fixed base + custom add-on pricing', () {
+      expect(computeCatalogUnitPrice(75000, -100), 75000);
+      expect(computeCatalogUnitPrice(75000, 150000), 225000);
+      expect(formatCatalogLineName('Jasa Service HP', '  Baterai ori '), 'Jasa Service HP (+ Baterai ori)');
+
+      const service = PosProduct(
+        id: 'svc-1',
+        sku: 'SVC-001',
+        name: 'Jasa Service HP',
+        unit: 'jasa',
+        price: 75000,
+        stock: 0,
+        itemType: 'service',
+        allowCustomPrice: true,
+      );
+      final cart = PosCart();
+      expect(cart.addProduct(service, extraPrice: 150000, addonNote: 'Baterai ori'), isTrue);
+      expect(cart.lines, hasLength(1));
+      expect(cart.lines.single.name, 'Jasa Service HP (+ Baterai ori)');
+      expect(cart.lines.single.price, 225000);
+      expect(cart.lines.single.basePrice, 75000);
+      expect(cart.lines.single.customAddon, 150000);
+      expect(cart.lines.single.maxStock, isNull);
+      expect(cart.lines.single.isService, isTrue);
+
+      // Same add-on merges qty; different add-on creates a distinct cart line.
+      expect(cart.addProduct(service, extraPrice: 150000, addonNote: 'Baterai ori'), isTrue);
+      expect(cart.lines, hasLength(1));
+      expect(cart.lines.single.qty, 2);
+
+      expect(cart.addProduct(service, extraPrice: 50000, addonNote: 'Ganti konektor'), isTrue);
+      expect(cart.lines, hasLength(2));
+
+      expect(
+        cart.updateLineAddon(cart.lines.last.key, extraPrice: 200000, addonNote: 'LCD Baru'),
+        isTrue,
+      );
+      expect(cart.lines.last.price, 275000);
+      expect(cart.lines.last.name, 'Jasa Service HP (+ LCD Baru)');
+    });
   });
 
   group('blockReason', () {

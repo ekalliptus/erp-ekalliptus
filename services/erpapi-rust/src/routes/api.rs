@@ -7,11 +7,12 @@ use crate::http::agent_auth::AgentTokens;
 use crate::http::guards::{SupabaseSessions, SupabaseSseSessions};
 use crate::http::handlers::{
     agent_jobs, agent_queue, agent_storage, agent_sync, ai_admin, ai_public, app_releases, auth_onboarding, blog_admin,
-    blog_ai, blog_public, finance_accounts, finance_obligations, finance_pos, finance_transactions, health,
-    inventory_catalog, inventory_operations, me, notifications, portfolio_admin, portfolio_public, print_device_tokens,
-    print_device_whatsapp, print_devices, print_job_approvals, print_job_files, print_job_finances, print_job_options,
-    print_job_rejections, print_job_reprints, print_jobs, print_maintenance, print_pricing, profile, rbac_employees,
-    rbac_employees_delete, rbac_employees_update, rbac_lists, rbac_roles, rbac_system_reset, realtime, site_public,
+    blog_ai, blog_public, finance_accounts, finance_obligations, finance_pos, finance_pos_catalog,
+    finance_transactions, health, inventory_catalog, inventory_operations, me, notifications, portfolio_admin,
+    portfolio_public, print_device_tokens, print_device_whatsapp, print_devices, print_job_approvals, print_job_files,
+    print_job_finances, print_job_options, print_job_rejections, print_job_reprints, print_jobs, print_maintenance,
+    print_pricing, profile, rbac_employees, rbac_employees_delete, rbac_employees_update, rbac_lists, rbac_roles,
+    rbac_system_reset, realtime, site_public,
 };
 use crate::http::permissions::require_permission;
 
@@ -250,6 +251,15 @@ pub fn routes(route: &mut Router) {
                 .middleware(require_permission("finance:approve"));
             route
                 .get("/finance/pos/catalog", finance_pos::catalog)
+                .middleware(require_permission("finance:view"));
+            route
+                .post("/finance/pos/catalog/items", finance_pos_catalog::store)
+                .middleware(require_permission("finance:view"));
+            route
+                .patch("/finance/pos/catalog/items/{id}", finance_pos_catalog::update)
+                .middleware(require_permission("finance:view"));
+            route
+                .delete("/finance/pos/catalog/items/{id}", finance_pos_catalog::destroy)
                 .middleware(require_permission("finance:view"));
             route
                 .get("/finance/pos/sales", finance_pos::sales_index)

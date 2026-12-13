@@ -1,23 +1,29 @@
 <script setup lang="ts">
 import {
   accountFor,
+  computeCatalogUnitPrice,
+  formatCatalogLineName,
   posTotals,
   type PosCartItem,
   type PosPaymentMethod,
 } from '@ekalliptus/contracts/pos';
 import { useMutation, useQueryClient } from '@tanstack/vue-query';
-import { Banknote, Camera, ChevronDown, ChevronUp, Landmark, Minus, Pencil, Plus, QrCode, Search, ShoppingBag, Smartphone, Trash2, X } from 'lucide-vue-next';
+import { Banknote, Camera, ChevronDown, ChevronUp, Landmark, Minus, Pencil, Plus, QrCode, Search, ShoppingBag, SlidersHorizontal, Smartphone, Trash2, Wrench, X } from 'lucide-vue-next';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { ErrorState } from '../components/StateViews.ts';
+import PosCustomPriceDialog from './PosCustomPriceDialog.vue';
 import PosPaymentDialog from './PosPaymentDialog.vue';
 import { erpApi, type FinanceAccount, type PosCatalogProduct, type PosSaleRow } from '../lib/api.ts';
 import { formatRupiah } from '../lib/format.ts';
+
+const TILE_PAGE_SIZE = 60;
 
 const props = defineProps<{
   products: PosCatalogProduct[];
   accounts: FinanceAccount[];
   warehouseId: string | null;
   canCreate: boolean;
+  canManageCatalog?: boolean;
   loading: boolean;
   loadError: string | null;
 }>();
@@ -26,6 +32,7 @@ const emit = defineEmits<{
   (event: 'retry'): void;
   (event: 'scan'): void;
   (event: 'manual'): void;
+  (event: 'manage-catalog'): void;
   (event: 'notice', kind: 'success' | 'error', text: string): void;
   (event: 'paid', sale: PosSaleRow, alerts: Array<{ name: string; qty: number }>): void;
 }>();
@@ -34,17 +41,38 @@ const qc = useQueryClient();
 
 // ---------- Catalog ----------
 const search = ref('');
+const typeFilter = ref<'all' | 'service' | 'product'>('all');
+const tileLimit = ref(TILE_PAGE_SIZE);
+
+const isService = (p: PosCatalogProduct) => p.item_type === 'service';
+const hasServices = computed(() => props.products.some(isService));
+
+watch([search, typeFilter, () => props.warehouseId], () => {
+  tileLimit.value = TILE_PAGE_SIZE;
+});
+
+watch(hasServices, (present) => {
+  if (!present) typeFilter.value = 'all';
+});
 
 const visibleProducts = computed(() => {
   const q = search.value.trim().toLowerCase();
-  if (!q) return props.products;
-  return props.products.filter(
-    (p) =>
+  return props.products.filter((p) => {
+    if (typeFilter.value === 'service' && !isService(p)) return false;
+    if (typeFilter.value === 'product' && isService(p)) return false;
+    if (!q) return true;
+    return (
       p.name.toLowerCase().includes(q) ||
       p.sku.toLowerCase().includes(q) ||
-      (p.barcode ?? '').toLowerCase().includes(q),
-  );
+      (p.barcode ?? '').toLowerCase().includes(q)
+    );
+  });
 });
+
+const displayedProducts = computed(() => visibleProducts.value.slice(0, tileLimit.value));
+const remainingProducts = computed(() =>
+  Math.max(0, visibleProducts.value.length - displayedProducts.value.length),
+);
 
 const stockOf = (p: PosCatalogProduct) =>
   props.warehouseId ? (p.stocks_by_warehouse[props.warehouseId] ?? 0) : p.total_stock;
@@ -60,6 +88,9 @@ function stockPercent(p: PosCatalogProduct): number {
 const cart = ref<PosCartItem[]>([]);
 const mobileCartOpen = ref(false);
 const cartError = ref<string | null>(null);
+const customPriceTarget = ref<PosCatalogProduct | null>(null);
+const editingCartAddon = ref<PosCartItem | null>(null);
+let customLineSeq = 0;
 /** The line added or changed last; it is flashed so the cashier sees the tap landed. */
 const flashKey = ref<string | null>(null);
 let flashTimer: ReturnType<typeof setTimeout> | null = null;
@@ -72,6 +103,70 @@ function flash(key: string) {
   }, 350);
 }
 
+const qtyInProductCart = (itemId: string) =>
+  cart.value
+    .filter((c) => c.inventory_item_id === itemId)
+    .reduce((sum, c) => sum + c.qty, 0);
+
+const qtyInCart = (p: PosCatalogProduct) => qtyInProductCart(p.id);
+
+function addCatalogLine(p: PosCatalogProduct, extraPrice = 0, addonNote = '') {
+  const basePrice = Number(p.sell_price);
+  if (!(basePrice > 0)) {
+    emit('notice', 'error', `Harga jual ${p.name} belum diatur di Inventaris.`);
+    return;
+  }
+  const service = isService(p);
+  const stock = stockOf(p);
+  if (!service && qtyInProductCart(p.id) + 1 > stock) {
+    emit('notice', 'error', `Stok ${p.name} di gudang ini tersisa ${stock} ${p.unit}.`);
+    return;
+  }
+
+  const unitPrice = computeCatalogUnitPrice(basePrice, extraPrice);
+  const itemName = formatCatalogLineName(p.name, addonNote);
+  cartError.value = null;
+
+  const existing = cart.value.find(
+    (c) => c.inventory_item_id === p.id && c.unit_price === unitPrice && c.item_name === itemName,
+  );
+  if (existing) {
+    cart.value = cart.value.map((c) =>
+      c.key === existing.key
+        ? { ...c, qty: c.qty + 1, max_stock: service ? null : stock }
+        : c,
+    );
+    flash(existing.key);
+    return;
+  }
+
+  const baseKey = `inv-${p.id}`;
+  const key = cart.value.some((c) => c.key === baseKey)
+    ? `${baseKey}-${++customLineSeq}`
+    : baseKey;
+
+  cart.value = [
+    ...cart.value,
+    {
+      key,
+      inventory_item_id: p.id,
+      sku: p.sku,
+      item_name: itemName,
+      unit: p.unit,
+      unit_price: unitPrice,
+      qty: 1,
+      max_stock: service ? null : stock,
+      item_type: service ? 'service' : 'product',
+      base_name: p.name,
+      base_price: basePrice,
+      custom_addon: extraPrice,
+      addon_note: addonNote.trim() || null,
+      allow_custom_price: Boolean(p.allow_custom_price),
+    },
+  ];
+  flash(key);
+}
+
 function addProduct(p: PosCatalogProduct) {
   const price = Number(p.sell_price);
   // The price is judged first: a product without one cannot be sold however much is in stock.
@@ -79,40 +174,59 @@ function addProduct(p: PosCatalogProduct) {
     emit('notice', 'error', `Harga jual ${p.name} belum diatur di Inventaris.`);
     return;
   }
-  const stock = stockOf(p);
-  const line = cart.value.find((c) => c.inventory_item_id === p.id);
-  const nextQty = (line?.qty ?? 0) + 1;
-  if (nextQty > stock) {
-    emit('notice', 'error', `Stok ${p.name} di gudang ini tersisa ${stock} ${p.unit}.`);
+  if (!isService(p) && qtyInProductCart(p.id) + 1 > stockOf(p)) {
+    emit('notice', 'error', `Stok ${p.name} di gudang ini tersisa ${stockOf(p)} ${p.unit}.`);
     return;
   }
-  cartError.value = null;
-  if (line) {
-    cart.value = cart.value.map((c) => (c.key === line.key ? { ...c, qty: nextQty } : c));
-  } else {
-    cart.value = [
-      ...cart.value,
-      {
-        key: `inv-${p.id}`,
-        inventory_item_id: p.id,
-        sku: p.sku,
-        item_name: p.name,
-        unit: p.unit,
-        unit_price: price,
-        qty: 1,
-        max_stock: stock,
-      },
-    ];
+  if (p.allow_custom_price) {
+    customPriceTarget.value = p;
+    return;
   }
-  flash(`inv-${p.id}`);
+  addCatalogLine(p, 0, '');
+}
+
+function confirmCustomPrice(payload: {
+  extraPrice: number;
+  addonNote: string;
+  unitPrice: number;
+  itemName: string;
+}) {
+  if (customPriceTarget.value) {
+    addCatalogLine(customPriceTarget.value, payload.extraPrice, payload.addonNote);
+    customPriceTarget.value = null;
+    return;
+  }
+  const line = editingCartAddon.value;
+  if (line) {
+    cart.value = cart.value.map((c) =>
+      c.key === line.key
+        ? {
+            ...c,
+            item_name: payload.itemName,
+            unit_price: payload.unitPrice,
+            custom_addon: payload.extraPrice,
+            addon_note: payload.addonNote || null,
+          }
+        : c,
+    );
+    flash(line.key);
+    editingCartAddon.value = null;
+  }
 }
 
 function setQty(key: string, qty: number) {
   const line = cart.value.find((c) => c.key === key);
   if (!line) return;
-  if (line.max_stock !== null && qty > line.max_stock) {
-    emit('notice', 'error', `Stok ${line.item_name} tersisa ${line.max_stock} ${line.unit}.`);
-    return;
+  if (qty > line.qty && line.max_stock !== null) {
+    const otherQty = line.inventory_item_id
+      ? cart.value
+          .filter((c) => c.inventory_item_id === line.inventory_item_id && c.key !== key)
+          .reduce((sum, c) => sum + c.qty, 0)
+      : 0;
+    if (otherQty + qty > line.max_stock) {
+      emit('notice', 'error', `Stok ${line.base_name ?? line.item_name} tersisa ${line.max_stock} ${line.unit}.`);
+      return;
+    }
   }
   cartError.value = null;
   cart.value = qty <= 0 ? cart.value.filter((c) => c.key !== key) : cart.value.map((c) => (c.key === key ? { ...c, qty } : c));
@@ -120,9 +234,6 @@ function setQty(key: string, qty: number) {
 }
 
 const totals = computed(() => posTotals(cart.value));
-
-const qtyInCart = (p: PosCatalogProduct) =>
-  cart.value.find((c) => c.inventory_item_id === p.id)?.qty ?? 0;
 
 /** Adds a product found by an exact barcode or SKU, as a scanner sends it. */
 function scanCode(code: string): boolean {
@@ -144,7 +255,7 @@ function submitSearch() {
 
 // A scanner types the code and presses Enter, whatever field has the focus.
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && mobileCartOpen.value && !paying.value) {
+  if (e.key === 'Escape' && mobileCartOpen.value && !paying.value && !customPriceTarget.value && !editingCartAddon.value) {
     mobileCartOpen.value = false;
     return;
   }
@@ -314,7 +425,10 @@ onUnmounted(() => {
             <X class="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
-        <div class="flex shrink-0 items-center gap-1.5 sm:mt-3 sm:grid sm:grid-cols-2 sm:gap-2">
+        <div
+          class="flex shrink-0 items-center gap-1.5 sm:mt-3 sm:grid sm:gap-2"
+          :class="canManageCatalog ? 'sm:grid-cols-3' : 'sm:grid-cols-2'"
+        >
           <button
             type="button"
             aria-label="Scan barcode"
@@ -336,7 +450,44 @@ onUnmounted(() => {
             <Pencil class="h-5 w-5 shrink-0 text-accent" aria-hidden="true" />
             <span class="hidden sm:inline">Item manual</span>
           </button>
+          <button
+            v-if="canManageCatalog"
+            type="button"
+            aria-label="Kelola Katalog"
+            title="Kelola Katalog"
+            class="flex h-11 w-11 items-center justify-center gap-2 rounded-xl border border-border-strong bg-surface text-sm font-semibold text-text-primary hover:border-accent sm:h-auto sm:min-h-12 sm:w-auto sm:px-3"
+            @click="emit('manage-catalog')"
+          >
+            <SlidersHorizontal class="h-5 w-5 shrink-0 text-accent" aria-hidden="true" />
+            <span class="hidden sm:inline">Kelola Katalog</span>
+          </button>
         </div>
+      </div>
+
+      <div
+        v-if="hasServices && !loading && !loadError"
+        class="mt-2.5 flex flex-wrap items-center gap-1.5"
+        role="group"
+        aria-label="Filter jenis katalog"
+      >
+        <button
+          v-for="filterOpt in [
+            { id: 'all', label: 'Semua' },
+            { id: 'service', label: 'Jasa' },
+            { id: 'product', label: 'Produk' },
+          ]"
+          :key="filterOpt.id"
+          type="button"
+          class="min-h-11 rounded-full border px-3.5 text-xs font-semibold transition-colors sm:min-h-10"
+          :class="
+            typeFilter === filterOpt.id
+              ? 'border-accent bg-accent text-on-accent'
+              : 'border-border-strong bg-surface text-text-secondary hover:border-accent hover:text-text-primary'
+          "
+          @click="typeFilter = filterOpt.id as 'all' | 'service' | 'product'"
+        >
+          {{ filterOpt.label }}
+        </button>
       </div>
 
       <ErrorState v-if="loadError" :message="loadError" @retry="emit('retry')" />
@@ -344,20 +495,21 @@ onUnmounted(() => {
         <div v-for="n in 8" :key="n" class="ep-shimmer h-28 rounded-xl border border-border sm:h-36" />
       </div>
       <p v-else-if="visibleProducts.length === 0" class="mt-6 rounded-xl border border-dashed border-border p-8 text-center text-sm text-text-secondary">
-        Tidak ada produk yang cocok. Tambahkan produk di modul Inventaris.
+        Tidak ada produk atau jasa yang cocok. {{ canManageCatalog ? 'Tekan Kelola Katalog untuk menambahkan.' : 'Tambahkan produk di modul Inventaris.' }}
       </p>
       <div v-else class="mt-3 grid min-h-0 flex-1 grid-cols-2 content-start gap-2 overflow-y-auto pb-20 sm:mt-4 sm:grid-cols-3 sm:gap-3 lg:grid-cols-2 lg:pb-4 xl:grid-cols-3 2xl:grid-cols-4">
         <button
-          v-for="p in visibleProducts"
+          v-for="p in displayedProducts"
           :key="p.id"
           type="button"
-          :disabled="!canCreate || stockOf(p) <= 0"
+          :data-pos-item-type="isService(p) ? 'service' : 'product'"
+          :disabled="!canCreate || (!isService(p) && stockOf(p) <= 0)"
           class="flex min-h-[108px] flex-col justify-between rounded-xl border p-2.5 text-left transition-colors disabled:cursor-not-allowed sm:min-h-36 sm:p-4"
           :class="[
-            stockOf(p) <= 0
+            !isService(p) && stockOf(p) <= 0
               ? 'border-border bg-surface-subtle opacity-50'
               : 'border-border bg-surface hover:border-accent active:bg-accent-soft',
-            flashKey === `inv-${p.id}` ? 'ring-4 ring-accent' : '',
+            flashKey === `inv-${p.id}` || flashKey?.startsWith(`inv-${p.id}-`) ? 'ring-4 ring-accent' : '',
           ]"
           @click="addProduct(p)"
         >
@@ -373,25 +525,63 @@ onUnmounted(() => {
           </div>
           <div class="mt-2 w-full sm:mt-3">
             <span class="block font-mono text-base font-bold tabular-nums text-text-primary sm:text-xl">{{ formatRupiah(p.sell_price) }}</span>
-            <div class="mt-0.5 flex items-center justify-between gap-1.5 sm:mt-1 sm:gap-2">
+            <div v-if="isService(p)" class="mt-0.5 flex flex-wrap items-center justify-between gap-1 sm:mt-1">
               <span class="min-w-0 truncate text-[11px] text-text-secondary sm:text-sm">per {{ p.unit }}</span>
-              <span
-                data-pos-tile-stock
-                class="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-semibold tabular-nums sm:px-2 sm:text-xs"
-                :class="stockOf(p) <= 10 ? 'bg-warning-soft text-warning' : 'bg-surface-subtle text-text-secondary'"
-              >
-                {{ stockOf(p) <= 0 ? 'Habis' : `Stok ${stockOf(p)}` }}
-              </span>
+              <div class="flex shrink-0 items-center gap-1">
+                <span
+                  v-if="p.allow_custom_price"
+                  class="rounded-md bg-warning-soft px-1.5 py-0.5 text-[10px] font-semibold text-warning sm:text-[11px]"
+                >
+                  + Custom
+                </span>
+                <span
+                  data-pos-tile-stock
+                  class="inline-flex items-center gap-1 rounded-md bg-accent-soft px-1.5 py-0.5 text-[11px] font-semibold text-accent sm:px-2 sm:text-xs"
+                >
+                  <Wrench class="h-3 w-3" aria-hidden="true" />
+                  Jasa
+                </span>
+              </div>
             </div>
-            <div data-pos-stock-bar class="mt-2 h-1 w-full overflow-hidden rounded-full bg-surface-subtle" aria-hidden="true">
-              <div
-                class="h-full rounded-full transition-[width]"
-                :class="stockOf(p) <= 0 ? 'bg-transparent' : stockOf(p) <= Math.max(10, p.min_stock || 0) ? 'bg-warning' : 'bg-accent'"
-                :style="{ width: `${stockPercent(p)}%` }"
-              />
-            </div>
+            <template v-else>
+              <div class="mt-0.5 flex items-center justify-between gap-1.5 sm:mt-1 sm:gap-2">
+                <span class="min-w-0 truncate text-[11px] text-text-secondary sm:text-sm">per {{ p.unit }}</span>
+                <div class="flex shrink-0 items-center gap-1">
+                  <span
+                    v-if="p.allow_custom_price"
+                    class="rounded-md bg-warning-soft px-1.5 py-0.5 text-[10px] font-semibold text-warning sm:text-[11px]"
+                  >
+                    + Custom
+                  </span>
+                  <span
+                    data-pos-tile-stock
+                    class="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-semibold tabular-nums sm:px-2 sm:text-xs"
+                    :class="stockOf(p) <= 10 ? 'bg-warning-soft text-warning' : 'bg-surface-subtle text-text-secondary'"
+                  >
+                    {{ stockOf(p) <= 0 ? 'Habis' : `Stok ${stockOf(p)}` }}
+                  </span>
+                </div>
+              </div>
+              <div data-pos-stock-bar class="mt-2 h-1 w-full overflow-hidden rounded-full bg-surface-subtle" aria-hidden="true">
+                <div
+                  class="h-full rounded-full transition-[width]"
+                  :class="stockOf(p) <= 0 ? 'bg-transparent' : stockOf(p) <= Math.max(10, p.min_stock || 0) ? 'bg-warning' : 'bg-accent'"
+                  :style="{ width: `${stockPercent(p)}%` }"
+                />
+              </div>
+            </template>
           </div>
         </button>
+        <div v-if="remainingProducts > 0" class="col-span-full flex justify-center pt-2">
+          <button
+            type="button"
+            data-pos-load-more
+            class="inline-flex min-h-11 items-center justify-center rounded-xl border border-border-strong bg-surface px-5 text-sm font-semibold text-text-primary hover:border-accent hover:bg-surface-subtle"
+            @click="tileLimit += TILE_PAGE_SIZE"
+          >
+            Tampilkan lainnya ({{ remainingProducts }} tersisa)
+          </button>
+        </div>
       </div>
     </section>
 
@@ -480,10 +670,24 @@ onUnmounted(() => {
             <div class="min-w-0 flex-1">
               <p data-pos-cart-name class="break-words text-sm font-medium leading-snug text-text-primary sm:text-base">{{ item.item_name }}</p>
               <p data-pos-cart-unit class="mt-0.5 text-xs tabular-nums text-text-secondary sm:text-sm">{{ formatRupiah(item.unit_price) }} / {{ item.unit }}</p>
+              <p v-if="item.custom_addon && item.custom_addon > 0" class="mt-0.5 text-[11px] tabular-nums text-text-muted">
+                Patokan {{ formatRupiah(item.base_price ?? 0) }} + {{ formatRupiah(item.custom_addon) }}
+              </p>
             </div>
-            <button type="button" class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-text-muted hover:bg-danger-soft hover:text-danger" :aria-label="`Hapus ${item.item_name}`" @click="setQty(item.key, 0)">
-              <Trash2 class="h-5 w-5" aria-hidden="true" />
-            </button>
+            <div class="flex shrink-0 items-center gap-0.5">
+              <button
+                v-if="item.allow_custom_price"
+                type="button"
+                class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-text-muted hover:bg-accent-soft hover:text-accent"
+                :aria-label="`Ubah harga tambahan ${item.item_name}`"
+                @click="editingCartAddon = item"
+              >
+                <Pencil class="h-4 w-4" aria-hidden="true" />
+              </button>
+              <button type="button" class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-text-muted hover:bg-danger-soft hover:text-danger" :aria-label="`Hapus ${item.item_name}`" @click="setQty(item.key, 0)">
+                <Trash2 class="h-5 w-5" aria-hidden="true" />
+              </button>
+            </div>
           </div>
           <div class="flex items-center justify-between gap-3">
             <div class="flex shrink-0 items-center gap-1" role="group" :aria-label="`Jumlah ${item.item_name}`">
@@ -521,6 +725,28 @@ onUnmounted(() => {
         </div>
       </div>
     </section>
+
+    <PosCustomPriceDialog
+      v-if="customPriceTarget"
+      :name="customPriceTarget.name"
+      :base-price="Number(customPriceTarget.sell_price)"
+      :unit="customPriceTarget.unit"
+      mode="add"
+      @close="customPriceTarget = null"
+      @confirm="confirmCustomPrice"
+    />
+
+    <PosCustomPriceDialog
+      v-else-if="editingCartAddon"
+      :name="editingCartAddon.base_name ?? editingCartAddon.item_name"
+      :base-price="editingCartAddon.base_price ?? editingCartAddon.unit_price"
+      :unit="editingCartAddon.unit"
+      :initial-addon="editingCartAddon.custom_addon ?? 0"
+      :initial-note="editingCartAddon.addon_note ?? ''"
+      mode="edit"
+      @close="editingCartAddon = null"
+      @confirm="confirmCustomPrice"
+    />
 
     <PosPaymentDialog
       v-if="paying"

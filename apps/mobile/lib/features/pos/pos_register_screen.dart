@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -6,6 +8,8 @@ import '../../core/utils/formatters.dart';
 import '../common/erp_widgets.dart';
 import 'pos_cart.dart';
 import 'pos_catalog.dart';
+import 'pos_catalog_manage_sheet.dart';
+import 'pos_custom_price_sheet.dart';
 import 'pos_payment_sheet.dart';
 import 'pos_cart_panel.dart';
 
@@ -27,14 +31,17 @@ class PosRegisterScreen extends ConsumerStatefulWidget {
   const PosRegisterScreen({
     super.key,
     required this.canCreate,
+    this.canManageCatalog = false,
     this.warehouseId = '',
     this.onNotice,
     this.onSale,
+    this.onCatalogChanged,
     this.onScanBarcode,
     this.onAddManualItem,
   });
 
   final bool canCreate;
+  final bool canManageCatalog;
 
   /// The warehouse whose stock is sold. Empty means the default one.
   final String warehouseId;
@@ -42,6 +49,7 @@ class PosRegisterScreen extends ConsumerStatefulWidget {
 
   /// Called with the saved sale, so the caller can show its receipt.
   final void Function(Map<String, dynamic> sale)? onSale;
+  final VoidCallback? onCatalogChanged;
 
   /// Opens the device camera. Returns the scanned code, or null when cancelled.
   final Future<String?> Function()? onScanBarcode;
@@ -55,6 +63,7 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
   final _cart = PosCart();
   final _searchCtrl = TextEditingController();
   CartView _cartView = CartView.bar;
+  String _typeFilter = 'all';
   String _flashKey = '';
   int _flashToken = 0;
 
@@ -102,13 +111,39 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
-  void _add(PosProduct product) {
+  Future<void> _add(PosProduct product) async {
     if (!widget.canCreate) return;
     if (product.price <= 0) {
       _notice('Harga jual ${product.name} belum diatur di Inventaris.');
       return;
     }
-    if (!_cart.addProduct(product)) {
+    if (!product.isService &&
+        _cart.qtyInCartForProduct(product.id) + 1 > product.stock) {
+      _notice(
+          'Stok ${product.name} di gudang ini tersisa ${product.stock} ${product.unit}.');
+      return;
+    }
+
+    var extraPrice = 0;
+    String addonNote = '';
+    if (product.allowCustomPrice) {
+      final result = await showModalBottomSheet<PosCustomPriceResult>(
+        context: context,
+        useRootNavigator: true,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (_) => PosCustomPriceSheet(
+          name: product.name,
+          basePrice: product.price,
+          unit: product.unit,
+        ),
+      );
+      if (!mounted || result == null) return;
+      extraPrice = result.extraPrice;
+      addonNote = result.addonNote;
+    }
+
+    if (!_cart.addProduct(product, extraPrice: extraPrice, addonNote: addonNote)) {
       _notice(
           'Stok ${product.name} di gudang ini tersisa ${product.stock} ${product.unit}.');
       return;
@@ -116,9 +151,49 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
     _flash('inv-${product.id}');
   }
 
+  Future<void> _editCartAddon(PosLine line) async {
+    final result = await showModalBottomSheet<PosCustomPriceResult>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => PosCustomPriceSheet(
+        name: line.baseName,
+        basePrice: line.basePrice,
+        unit: line.unit,
+        initialAddon: line.customAddon,
+        initialNote: line.addonNote ?? '',
+        isEditing: true,
+      ),
+    );
+    if (!mounted || result == null) return;
+    setState(() {
+      _cart.updateLineAddon(
+        line.key,
+        extraPrice: result.extraPrice,
+        addonNote: result.addonNote,
+      );
+    });
+    _flash(line.key);
+  }
+
+  Future<void> _openCatalogManager() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => PosCatalogManageSheet(
+        warehouseId: _warehouseId,
+        onChanged: widget.onCatalogChanged,
+        onNotice: _notice,
+      ),
+    );
+  }
+
   void _setQuantity(PosLine line, int qty) {
     if (!_cart.setQuantity(line.key, qty)) {
-      _notice('Stok ${line.name} tersisa ${line.maxStock} ${line.unit}.');
+      _notice('Stok ${line.baseName} tersisa ${line.maxStock} ${line.unit}.');
       return;
     }
     setState(() {});
@@ -132,7 +207,7 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
     for (final product in catalog?.products ?? const <PosProduct>[]) {
       if (product.barcode?.toLowerCase() == key ||
           product.sku.toLowerCase() == key) {
-        _add(product);
+        unawaited(_add(product));
         return true;
       }
     }
@@ -150,15 +225,14 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
 
   List<PosProduct> _visibleProducts(PosCatalog catalog) {
     final query = _searchCtrl.text.trim().toLowerCase();
-    if (query.isEmpty) return catalog.products;
-    return catalog.products
-        .where(
-          (p) =>
-              p.name.toLowerCase().contains(query) ||
-              p.sku.toLowerCase().contains(query) ||
-              (p.barcode ?? '').toLowerCase().contains(query),
-        )
-        .toList();
+    return catalog.products.where((p) {
+      if (_typeFilter == 'service' && !p.isService) return false;
+      if (_typeFilter == 'product' && p.isService) return false;
+      if (query.isEmpty) return true;
+      return p.name.toLowerCase().contains(query) ||
+          p.sku.toLowerCase().contains(query) ||
+          (p.barcode ?? '').toLowerCase().contains(query);
+    }).toList();
   }
 
   Future<void> _openPayment(String method) async {
@@ -232,6 +306,14 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
                       icon: const Icon(Icons.playlist_add_rounded, size: 22),
                     ),
                   ],
+                  if (widget.canManageCatalog) ...[
+                    const SizedBox(width: 8),
+                    IconButton.filledTonal(
+                      tooltip: 'Kelola katalog',
+                      onPressed: _openCatalogManager,
+                      icon: const Icon(Icons.tune_rounded, size: 22),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -248,24 +330,57 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
                         onRetry: () =>
                             ref.invalidate(posCatalogProvider(_warehouseId))),
                     data: (catalog) {
+                      final hasServices =
+                          catalog.products.any((p) => p.isService);
                       final products = _visibleProducts(catalog);
-                      if (products.isEmpty) {
-                        return const ErpEmptyCard(
-                            title: 'Produk tidak ditemukan',
-                            description:
-                                'Tambahkan produk di modul Inventaris.');
-                      }
-                      return GridView.builder(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                        gridDelegate:
-                            const SliverGridDelegateWithMaxCrossAxisExtent(
-                                maxCrossAxisExtent: 180,
-                                mainAxisSpacing: 10,
-                                crossAxisSpacing: 10,
-                                childAspectRatio: 0.98),
-                        itemCount: products.length,
-                        itemBuilder: (context, index) =>
-                            _buildProductTile(context, products[index]),
+                      return Column(
+                        children: [
+                          if (hasServices)
+                            SizedBox(
+                              height: 44,
+                              child: ListView(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 16),
+                                scrollDirection: Axis.horizontal,
+                                children: [
+                                  for (final opt in const [
+                                    ('all', 'Semua'),
+                                    ('service', 'Jasa'),
+                                    ('product', 'Produk'),
+                                  ]) ...[
+                                    ChoiceChip(
+                                      selected: _typeFilter == opt.$1,
+                                      label: Text(opt.$2),
+                                      onSelected: (_) => setState(
+                                          () => _typeFilter = opt.$1),
+                                    ),
+                                    const SizedBox(width: 8),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          Expanded(
+                            child: products.isEmpty
+                                ? const ErpEmptyCard(
+                                    title: 'Produk tidak ditemukan',
+                                    description:
+                                        'Tambahkan produk atau jasa lewat Kelola katalog / Inventaris.')
+                                : GridView.builder(
+                                    padding: const EdgeInsets.fromLTRB(
+                                        16, 4, 16, 16),
+                                    gridDelegate:
+                                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                                            maxCrossAxisExtent: 180,
+                                            mainAxisSpacing: 10,
+                                            crossAxisSpacing: 10,
+                                            childAspectRatio: 0.98),
+                                    itemCount: products.length,
+                                    itemBuilder: (context, index) =>
+                                        _buildProductTile(
+                                            context, products[index]),
+                                  ),
+                          ),
+                        ],
                       );
                     },
                   );
@@ -288,6 +403,7 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
             onQuantity: _setQuantity,
             onPay: _openPayment,
             onAddManualItem: widget.canCreate ? _manualItem : null,
+            onEditAddon: widget.canCreate ? _editCartAddon : null,
           ),
       ],
     );
@@ -336,24 +452,22 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
 
   Widget _buildProductTile(BuildContext context, PosProduct product) {
     final t = EucalyptusTokens.of(context);
-    final soldOut = product.stock <= 0;
-    final inCart = _cart.lines
-            .where((l) => l.inventoryItemId == product.id)
-            .firstOrNull
-            ?.qty ??
-        0;
-    final flash = _flashKey == 'inv-${product.id}';
+    final isService = product.isService;
+    final soldOut = !isService && product.stock <= 0;
+    final inCart = _cart.qtyInCartForProduct(product.id);
+    final flash =
+        _flashKey == 'inv-${product.id}' || _flashKey.startsWith('inv-${product.id}-');
     return Semantics(
       button: true,
       enabled: !soldOut,
       label:
-          '${product.name}, ${formatRupiah(product.price)} per ${product.unit}${soldOut ? ', stok habis' : ', stok ${product.stock}'}',
+          '${product.name}, ${formatRupiah(product.price)} per ${product.unit}${isService ? ', jasa' : (soldOut ? ', stok habis' : ', stok ${product.stock}')}',
       child: Material(
         color: soldOut ? t.surface : (flash ? t.accentSoft : t.surface),
         borderRadius: BorderRadius.circular(t.radiusLg),
         child: InkWell(
           borderRadius: BorderRadius.circular(t.radiusLg),
-          onTap: soldOut ? null : () => setState(() => _add(product)),
+          onTap: soldOut ? null : () => _add(product),
           child: Container(
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
@@ -410,16 +524,52 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
                 Positioned(
                   right: 0,
                   bottom: 0,
-                  child: Text(
-                    soldOut ? 'Habis' : 'Stok ${product.stock}',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: soldOut
-                            ? t.textMuted
-                            : (product.stock <= 10
-                                ? t.warning
-                                : t.textSecondary),
-                        fontWeight: FontWeight.w600),
-                  ),
+                  child: isService
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (product.allowCustomPrice)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 4),
+                                child: Text(
+                                  '+ Custom',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .labelSmall
+                                      ?.copyWith(
+                                          color: t.warning,
+                                          fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: t.accentSoft,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                'Jasa',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .labelSmall
+                                    ?.copyWith(
+                                        color: t.accent,
+                                        fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                          ],
+                        )
+                      : Text(
+                          soldOut ? 'Habis' : 'Stok ${product.stock}',
+                          style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: soldOut
+                                  ? t.textMuted
+                                  : (product.stock <= 10
+                                      ? t.warning
+                                      : t.textSecondary),
+                              fontWeight: FontWeight.w600),
+                        ),
                 ),
               ],
             ),

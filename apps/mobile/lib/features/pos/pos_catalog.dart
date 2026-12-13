@@ -2,7 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers/app_providers.dart';
 
-/// One product the cashier can sell, with its stock in the chosen warehouse.
+/// One product or service the cashier can sell, with its stock in the chosen warehouse.
 class PosProduct {
   const PosProduct({
     required this.id,
@@ -12,6 +12,10 @@ class PosProduct {
     required this.price,
     required this.stock,
     this.barcode,
+    this.itemType = 'product',
+    this.allowCustomPrice = false,
+    this.costPrice = 0,
+    this.minStock = 0,
   });
 
   final String id;
@@ -21,6 +25,12 @@ class PosProduct {
   final String unit;
   final int price;
   final int stock;
+  final String itemType;
+  final bool allowCustomPrice;
+  final int costPrice;
+  final int minStock;
+
+  bool get isService => itemType == 'service';
 
   factory PosProduct.fromJson(Map<String, dynamic> json, String? warehouseId) {
     final stocks = json['stocks_by_warehouse'];
@@ -28,6 +38,7 @@ class PosProduct {
     if (warehouseId != null && stocks is Map) {
       stock = _wholeNumber(stocks[warehouseId]);
     }
+    final rawType = (json['item_type'] ?? 'product').toString();
     return PosProduct(
       id: json['id'].toString(),
       sku: (json['sku'] ?? '').toString(),
@@ -36,6 +47,10 @@ class PosProduct {
       unit: (json['unit'] ?? 'pcs').toString(),
       price: _wholeNumber(json['sell_price']),
       stock: stock,
+      itemType: rawType == 'service' ? 'service' : 'product',
+      allowCustomPrice: json['allow_custom_price'] == true,
+      costPrice: _wholeNumber(json['cost_price']),
+      minStock: _wholeNumber(json['min_stock']),
     );
   }
 }

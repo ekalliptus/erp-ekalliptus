@@ -12,6 +12,7 @@ import {
 } from 'lucide-vue-next';
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
 import SlideOver from '../components/SlideOver.vue';
+import PosCatalogManageModal from '../components/PosCatalogManageModal.vue';
 import PosRegister from '../components/PosRegister.vue';
 import { EmptyState } from '../components/StateViews.ts';
 import { StatusBadge } from '../components/statusBadge.ts';
@@ -51,6 +52,8 @@ const queryClient = useQueryClient();
 const canView = computed(() => hasPermission(me.value.permissions, 'finance', 'view'));
 const canCreate = computed(() => hasPermission(me.value.permissions, 'finance', 'create'));
 const canApprove = computed(() => hasPermission(me.value.permissions, 'finance', 'approve'));
+const isOwner = computed(() => me.value.role === 'owner');
+const catalogModalOpen = ref(false);
 
 const posRegister = ref<InstanceType<typeof PosRegister> | null>(null);
 const scannerTitleId = useId();
@@ -504,6 +507,7 @@ const catalogErrorMessage = computed(() =>
         :accounts="accounts"
         :warehouse-id="activeWarehouseId"
         :can-create="canCreate"
+        :can-manage-catalog="isOwner"
         :loading="catalogQuery.isLoading.value && products.length === 0"
         :load-error="catalogQuery.isError.value ? catalogErrorMessage : null"
         @retry="() => void catalogQuery.refetch()"
@@ -511,6 +515,7 @@ const catalogErrorMessage = computed(() =>
         @paid="onPosPaid"
         @scan="scannerOpen = true"
         @manual="manualDrawerOpen = true"
+        @manage-catalog="catalogModalOpen = true"
       />
     </div>
 
@@ -736,6 +741,16 @@ const catalogErrorMessage = computed(() =>
         </div>
       </section>
     </div>
+
+    <PosCatalogManageModal
+      v-if="isOwner"
+      :open="catalogModalOpen"
+      :products="products"
+      :warehouses="warehouses"
+      :active-warehouse-id="activeWarehouseId"
+      @close="catalogModalOpen = false"
+      @notice="(kind, text) => (feedback = { kind, text })"
+    />
 
     <SlideOver
       :open="manualDrawerOpen"

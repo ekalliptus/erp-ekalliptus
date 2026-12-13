@@ -211,10 +211,15 @@ CREATE TABLE "inventory_items" (
 	"min_stock" integer DEFAULT 0 NOT NULL,
 	"image_object_key" text,
 	"is_active" boolean DEFAULT true NOT NULL,
+	"item_type" text DEFAULT 'product' NOT NULL,
+	"allow_custom_price" boolean DEFAULT false NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "inventory_items_sku_unique" UNIQUE("sku"),
-	CONSTRAINT "inventory_items_barcode_unique" UNIQUE("barcode")
+	CONSTRAINT "inventory_items_barcode_unique" UNIQUE("barcode"),
+	CONSTRAINT "inventory_items_item_type_check" CHECK (item_type IN ('product', 'service'))
 );
+--> statement-breakpoint
+CREATE INDEX "inventory_items_active_type_name_idx" ON "inventory_items" ("is_active", "item_type", "name");
 --> statement-breakpoint
 CREATE TABLE "inventory_stocks" (
 	"item_id" uuid NOT NULL,

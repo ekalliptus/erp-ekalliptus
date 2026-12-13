@@ -19,6 +19,7 @@ class PosCartPanel extends StatelessWidget {
     required this.onQuantity,
     required this.onPay,
     this.onAddManualItem,
+    this.onEditAddon,
   });
 
   final List<PosLine> lines;
@@ -30,6 +31,7 @@ class PosCartPanel extends StatelessWidget {
 
   /// Adds an item typed in by the cashier; absent when the user may not create sales.
   final VoidCallback? onAddManualItem;
+  final void Function(PosLine line)? onEditAddon;
 
   @override
   Widget build(BuildContext context) {
@@ -134,6 +136,26 @@ class PosCartPanel extends StatelessWidget {
                             ?.copyWith(fontWeight: FontWeight.w600)),
                     Text('${formatRupiah(line.price)} / ${line.unit}',
                         style: Theme.of(context).textTheme.bodySmall),
+                    if (line.customAddon > 0)
+                      Text(
+                        'Patokan ${formatRupiah(line.basePrice)} + ${formatRupiah(line.customAddon)}',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: t.textSecondary),
+                      ),
+                    if (line.allowCustomPrice && onEditAddon != null)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: () => onEditAddon!(line),
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            minimumSize: const Size(44, 36),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          icon: const Icon(Icons.edit_outlined, size: 15),
+                          label: const Text('Ubah tambahan'),
+                        ),
+                      ),
                   ],
                 ),
               ),

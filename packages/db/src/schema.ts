@@ -162,19 +162,28 @@ export const warehouses = pgTable('warehouses', {
   is_default: boolean('is_default').notNull().default(false),
 });
 
-export const inventory_items = pgTable('inventory_items', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  sku: text('sku').notNull().unique(),
-  barcode: text('barcode').unique(),
-  name: text('name').notNull(),
-  unit: text('unit').notNull().default('pcs'),
-  cost_price: bigint('cost_price', { mode: 'bigint' }).notNull().default(sql`0`),
-  sell_price: bigint('sell_price', { mode: 'bigint' }).notNull().default(sql`0`),
-  min_stock: integer('min_stock').notNull().default(0),
-  image_object_key: text('image_object_key'),
-  is_active: boolean('is_active').notNull().default(true),
-  created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const inventory_items = pgTable(
+  'inventory_items',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    sku: text('sku').notNull().unique(),
+    barcode: text('barcode').unique(),
+    name: text('name').notNull(),
+    unit: text('unit').notNull().default('pcs'),
+    cost_price: bigint('cost_price', { mode: 'bigint' }).notNull().default(sql`0`),
+    sell_price: bigint('sell_price', { mode: 'bigint' }).notNull().default(sql`0`),
+    min_stock: integer('min_stock').notNull().default(0),
+    image_object_key: text('image_object_key'),
+    is_active: boolean('is_active').notNull().default(true),
+    item_type: text('item_type').notNull().default('product'),
+    allow_custom_price: boolean('allow_custom_price').notNull().default(false),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check('inventory_items_item_type_check', sql`item_type IN ('product', 'service')`),
+    index('inventory_items_active_type_name_idx').on(table.is_active, table.item_type, table.name),
+  ],
+);
 
 export const inventory_stocks = pgTable(
   'inventory_stocks',

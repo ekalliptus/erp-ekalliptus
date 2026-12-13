@@ -438,6 +438,37 @@ export const voidPosSaleSchema = z.object({
   reason: z.string().trim().max(300).optional().nullable(),
 });
 
+export const posItemTypeSchema = z.enum(['product', 'service']);
+
+export const posCatalogItemCreateSchema = z.object({
+  name: z.string().trim().min(2).max(140),
+  item_type: posItemTypeSchema.optional().default('product'),
+  sell_price: bigintPositiveSchema,
+  cost_price: bigintNonNegativeSchema.optional().default(0),
+  unit: z.string().trim().min(1).max(32).optional(),
+  allow_custom_price: z.boolean().optional(),
+  sku: z.string().trim().max(64).optional().nullable(),
+  barcode: z.string().trim().max(64).optional().nullable(),
+  min_stock: z.number().int().min(0).optional().default(0),
+  initial_stock: z.number().int().min(0).optional().default(0),
+  warehouse_id: z.string().uuid().optional().nullable(),
+});
+
+export const posCatalogItemUpdateSchema = z.object({
+  name: z.string().trim().min(2).max(140).optional(),
+  item_type: posItemTypeSchema.optional(),
+  sell_price: bigintPositiveSchema.optional(),
+  cost_price: bigintNonNegativeSchema.optional(),
+  unit: z.string().trim().min(1).max(32).optional(),
+  allow_custom_price: z.boolean().optional(),
+  sku: z.string().trim().min(2).max(64).optional(),
+  barcode: z.string().trim().max(64).optional().nullable(),
+  min_stock: z.number().int().min(0).optional(),
+  is_active: z.boolean().optional(),
+  stock_qty: z.number().int().min(0).optional(),
+  warehouse_id: z.string().uuid().optional().nullable(),
+});
+
 export const PORTFOLIO_CATEGORIES = [
   'website',
   'mobile_app',

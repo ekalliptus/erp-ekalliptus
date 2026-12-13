@@ -2,6 +2,8 @@
 import { X } from 'lucide-vue-next';
 import { computed, nextTick, onUnmounted, ref, useId, watch } from 'vue';
 
+defineOptions({ inheritAttrs: false });
+
 const props = withDefaults(
   defineProps<{
     open: boolean;
@@ -151,6 +153,7 @@ onUnmounted(() => {
       />
       <div
         ref="panelRef"
+        v-bind="$attrs"
         role="dialog"
         aria-modal="true"
         :aria-labelledby="titleId"

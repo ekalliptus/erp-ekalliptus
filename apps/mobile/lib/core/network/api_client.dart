@@ -633,6 +633,18 @@ class ApiClient {
     return _request<Map<String, dynamic>>('GET', '/api/finance/pos/catalog');
   }
 
+  Future<Map<String, dynamic>> createPosCatalogItem(Map<String, dynamic> body) async {
+    return _request<Map<String, dynamic>>('POST', '/api/finance/pos/catalog/items', data: body);
+  }
+
+  Future<Map<String, dynamic>> updatePosCatalogItem(String id, Map<String, dynamic> body) async {
+    return _request<Map<String, dynamic>>('PATCH', '/api/finance/pos/catalog/items/$id', data: body);
+  }
+
+  Future<Map<String, dynamic>> deletePosCatalogItem(String id) async {
+    return _request<Map<String, dynamic>>('DELETE', '/api/finance/pos/catalog/items/$id');
+  }
+
   Future<Map<String, dynamic>> fetchPosSales({
     String? status,
     String? paymentMethod,

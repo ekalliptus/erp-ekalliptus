@@ -20,6 +20,7 @@ mod face;
 pub mod finance_accounts;
 pub mod finance_obligations;
 pub mod finance_pos;
+pub mod finance_pos_catalog;
 pub mod finance_transactions;
 pub mod health;
 pub mod inventory_catalog;

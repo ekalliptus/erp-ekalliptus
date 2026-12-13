@@ -1,5 +1,20 @@
 import 'pos_catalog.dart';
 
+/// Computes unit price when an optional custom add-on is added on top of a fixed base price.
+int computeCatalogUnitPrice(int basePrice, int customAddon) {
+  final cleanBase = basePrice < 0 ? 0 : basePrice;
+  final cleanAddon = customAddon < 0 ? 0 : customAddon;
+  return cleanBase + cleanAddon;
+}
+
+/// Formats a catalog line display name with an optional custom add-on note for the receipt.
+String formatCatalogLineName(String baseName, String? addonNote) {
+  final cleanBase = baseName.trim();
+  final cleanNote = (addonNote ?? '').trim();
+  if (cleanNote.isEmpty) return cleanBase;
+  return '$cleanBase (+ $cleanNote)';
+}
+
 /// One line of the cashier's cart.
 class PosLine {
   PosLine({
@@ -11,20 +26,33 @@ class PosLine {
     required this.price,
     required this.qty,
     required this.maxStock,
-  });
+    this.isService = false,
+    this.allowCustomPrice = false,
+    String? baseName,
+    int? basePrice,
+    this.customAddon = 0,
+    this.addonNote,
+  })  : baseName = baseName ?? name,
+        basePrice = basePrice ?? price;
 
   final String key;
 
-  /// The inventory product, or null for an item typed in by the cashier.
+  /// The inventory product or service, or null for an item typed in by the cashier.
   final String? inventoryItemId;
   final String? sku;
-  final String name;
+  String name;
   final String unit;
-  final int price;
+  int price;
   int qty;
 
-  /// Stock available in the chosen warehouse; null for a typed item.
+  /// Stock available in the chosen warehouse; null for a typed item or a service.
   final int? maxStock;
+  final bool isService;
+  final bool allowCustomPrice;
+  final String baseName;
+  final int basePrice;
+  int customAddon;
+  String? addonNote;
 
   int get total => price * qty;
 }
@@ -113,6 +141,7 @@ int moneyFromDigits(String digits) => digits.isEmpty ? 0 : int.parse(digits);
 /// The cart of the cashier: what is being sold right now.
 class PosCart {
   final List<PosLine> _lines = [];
+  int _lineSeq = 0;
 
   List<PosLine> get lines => List.unmodifiable(_lines);
 
@@ -120,29 +149,68 @@ class PosCart {
 
   void clear() => _lines.clear();
 
-  /// Adds one of a product. Returns false when that would exceed the stock or the price is unset.
-  bool addProduct(PosProduct product) {
+  int qtyInCartForProduct(String productId) => _lines
+      .where((l) => l.inventoryItemId == productId)
+      .fold(0, (sum, l) => sum + l.qty);
+
+  /// Adds one of a product or service. Returns false when stock is exceeded or price is unset.
+  bool addProduct(PosProduct product, {int extraPrice = 0, String? addonNote}) {
     if (product.price <= 0) return false;
-    final existing =
-        _lines.where((l) => l.inventoryItemId == product.id).firstOrNull;
+    final cleanAddon = extraPrice < 0 ? 0 : extraPrice;
+    final cleanNote = (addonNote ?? '').trim();
+    final unitPrice = computeCatalogUnitPrice(product.price, cleanAddon);
+    final itemName = formatCatalogLineName(product.name, cleanNote);
+
+    if (!product.isService) {
+      if (qtyInCartForProduct(product.id) + 1 > product.stock) return false;
+    }
+
+    final existing = _lines
+        .where((l) =>
+            l.inventoryItemId == product.id &&
+            l.price == unitPrice &&
+            l.name == itemName)
+        .firstOrNull;
     if (existing != null) {
-      if (existing.qty + 1 > product.stock) return false;
       existing.qty += 1;
       return true;
     }
-    if (product.stock <= 0) return false;
+
+    final baseKey = 'inv-${product.id}';
+    final key =
+        _lines.any((l) => l.key == baseKey) ? '$baseKey-${++_lineSeq}' : baseKey;
     _lines.add(
       PosLine(
-        key: 'inv-${product.id}',
+        key: key,
         inventoryItemId: product.id,
         sku: product.sku,
-        name: product.name,
+        name: itemName,
         unit: product.unit,
-        price: product.price,
+        price: unitPrice,
         qty: 1,
-        maxStock: product.stock,
+        maxStock: product.isService ? null : product.stock,
+        isService: product.isService,
+        allowCustomPrice: product.allowCustomPrice,
+        baseName: product.name,
+        basePrice: product.price,
+        customAddon: cleanAddon,
+        addonNote: cleanNote.isEmpty ? null : cleanNote,
       ),
     );
+    return true;
+  }
+
+  /// Updates the custom add-on charge and optional note on an existing cart line.
+  bool updateLineAddon(String key, {required int extraPrice, String? addonNote}) {
+    final index = _lines.indexWhere((l) => l.key == key);
+    if (index < 0) return false;
+    final line = _lines[index];
+    final cleanAddon = extraPrice < 0 ? 0 : extraPrice;
+    final cleanNote = (addonNote ?? '').trim();
+    line.customAddon = cleanAddon;
+    line.addonNote = cleanNote.isEmpty ? null : cleanNote;
+    line.price = computeCatalogUnitPrice(line.basePrice, cleanAddon);
+    line.name = formatCatalogLineName(line.baseName, line.addonNote);
     return true;
   }
 
@@ -171,7 +239,15 @@ class PosCart {
     final index = _lines.indexWhere((l) => l.key == key);
     if (index < 0) return false;
     final line = _lines[index];
-    if (line.maxStock != null && qty > line.maxStock!) return false;
+    if (qty > line.qty && line.maxStock != null) {
+      final otherQty = line.inventoryItemId == null
+          ? 0
+          : _lines
+              .where((l) =>
+                  l.inventoryItemId == line.inventoryItemId && l.key != key)
+              .fold(0, (sum, l) => sum + l.qty);
+      if (otherQty + qty > line.maxStock!) return false;
+    }
     if (qty <= 0) {
       _lines.removeAt(index);
     } else {

@@ -251,11 +251,16 @@ class _FinanceScreenState extends ConsumerState<FinanceScreen> {
                     child: PosRegisterScreen(
                       key: ValueKey('pos-$warehouseId'),
                       canCreate: canCreate,
+                      canManageCatalog: widget.profile.roleCode == 'owner',
                       warehouseId: warehouseId,
                       onNotice: (message) => ScaffoldMessenger.of(context)
                         ..hideCurrentSnackBar()
                         ..showSnackBar(SnackBar(content: Text(message))),
                       onSale: _onPosSale,
+                      onCatalogChanged: () {
+                        _markDataMutated();
+                        ref.invalidate(posCatalogProvider(warehouseId));
+                      },
                       onScanBarcode: _scanProductBarcode,
                     ),
                   ),
