@@ -28,6 +28,31 @@ const POS_PAYMENT_METHODS: [&str; 4] = ["cash", "qris", "transfer", "ewallet"];
 const POS_DISCOUNT_TYPES: [&str; 3] = ["none", "amount", "percent"];
 const SIGNED_URL_TTL_SECONDS: i64 = 3600;
 
+/// Payment method, how it is named to the cashier, the account kinds that can hold it (best
+/// first), and how those kinds are named together.
+///
+/// The same rule as `accountFor` in `packages/contracts/src/pos.ts` and `accountIdFor` in the
+/// Flutter app's `pos_catalog.dart`; keep the three alike.
+const ACCOUNT_KINDS_FOR_METHOD: [(&str, &str, &[&str], &str); 4] = [
+    ("cash", "tunai", &["cash"], "kas"),
+    ("qris", "QRIS", &["qris", "bank"], "QRIS atau bank"),
+    ("transfer", "transfer", &["bank"], "bank"),
+    ("ewallet", "e-wallet", &["ewallet", "bank"], "e-wallet atau bank"),
+];
+
+fn account_kinds_for(method: &str) -> Option<(&'static str, &'static [&'static str], &'static str)> {
+    ACCOUNT_KINDS_FOR_METHOD
+        .iter()
+        .find(|(candidate, ..)| *candidate == method)
+        .map(|(_, named, kinds, kinds_named)| (*named, *kinds, *kinds_named))
+}
+
+#[derive(db::FromRow)]
+struct AccountKind {
+    #[db(rename = "type")]
+    account_type: String,
+}
+
 #[laravel::query]
 pub struct PosSalesQuery {
     pub status: Option<String>,
@@ -258,6 +283,24 @@ pub async fn sales_store(
             return Err(rejected(
                 StatusCode::BAD_REQUEST,
                 format!("Akun kas {} sedang nonaktif.", acc.name),
+            ));
+        }
+
+        // Money must land in an account of a kind that can hold it: a QRIS sale in the till
+        // would make the cash drawer wrong.
+        let Some(kind) = db::query!(tx, "SELECT type FROM finance_accounts WHERE id = {acc.id}")
+            .select_one_as::<AccountKind>()
+            .await?
+        else {
+            return Err(rejected(StatusCode::NOT_FOUND, "Akun kas pembayaran tidak ditemukan."));
+        };
+        let Some((named, kinds, kinds_named)) = account_kinds_for(&input.payment_method) else {
+            return Err(rejected(StatusCode::BAD_REQUEST, "Metode bayar POS tidak dikenal."));
+        };
+        if !kinds.contains(&kind.account_type.as_str()) {
+            return Err(rejected(
+                StatusCode::BAD_REQUEST,
+                format!("Metode bayar {named} hanya dapat dicatat ke akun {kinds_named}."),
             ));
         }
 

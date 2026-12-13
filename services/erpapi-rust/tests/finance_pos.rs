@@ -26,6 +26,10 @@ const ITEM_ACTIVE: &str = "00000000-0000-4000-8000-00000000ea41";
 const ITEM_INACTIVE: &str = "00000000-0000-4000-8000-00000000ea42";
 const MISSING_ID: &str = "00000000-0000-4000-8000-00000000eaff";
 
+const ACC_BANK: &str = "00000000-0000-4000-8000-00000000ea33";
+const ACC_QRIS: &str = "00000000-0000-4000-8000-00000000ea34";
+const ACC_EWALLET: &str = "00000000-0000-4000-8000-00000000ea35";
+
 async fn seed_pos() -> laravel::Result<(String, String)> {
     db::query!(
         "INSERT INTO roles (id, code, name) VALUES
@@ -105,6 +109,19 @@ async fn seed_pos() -> laravel::Result<(String, String)> {
     ))
 }
 
+/// Accounts of the kinds that take cashless payments; each starts at 100000.
+async fn seed_cashless_accounts() -> laravel::Result<()> {
+    db::query!(
+        "INSERT INTO finance_accounts (id, name, type, balance, is_active) VALUES
+         ({ACC_BANK}::uuid, 'BCA Toko', 'bank', 100000, true),
+         ({ACC_QRIS}::uuid, 'QRIS Merchant', 'qris', 100000, true),
+         ({ACC_EWALLET}::uuid, 'GoPay Toko', 'ewallet', 100000, true)"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
 #[laravel::test(app = support::with_sessions)]
 async fn pos_catalog_returns_default_warehouse_active_accounts_and_product_stocks(
     app: Application,
@@ -141,6 +158,7 @@ async fn create_pos_sale_deducts_stock_calculates_discount_tax_and_alerts_low_st
 ) -> laravel::Result<()> {
     app.travel_to("2026-12-03T18:00:00Z".parse::<Timestamp>()?); // 2026-12-04 WIB
     let (token, nop_token) = seed_pos().await?;
+    seed_cashless_accounts().await?;
 
     app.post(SALES)
         .json(json!({ "account_id": ACC_ACTIVE, "payment_method": "cash", "items": [] }))
@@ -211,12 +229,12 @@ async fn create_pos_sale_deducts_stock_calculates_discount_tax_and_alerts_low_st
     app.assert_database_count("pos_sales", 0).await;
     app.assert_database_count("finance_transactions", 0).await;
 
-    // Valid sale: 3+1=4 ITEM_ACTIVE @ 50_000 (200_000) + manual 100_000 = 300_000 subtotal; 10% disc (30_000) -> 270_000; 10% tax (27_000) -> 297_000 total; paid 300_000 -> change 3_000. Stock drops 8 -> 4 (<= min_stock 5).
+    // Valid sale into the bank, which can hold QRIS: 3+1=4 ITEM_ACTIVE @ 50_000 (200_000) + manual 100_000 = 300_000 subtotal; 10% disc (30_000) -> 270_000; 10% tax (27_000) -> 297_000 total; paid 300_000 -> change 3_000. Stock drops 8 -> 4 (<= min_stock 5).
     let created = app
         .post(SALES)
         .token(&token)
         .json(json!({
-            "account_id": ACC_ACTIVE,
+            "account_id": ACC_BANK,
             "customer_name": "  Pak Adi ",
             "payment_method": "qris",
             "discount_type": "percent",
@@ -251,7 +269,7 @@ async fn create_pos_sale_deducts_stock_calculates_discount_tax_and_alerts_low_st
 
     let sale_id = out["sale"]["id"].as_str().unwrap().to_owned();
     let tx_id = out["sale"]["finance_transaction_id"].as_str().unwrap().to_owned();
-    app.assert_database_has("finance_accounts", json!({ "id": ACC_ACTIVE, "balance": 397000 }))
+    app.assert_database_has("finance_accounts", json!({ "id": ACC_BANK, "balance": 397000 }))
         .await;
     app.assert_database_has(
         "finance_transactions",
@@ -293,6 +311,58 @@ async fn create_pos_sale_deducts_stock_calculates_discount_tax_and_alerts_low_st
         json!({ "recipient_auth_user_id": "pos-inv-peer", "event_type": "low_stock_alert" }),
     )
     .await;
+    Ok(())
+}
+
+#[laravel::test(app = support::with_sessions)]
+async fn pos_sale_refuses_an_account_that_cannot_hold_its_payment_method(app: Application) -> laravel::Result<()> {
+    let (token, _nop_token) = seed_pos().await?;
+    seed_cashless_accounts().await?;
+
+    // A client that books a sale into an account of the wrong kind is told which kinds fit.
+    for (account, method, named, kinds) in [
+        (ACC_ACTIVE, "qris", "QRIS", "QRIS atau bank"),
+        (ACC_ACTIVE, "transfer", "transfer", "bank"),
+        (ACC_ACTIVE, "ewallet", "e-wallet", "e-wallet atau bank"),
+        (ACC_BANK, "cash", "tunai", "kas"),
+        (ACC_QRIS, "cash", "tunai", "kas"),
+        (ACC_QRIS, "transfer", "transfer", "bank"),
+        (ACC_EWALLET, "transfer", "transfer", "bank"),
+    ] {
+        app.post(SALES)
+            .token(&token)
+            .json(json!({ "account_id": account, "payment_method": method, "items": [{ "item_name": "Jasa", "qty": 1, "unit_price": 1000 }] }))
+            .await
+            .assert_bad_request()
+            .assert_exact_json(json!({ "error": format!("Metode bayar {named} hanya dapat dicatat ke akun {kinds}.") }));
+    }
+
+    app.assert_database_count("pos_sales", 0).await;
+    app.assert_database_count("finance_transactions", 0).await;
+    app.assert_database_has("finance_accounts", json!({ "id": ACC_BANK, "balance": 100000 }))
+        .await;
+
+    // Each method books into an account of a kind that can hold it.
+    for (account, method) in [
+        (ACC_ACTIVE, "cash"),
+        (ACC_QRIS, "qris"),
+        (ACC_BANK, "qris"),
+        (ACC_BANK, "transfer"),
+        (ACC_EWALLET, "ewallet"),
+        (ACC_BANK, "ewallet"),
+    ] {
+        app.post(SALES)
+            .token(&token)
+            .json(json!({ "account_id": account, "payment_method": method, "items": [{ "item_name": "Jasa", "qty": 1, "unit_price": 1000 }] }))
+            .await
+            .assert_created();
+    }
+
+    app.assert_database_count("pos_sales", 6).await;
+    app.assert_database_has("finance_accounts", json!({ "id": ACC_ACTIVE, "balance": 101000 }))
+        .await;
+    app.assert_database_has("finance_accounts", json!({ "id": ACC_BANK, "balance": 103000 }))
+        .await;
     Ok(())
 }
 
@@ -463,12 +533,13 @@ async fn void_pos_sale_refunds_account_voids_tx_and_restores_stock(app: Applicat
 #[laravel::test(app = support::with_storage_sessions)]
 async fn pos_receipt_pdf_uploads_updates_sale_and_returns_signed_url(app: Application) -> laravel::Result<()> {
     let (token, nop_token) = seed_pos().await?;
+    seed_cashless_accounts().await?;
 
     let created = app
         .post(SALES)
         .token(&token)
         .json(json!({
-            "account_id": ACC_ACTIVE,
+            "account_id": ACC_BANK,
             "customer_name": "Pelanggan Struk",
             "payment_method": "transfer",
             "items": [{ "item_name": "Banner 2x1", "unit": "pcs", "qty": 1, "unit_price": 75000 }]
