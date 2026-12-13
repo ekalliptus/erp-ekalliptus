@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import {
+  accountFor,
   changeFor,
   createKeypadState,
   moneyFromKeypad,
@@ -55,6 +56,8 @@ it('refuses a sale that cannot be charged', () => {
   assert.equal(validateSale([], 0, 'cash', null), 'Keranjang masih kosong.');
   assert.equal(validateSale([item()], 0, 'cash', 0), 'Total transaksi harus lebih dari Rp 0.');
   assert.equal(validateSale([item()], 50000, 'cash', 49999), 'Uang diterima kurang dari total tagihan.');
+  // An empty field is not a payment: the cashier must choose the amount or tap "Uang pas".
+  assert.equal(validateSale([item()], 50000, 'cash', null), 'Uang diterima kurang dari total tagihan.');
   assert.equal(validateSale([item()], 50000, 'cash', 50000), null);
   assert.equal(validateSale([item()], 50000, 'qris', null), null);
   assert.equal(
@@ -102,4 +105,28 @@ it('suggests the fewest standard notes and coins for a cash top-up', () => {
   assert.deepEqual(suggestDenominations(13700), [10000, 2000, 1000, 500, 200]);
   assert.deepEqual(suggestDenominations(0), []);
   assert.deepEqual(suggestDenominations(50), [50]);
+});
+
+it('books each payment method into an account of a matching type, never a mismatched one', () => {
+  const cash = { id: 'cash-1', name: 'Kas Tunai', type: 'cash' };
+  const qris = { id: 'qris-1', name: 'QRIS Toko', type: 'qris' };
+  const bank = { id: 'bank-1', name: 'BCA Toko', type: 'bank' };
+  const wallet = { id: 'wallet-1', name: 'OVO', type: 'ewallet' };
+
+  // Cash goes to the cash account even when another account comes first in the list.
+  assert.equal(accountFor('cash', [qris, cash]), 'cash-1');
+  // Card and wallet methods settle into the bank account.
+  assert.equal(accountFor('qris', [cash, bank]), 'bank-1');
+  assert.equal(accountFor('transfer', [cash, bank]), 'bank-1');
+  assert.equal(accountFor('ewallet', [cash, bank, wallet]), 'wallet-1');
+  // A dedicated QRIS or wallet account is preferred over the bank when it exists.
+  assert.equal(accountFor('qris', [cash, bank, qris]), 'qris-1');
+
+  // Nothing suitable: no account, rather than money landing in the wrong book.
+  assert.equal(accountFor('cash', [bank, qris, wallet]), null);
+  assert.equal(accountFor('qris', [cash, wallet]), null);
+  assert.equal(accountFor('transfer', [cash, qris, wallet]), null);
+  assert.equal(accountFor('ewallet', [cash, qris]), null);
+  assert.equal(accountFor('qris', []), null);
+  assert.equal(accountFor('cash', [{ id: 'x', name: 'Tanpa tipe', type: undefined }]), null);
 });

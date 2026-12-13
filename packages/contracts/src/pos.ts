@@ -68,8 +68,8 @@ export function changeFor(total: number, paid: number): number {
 }
 
 /**
- * Why the sale cannot be charged yet, or `null` when it can. Cash needs the amount handed over;
- * the other methods are settled for exactly the total.
+ * Why the sale cannot be charged yet, or `null` when it can. Cash needs the amount handed over,
+ * so an empty field is not a payment; the other methods are settled for exactly the total.
  */
 export function validateSale(
   cart: readonly PosCartItem[],
@@ -83,7 +83,7 @@ export function validateSale(
     return `Jumlah ${overStock.item_name} melebihi stok yang tersedia (${overStock.max_stock} ${overStock.unit}).`;
   }
   if (!(total > 0)) return 'Total transaksi harus lebih dari Rp 0.';
-  if (paymentMethod === 'cash' && cashPaid !== null && cashPaid < total) {
+  if (paymentMethod === 'cash' && (cashPaid === null || cashPaid < total)) {
     return 'Uang diterima kurang dari total tagihan.';
   }
   return null;
@@ -145,4 +145,43 @@ export function createKeypadState(digits = ''): KeypadState {
 /** What the keypad shows, in rupiah. */
 export function moneyFromKeypad(digits: string): number {
   return digits === '' ? 0 : Number(digits);
+}
+
+/** A cashier account as the catalog lists it; `type` is one the server accepts: cash, bank, ewallet, qris. */
+export interface PosAccount {
+  id: string;
+  name: string;
+  type?: string | null;
+}
+
+/**
+ * Which account types can receive the money of each payment method, best first.
+ *
+ * The same rule as `accountIdFor` in the Flutter app's `pos_catalog.dart` and
+ * `ACCOUNT_KINDS_FOR_METHOD` in the Rust API; keep the three alike.
+ */
+const ACCOUNTS_FOR_METHOD: Record<PosPaymentMethod, readonly string[]> = {
+  cash: ['cash'],
+  qris: ['qris', 'bank'],
+  transfer: ['bank'],
+  ewallet: ['ewallet', 'bank'],
+};
+
+/**
+ * The account a sale is booked into: one whose type matches the payment method, preferring the
+ * dedicated kind (a QRIS account for a QRIS sale) over the bank.
+ *
+ * Returns `null` when nothing fits. Money must not land in an account of the wrong kind, so the
+ * caller stops the sale instead of guessing.
+ */
+export function accountFor(
+  method: PosPaymentMethod,
+  accounts: readonly PosAccount[],
+): string | null {
+  const wanted = ACCOUNTS_FOR_METHOD[method];
+  for (const type of wanted) {
+    const match = accounts.find((account) => account.type === type);
+    if (match) return match.id;
+  }
+  return null;
 }

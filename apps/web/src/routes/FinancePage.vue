@@ -290,6 +290,8 @@ let afterPrintCleanup: (() => void) | null = null;
 function onPosPaid(sale: PosSaleRow, alerts: Array<{ name: string; qty: number }>) {
   invalidatePos();
   activeReceipt.value = sale;
+  // Whatever was said before (a refused method, a wrong code) no longer applies to this sale.
+  feedback.value = null;
   for (const alert of alerts) {
     feedback.value = { kind: 'error', text: `Stok ${alert.name} tersisa ${alert.qty}.` };
   }
@@ -498,6 +500,7 @@ const catalogErrorMessage = computed(() =>
         </label>
       </div>
       <PosRegister
+        ref="posRegister"
         :products="products"
         :accounts="accounts"
         :warehouse-id="activeWarehouseId"

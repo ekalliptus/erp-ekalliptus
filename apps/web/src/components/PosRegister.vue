@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  accountFor,
   posTotals,
   type PosCartItem,
   type PosPaymentMethod,
@@ -63,16 +64,17 @@ function flash(key: string) {
 }
 
 function addProduct(p: PosCatalogProduct) {
+  const price = Number(p.sell_price);
+  // The price is judged first: a product without one cannot be sold however much is in stock.
+  if (!(price > 0)) {
+    emit('notice', 'error', `Harga jual ${p.name} belum diatur di Inventaris.`);
+    return;
+  }
   const stock = stockOf(p);
   const line = cart.value.find((c) => c.inventory_item_id === p.id);
   const nextQty = (line?.qty ?? 0) + 1;
   if (nextQty > stock) {
     emit('notice', 'error', `Stok ${p.name} di gudang ini tersisa ${stock} ${p.unit}.`);
-    return;
-  }
-  const price = Number(p.sell_price);
-  if (!(price > 0)) {
-    emit('notice', 'error', `Harga jual ${p.name} belum diatur di Inventaris.`);
     return;
   }
   if (line) {
@@ -176,24 +178,38 @@ const paymentMethod = ref<PosPaymentMethod>('cash');
 const lowStockAlerts = ref<Array<{ name: string; qty: number }>>([]);
 
 function openPayment(method: PosPaymentMethod) {
+  const blocked = methodBlocked(method);
+  if (blocked) {
+    emit('notice', 'error', blocked);
+    return;
+  }
   lowStockAlerts.value = [];
   paymentMethod.value = method;
   paying.value = true;
 }
 
-/** The account the money goes to: a cash account for cash, a bank account for the others. */
-const accountId = computed(() => {
-  const list = props.accounts;
-  if (list.length === 0) return '';
-  const want = paymentMethod.value === 'cash' ? 'cash' : 'bank';
-  return (list.find((a) => a.type === want) ?? list[0]!).id;
-});
+/** The account the money of a method goes to; null when none of the right kind is active. */
+const accountIdFor = (method: PosPaymentMethod) => accountFor(method, props.accounts);
+
+const accountId = computed(() => accountIdFor(paymentMethod.value));
+
+/** Why a payment method cannot be used right now, or null when it can. */
+function methodBlocked(method: PosPaymentMethod): string | null {
+  if (cart.value.length === 0) return 'Keranjang masih kosong.';
+  if (!props.canCreate) return 'Anda tidak berwenang mencatat penjualan.';
+  if (accountIdFor(method) === null) {
+    const kind = method === 'cash' ? 'kas' : method === 'transfer' ? 'bank' : method === 'ewallet' ? 'e-wallet' : 'QRIS atau bank';
+    return `Belum ada akun ${kind} yang aktif. Tambahkan di modul Keuangan.`;
+  }
+  return null;
+}
 
 const saleMut = useMutation({
+  // The dialog only opens for a method that has an account, so there is always one here.
   mutationFn: (paidAmount: number) =>
     erpApi.finance.createPosSale({
       warehouse_id: props.warehouseId,
-      account_id: accountId.value,
+      account_id: accountId.value ?? '',
       payment_method: paymentMethod.value,
       paid_amount: paidAmount,
       items: cart.value.map((c) => ({
