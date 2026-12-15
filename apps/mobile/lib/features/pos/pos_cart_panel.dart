@@ -20,6 +20,7 @@ class PosCartPanel extends StatelessWidget {
     required this.onPay,
     this.onAddManualItem,
     this.onEditAddon,
+    this.onEditJob,
   });
 
   final List<PosLine> lines;
@@ -32,6 +33,9 @@ class PosCartPanel extends StatelessWidget {
   /// Adds an item typed in by the cashier; absent when the user may not create sales.
   final VoidCallback? onAddManualItem;
   final void Function(PosLine line)? onEditAddon;
+
+  /// Lets the cashier change the options of a job on the cart.
+  final void Function(PosLine line)? onEditJob;
 
   @override
   Widget build(BuildContext context) {
@@ -139,8 +143,10 @@ class PosCartPanel extends StatelessWidget {
                     if (line.customAddon > 0)
                       Text(
                         'Patokan ${formatRupiah(line.basePrice)} + ${formatRupiah(line.customAddon)}',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                            color: t.textSecondary),
+                        style: Theme.of(context)
+                            .textTheme
+                            .labelSmall
+                            ?.copyWith(color: t.textSecondary),
                       ),
                     if (line.allowCustomPrice && onEditAddon != null)
                       Align(
@@ -156,10 +162,45 @@ class PosCartPanel extends StatelessWidget {
                           label: const Text('Ubah tambahan'),
                         ),
                       ),
+                    if (line.job != null) ...[
+                      if (line.job!.summary.isNotEmpty)
+                        Text(line.job!.summary,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context)
+                                .textTheme
+                                .labelSmall
+                                ?.copyWith(color: t.textSecondary)),
+                      if (line.job!.error != null)
+                        Text(line.job!.error!,
+                            style: Theme.of(context)
+                                .textTheme
+                                .labelSmall
+                                ?.copyWith(color: t.danger)),
+                      if (onEditJob != null)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton.icon(
+                            onPressed: () => onEditJob!(line),
+                            style: TextButton.styleFrom(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 6),
+                              minimumSize: const Size(44, 36),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            icon: const Icon(Icons.tune_rounded, size: 15),
+                            label: const Text('Ubah opsi'),
+                          ),
+                        ),
+                    ],
                   ],
                 ),
               ),
-              _QuantityButtons(line: line, onQuantity: onQuantity),
+              // A job is one piece of work: it has no quantity, only its options can change.
+              if (line.job != null)
+                const SizedBox.shrink()
+              else
+                _QuantityButtons(line: line, onQuantity: onQuantity),
               // As wide as the amount, up to a share of the row, so that a large text size
               // cannot break it across lines.
               ConstrainedBox(

@@ -703,6 +703,41 @@ class ApiClient {
     return _request<Map<String, dynamic>>('POST', '/api/finance/pos/sales', data: body);
   }
 
+  /// Membuka work order servis; dengan `checkout` langsung ditagih.
+  Future<Map<String, dynamic>> createWorkOrder(Map<String, dynamic> body) async {
+    return _request<Map<String, dynamic>>('POST', '/api/finance/pos/work-orders', data: body);
+  }
+
+  /// Menagih work order dengan harga hasil diagnosa.
+  Future<Map<String, dynamic>> invoiceWorkOrder(String id, Map<String, dynamic> body) async {
+    return _request<Map<String, dynamic>>('POST', '/api/finance/pos/work-orders/$id/invoice', data: body);
+  }
+
+  Future<Map<String, dynamic>> setWorkOrderStatus(
+    String id, {
+    required String status,
+    String? cancelReason,
+  }) async {
+    return _request<Map<String, dynamic>>(
+      'POST',
+      '/api/finance/pos/work-orders/$id/status',
+      data: {'status': status, 'cancel_reason': cancelReason},
+    );
+  }
+
+  /// Satu halaman work order; `status` boleh kosong atau 'open' (semua yang belum ditutup).
+  Future<Map<String, dynamic>> fetchWorkOrders({
+    String status = 'open',
+    int limit = 30,
+    int offset = 0,
+  }) {
+    final query = status.isEmpty ? '' : 'status=${Uri.encodeQueryComponent(status)}&';
+    return _request<Map<String, dynamic>>(
+      'GET',
+      '/api/finance/pos/work-orders?$query' 'limit=$limit&offset=$offset',
+    );
+  }
+
   Future<Map<String, dynamic>> fetchPosReceiptPdf(String saleId) async {
     return _request<Map<String, dynamic>>('GET', '/api/finance/pos/sales/$saleId/receipt-pdf');
   }

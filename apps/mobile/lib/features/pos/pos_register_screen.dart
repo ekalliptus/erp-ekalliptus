@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/network/api_client.dart';
+import '../../core/providers/app_providers.dart';
 import '../../core/theme/eucalyptus_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../common/erp_widgets.dart';
@@ -10,8 +12,13 @@ import 'pos_cart.dart';
 import 'pos_catalog.dart';
 import 'pos_catalog_manage_sheet.dart';
 import 'pos_custom_price_sheet.dart';
+import 'pos_intake_sheet.dart';
+import 'pos_jobs.dart';
 import 'pos_payment_sheet.dart';
 import 'pos_cart_panel.dart';
+import 'pos_service_sheet.dart';
+import 'pos_work_orders_sheet.dart';
+import 'service_pricing.dart';
 
 export 'pos_cart.dart';
 export 'pos_catalog.dart';
@@ -66,6 +73,13 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
   String _typeFilter = 'all';
   String _flashKey = '';
   int _flashToken = 0;
+
+  /// The unit taken in before the order is saved; kept so a failed payment does not ask again.
+  PosIntake? _intake;
+  final _requestKeeper = RequestIdKeeper(newRequestId);
+
+  /// The order from the list that is back on the cart, with the keys of the lines it was made of.
+  ({String id, Set<String> keys})? _resuming;
 
   String get _warehouseId => widget.warehouseId;
 
@@ -126,6 +140,10 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
 
     var extraPrice = 0;
     String addonNote = '';
+    if (opensServiceSheet(product)) {
+      await _pickOptions(product);
+      return;
+    }
     if (product.allowCustomPrice) {
       final result = await showModalBottomSheet<PosCustomPriceResult>(
         context: context,
@@ -143,12 +161,162 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
       addonNote = result.addonNote;
     }
 
-    if (!_cart.addProduct(product, extraPrice: extraPrice, addonNote: addonNote)) {
+    if (!_cart.addProduct(product,
+        extraPrice: extraPrice, addonNote: addonNote)) {
       _notice(
           'Stok ${product.name} di gudang ini tersisa ${product.stock} ${product.unit}.');
       return;
     }
     _flash('inv-${product.id}');
+  }
+
+  PosCatalog? get _catalog =>
+      ref.read(posCatalogProvider(_warehouseId)).asData?.value;
+
+  /// Opens the options sheet for a job; `line` is set when the cashier edits one on the cart.
+  Future<void> _pickOptions(PosProduct product, {PosLine? line}) async {
+    final catalog = _catalog;
+    if (catalog == null) return;
+    final result = await showModalBottomSheet<PosServiceResult>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => PosServiceSheet(
+        product: product,
+        parts: catalog.products,
+        initial: line?.job,
+        basis: catalog.percentBasis,
+        isEditing: line != null,
+      ),
+    );
+    if (!mounted || result == null) return;
+    final job = jobLine(product, result.job,
+        basis: catalog.percentBasis, key: line?.key);
+    setState(() => _cart.putLine(job, replacingKey: line?.key));
+    _flash(line?.key ?? job.key);
+    if (result.forDiagnosis) await _saveDiagnosis();
+  }
+
+  Future<void> _editCartJob(PosLine line) async {
+    final product = _catalog?.products
+        .where((p) => p.id == line.job!.serviceId)
+        .firstOrNull;
+    if (product == null) return;
+    await _pickOptions(product, line: line);
+  }
+
+  /// Asks who brought the unit; null when the cashier goes back.
+  Future<PosIntake?> _askIntake(PosIntake? kept,
+      {bool forDiagnosis = false}) async {
+    if (kept != null && !forDiagnosis) return kept;
+    final catalog = _catalog;
+    final job = _cart.lines.firstWhere((l) => l.job != null).job!;
+    final def = catalog?.products
+        .where((p) => p.id == job.serviceId)
+        .firstOrNull
+        ?.serviceDefinition;
+    final range = forDiagnosis && def != null
+        ? servicePriceRange(def, basis: catalog!.percentBasis)
+        : null;
+    final estimate = range == null ? null : (range.min, range.max);
+    return showModalBottomSheet<PosIntake>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => PosIntakeSheet(
+        forDiagnosis: forDiagnosis,
+        total: posTotals(_cart.lines).total,
+        estimate: estimate,
+      ),
+    );
+  }
+
+  /// Saves the job without charging it: the technician sets the price later.
+  Future<void> _saveDiagnosis() async {
+    final blocker = workOrderBlocker(_cart.lines);
+    if (blocker != null) return _notice(blocker);
+    final intake = await _askIntake(null, forDiagnosis: true);
+    if (!mounted || intake == null) return;
+    try {
+      await _bookWorkOrder(intake, status: 'pending_diagnosis');
+      if (!mounted) return;
+      setState(() => _cart.clear());
+      _requestKeeper.reset();
+      _notice('Work order disimpan. Menunggu diagnosa teknisi.');
+    } on ApiException catch (err) {
+      await _afterWorkOrderError(err);
+    }
+  }
+
+  /// Sends the cart as a work order; with [checkout] the customer pays now. A cart that still
+  /// holds lines of an order from the list charges that order instead of opening a new one.
+  Future<Map<String, dynamic>> _bookWorkOrder(PosIntake? intake,
+      {String status = 'in_progress', Map<String, dynamic>? checkout}) async {
+    final api = ref.read(apiClientProvider);
+    final items = workOrderItems(_cart.lines);
+    final resuming = _resuming;
+    if (resuming != null &&
+        _cart.lines.any((l) => resuming.keys.contains(l.key))) {
+      return api.invoiceWorkOrder(resuming.id, {
+        ...items,
+        if (checkout != null) 'checkout': checkout,
+      });
+    }
+    final body = <String, dynamic>{
+      ...intakePayload(intake!),
+      'status': status,
+      ...items,
+      if (checkout != null) 'checkout': checkout,
+    };
+    body['request_id'] = _requestKeeper.idFor(body.toString());
+    return ref.read(apiClientProvider).createWorkOrder(body);
+  }
+
+  /// Says why the order was refused; when the catalog moved, reloads it and reprices the cart.
+  Future<void> _afterWorkOrderError(ApiException err) async {
+    final conflict = priceConflict(err.details);
+    if (conflict == null) {
+      _notice(err.message);
+      return;
+    }
+    ref.invalidate(posCatalogProvider(_warehouseId));
+    final fresh = await ref.read(posCatalogProvider(_warehouseId).future);
+    if (!mounted) return;
+    setState(() => _cart.reprice(fresh.products, basis: fresh.percentBasis));
+    _notice(
+        'Harga berubah jadi ${formatRupiah(conflict.$2)}. Periksa keranjang, lalu bayar lagi.');
+  }
+
+  /// Puts an order that is still open back on the cart, so its options can change before charging.
+  Future<void> _pickWorkOrder() async {
+    final order = await showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => const PosWorkOrdersSheet(),
+    );
+    if (!mounted || order == null) return;
+    if (_cart.lines.isNotEmpty) {
+      return _notice('Kosongkan keranjang dulu sebelum membuka work order.');
+    }
+    final catalog = _catalog;
+    if (catalog == null) return;
+    final loaded =
+        cartFromWorkOrder(order, catalog.products, basis: catalog.percentBasis);
+    if (loaded.error != null) return _notice(loaded.error!);
+    setState(() {
+      for (final line in loaded.cart) {
+        _cart.putLine(line);
+      }
+      _resuming = (
+        id: order['id'].toString(),
+        keys: loaded.cart.map((l) => l.key).toSet(),
+      );
+      _cartView = CartView.panel;
+    });
   }
 
   Future<void> _editCartAddon(PosLine line) async {
@@ -245,6 +413,17 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
           'Belum ada akun ${_accountKind(method)} yang aktif. Tambahkan akun di modul Keuangan.');
       return;
     }
+    // A cart with a job is booked as a work order, so the unit is asked about first.
+    final asJob = isWorkOrderCart(_cart.lines);
+    if (asJob) {
+      final blocker = workOrderBlocker(_cart.lines);
+      if (blocker != null) return _notice(blocker);
+      // An order from the list already says whose unit it is.
+      if (_resuming == null) {
+        _intake = await _askIntake(_intake);
+        if (!mounted || _intake == null) return;
+      }
+    }
     final sold = await showModalBottomSheet<Map<String, dynamic>>(
       context: context,
       // On top of the cart panel and of the shell hosting this screen.
@@ -258,6 +437,23 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
         method: method,
         accountId: accountId,
         warehouseId: catalog.warehouseId,
+        // ponytail: on a price conflict the sheet keeps its old total; the cashier backs out and pays again.
+        save: asJob
+            ? (paid) async {
+                try {
+                  return await _bookWorkOrder(_intake, checkout: {
+                    'account_id': accountId,
+                    'payment_method': method,
+                    'paid_amount': paid,
+                    'warehouse_id': catalog.warehouseId,
+                    'expected_total': posTotals(_cart.lines).total,
+                  });
+                } on ApiException catch (err) {
+                  await _afterWorkOrderError(err);
+                  rethrow;
+                }
+              }
+            : null,
       ),
     );
     if (!mounted || sold == null) return;
@@ -265,9 +461,14 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
       _cart.clear();
       _cartView = CartView.bar;
     });
-    widget.onNotice?.call('Penjualan tersimpan.');
+    _requestKeeper.reset();
+    _resuming = null;
+    widget.onNotice
+        ?.call(asJob ? 'Work order tersimpan.' : 'Penjualan tersimpan.');
     final sale = sold['sale'];
-    widget.onSale?.call(sale is Map ? Map<String, dynamic>.from(sale) : sold);
+    if (sale is Map || !asJob) {
+      widget.onSale?.call(sale is Map ? Map<String, dynamic>.from(sale) : sold);
+    }
   }
 
   @override
@@ -351,11 +552,19 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
                                     ChoiceChip(
                                       selected: _typeFilter == opt.$1,
                                       label: Text(opt.$2),
-                                      onSelected: (_) => setState(
-                                          () => _typeFilter = opt.$1),
+                                      onSelected: (_) =>
+                                          setState(() => _typeFilter = opt.$1),
                                     ),
                                     const SizedBox(width: 8),
                                   ],
+                                  if (widget.canCreate)
+                                    ActionChip(
+                                      key: const ValueKey('open-work-orders'),
+                                      avatar: const Icon(Icons.handyman_rounded,
+                                          size: 18),
+                                      label: const Text('Work order'),
+                                      onPressed: _pickWorkOrder,
+                                    ),
                                 ],
                               ),
                             ),
@@ -402,6 +611,7 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
             onClose: _closeCart,
             onQuantity: _setQuantity,
             onPay: _openPayment,
+            onEditJob: widget.canCreate ? _editCartJob : null,
             onAddManualItem: widget.canCreate ? _manualItem : null,
             onEditAddon: widget.canCreate ? _editCartAddon : null,
           ),
@@ -455,8 +665,8 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
     final isService = product.isService;
     final soldOut = !isService && product.stock <= 0;
     final inCart = _cart.qtyInCartForProduct(product.id);
-    final flash =
-        _flashKey == 'inv-${product.id}' || _flashKey.startsWith('inv-${product.id}-');
+    final flash = _flashKey == 'inv-${product.id}' ||
+        _flashKey.startsWith('inv-${product.id}-');
     return Semantics(
       button: true,
       enabled: !soldOut,
@@ -562,13 +772,16 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
                         )
                       : Text(
                           soldOut ? 'Habis' : 'Stok ${product.stock}',
-                          style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                              color: soldOut
-                                  ? t.textMuted
-                                  : (product.stock <= 10
-                                      ? t.warning
-                                      : t.textSecondary),
-                              fontWeight: FontWeight.w600),
+                          style: Theme.of(context)
+                              .textTheme
+                              .labelSmall
+                              ?.copyWith(
+                                  color: soldOut
+                                      ? t.textMuted
+                                      : (product.stock <= 10
+                                          ? t.warning
+                                          : t.textSecondary),
+                                  fontWeight: FontWeight.w600),
                         ),
                 ),
               ],

@@ -1,4 +1,5 @@
 import 'package:ekalliptus_erp_mobile/features/pos/pos_catalog.dart';
+import 'package:ekalliptus_erp_mobile/features/pos/service_pricing.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// A catalog whose accounts are exactly the ones given, in that order.
@@ -64,6 +65,146 @@ void main() {
       expect(catalog.warehouses.singleWhere((w) => w['id'] == 'wh-2')['name'],
           'Cabang');
       expect(catalog.defaultWarehouseId, 'wh-2');
+    });
+
+    test(
+        'reads a repair service with its options, money arriving as text, and products without any',
+        () {
+      final catalog = PosCatalog.fromJson({
+        'percent_basis': 'base',
+        'products': [
+          {
+            'id': 'svc-kb',
+            'sku': 'SVC-GANTI-KEYBOARD',
+            'name': 'Ganti Keyboard',
+            'unit': 'jasa',
+            'item_type': 'service',
+            'sell_price': '100000',
+            'allow_custom_price': false,
+            'base_minutes': 60,
+            'difficulty_points': 2,
+            'diagnosis_required': true,
+            'service_category': {'code': 'hardware', 'name': 'Perbaikan Hardware'},
+            'modifier_groups': [
+              {
+                'id': 'g-mount',
+                'code': 'keyboard_mount',
+                'name': 'Tipe Pemasangan Keyboard',
+                'scope': 'service',
+                'selection': 'single',
+                'required': true,
+                'max_select': null,
+                'options': [
+                  {
+                    'id': 'o-clip',
+                    'code': 'clip',
+                    'name': 'Non-Tanam / Klip',
+                    'adjustment_type': 'fixed',
+                    'amount': '0',
+                    'percent_bp': 0,
+                    'extra_minutes': 0,
+                    'difficulty_points': 0,
+                    'is_default': true
+                  },
+                  {
+                    'id': 'o-screwed',
+                    'code': 'screwed',
+                    'name': 'Tanam Baut / Bongkar Mainboard',
+                    'adjustment_type': 'fixed',
+                    'amount': '100000',
+                    'percent_bp': 0,
+                    'extra_minutes': 60,
+                    'difficulty_points': 2,
+                    'is_default': false
+                  },
+                ],
+              },
+              {
+                'id': 'g-extra',
+                'code': 'keyboard_extra',
+                'name': 'Tambahan Keyboard',
+                'selection': 'multi',
+                'required': false,
+                'max_select': 1,
+                'options': [
+                  {
+                    'id': 'o-mac',
+                    'name': 'MacBook',
+                    'adjustment_type': 'percent',
+                    'amount': '0',
+                    'percent_bp': 5000,
+                    'extra_minutes': 45,
+                    'difficulty_points': 2,
+                    'is_default': false
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            'id': 'p1',
+            'sku': 'SKU-1',
+            'name': 'Kertas',
+            'unit': 'rim',
+            'sell_price': '52500',
+            'total_stock': 3,
+            'base_minutes': 0,
+            'difficulty_points': 0,
+            'diagnosis_required': false,
+            'service_category': null,
+            'modifier_groups': [],
+          },
+        ],
+      }, null);
+      expect(catalog.percentBasis, 'base');
+      final service = catalog.products.first;
+      expect(service.isRepairService, isTrue);
+      expect(service.baseMinutes, 60);
+      expect(service.difficultyPoints, 2);
+      expect(service.diagnosisRequired, isTrue);
+      expect(service.serviceCategoryCode, 'hardware');
+      expect(service.serviceCategoryName, 'Perbaikan Hardware');
+      expect(service.modifierGroups.map((g) => g.name),
+          ['Tipe Pemasangan Keyboard', 'Tambahan Keyboard']);
+      final mount = service.modifierGroups.first;
+      expect(mount.required, isTrue);
+      expect(mount.maxSelect, isNull);
+      expect(mount.options.last.amount, 100000);
+      expect(mount.options.last.extraMinutes, 60);
+      expect(service.modifierGroups.last.maxSelect, 1);
+      expect(service.modifierGroups.last.options.single.percentBp, 5000);
+
+      final definition = service.serviceDefinition;
+      expect(definition.basePrice, 100000);
+      final price = priceService(definition, ['o-screwed', 'o-mac']).price!;
+      expect(price.unitPrice, 250000);
+      expect(price.minutes, 165);
+
+      final product = catalog.products.last;
+      expect(product.isRepairService, isFalse);
+      expect(product.modifierGroups, isEmpty);
+      expect(product.serviceCategoryCode, isNull);
+    });
+
+    test(
+        'an older catalog without the new fields still reads, and a custom-price service keeps its sheet',
+        () {
+      final catalog = PosCatalog.fromJson({
+        'products': [
+          {
+            'id': 'svc-1',
+            'name': 'Jasa Service HP',
+            'item_type': 'service',
+            'sell_price': '80000',
+            'allow_custom_price': true,
+          },
+        ],
+      }, null);
+      expect(catalog.percentBasis, 'base');
+      final service = catalog.products.single;
+      expect(service.modifierGroups, isEmpty);
+      expect(service.isRepairService, isFalse,
+          reason: 'a work order line cannot carry a custom price');
     });
 
     test('falls back to the first warehouse when the server names no default',

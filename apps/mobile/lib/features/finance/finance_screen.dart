@@ -8,6 +8,7 @@ import '../../core/theme/eucalyptus_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../common/erp_widgets.dart';
 import '../common/shimmer_skeleton.dart';
+import '../pos/pos_jobs.dart';
 import '../pos/pos_register_screen.dart';
 import '../shell/floating_nav_shell.dart';
 
@@ -709,6 +710,9 @@ class _PosReceiptSheetState extends ConsumerState<_PosReceiptSheet> {
     for (final raw in items) {
       final it = raw as Map<String, dynamic>;
       buf.writeln('${it['item_name']} (${it['qty']} ${it['unit']}) - ${formatRupiah(it['line_total'])}');
+      for (final line in receiptModifierLines(it)) {
+        buf.writeln('  ${line.$1}: ${line.$2 < 0 ? '-' : '+'}${formatRupiah(line.$2.abs())}');
+      }
     }
     buf.writeln('TOTAL: ${formatRupiah(s['total_amount'])}');
     await Clipboard.setData(ClipboardData(text: buf.toString()));
@@ -783,19 +787,46 @@ class _PosReceiptSheetState extends ConsumerState<_PosReceiptSheet> {
                       final it = raw as Map<String, dynamic>;
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 6),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        // What the job was made of, so the customer sees why
+                        // it cost that.
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Expanded(
-                              child: Text(
-                                '${it['item_name']} (${it['qty']} ${it['unit']})',
-                                style: Theme.of(context).textTheme.bodyMedium,
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    '${it['item_name']} (${it['qty']} ${it['unit']})',
+                                    style: Theme.of(context).textTheme.bodyMedium,
+                                  ),
+                                ),
+                                Text(
+                                  formatRupiah(it['line_total']),
+                                  style: Theme.of(context).textTheme.labelLarge,
+                                ),
+                              ],
+                            ),
+                            for (final line in receiptModifierLines(it))
+                              Padding(
+                                padding: const EdgeInsets.only(left: 12, top: 2),
+                                child: Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      line.$1,
+                                      style: Theme.of(context).textTheme.bodySmall,
+                                    ),
+                                    Text(
+                                      line.$2 < 0
+                                          ? '-${formatRupiah(line.$2.abs())}'
+                                          : '+${formatRupiah(line.$2)}',
+                                      style: Theme.of(context).textTheme.bodySmall,
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
-                            Text(
-                              formatRupiah(it['line_total']),
-                              style: Theme.of(context).textTheme.labelLarge,
-                            ),
                           ],
                         ),
                       );

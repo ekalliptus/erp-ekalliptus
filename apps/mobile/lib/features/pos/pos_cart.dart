@@ -1,4 +1,5 @@
 import 'pos_catalog.dart';
+import 'pos_jobs.dart';
 
 /// Computes unit price when an optional custom add-on is added on top of a fixed base price.
 int computeCatalogUnitPrice(int basePrice, int customAddon) {
@@ -32,6 +33,7 @@ class PosLine {
     int? basePrice,
     this.customAddon = 0,
     this.addonNote,
+    this.job,
   })  : baseName = baseName ?? name,
         basePrice = basePrice ?? price;
 
@@ -53,6 +55,9 @@ class PosLine {
   final int basePrice;
   int customAddon;
   String? addonNote;
+
+  /// The options picked for a repair job; null for any other line.
+  final PosJob? job;
 
   int get total => price * qty;
 }
@@ -177,8 +182,9 @@ class PosCart {
     }
 
     final baseKey = 'inv-${product.id}';
-    final key =
-        _lines.any((l) => l.key == baseKey) ? '$baseKey-${++_lineSeq}' : baseKey;
+    final key = _lines.any((l) => l.key == baseKey)
+        ? '$baseKey-${++_lineSeq}'
+        : baseKey;
     _lines.add(
       PosLine(
         key: key,
@@ -201,7 +207,8 @@ class PosCart {
   }
 
   /// Updates the custom add-on charge and optional note on an existing cart line.
-  bool updateLineAddon(String key, {required int extraPrice, String? addonNote}) {
+  bool updateLineAddon(String key,
+      {required int extraPrice, String? addonNote}) {
     final index = _lines.indexWhere((l) => l.key == key);
     if (index < 0) return false;
     final line = _lines[index];
@@ -212,6 +219,25 @@ class PosCart {
     line.price = computeCatalogUnitPrice(line.basePrice, cleanAddon);
     line.name = formatCatalogLineName(line.baseName, line.addonNote);
     return true;
+  }
+
+  /// Puts a priced job on the cart in place of the line with that key, or at the end.
+  void putLine(PosLine line, {String? replacingKey}) {
+    final index = replacingKey == null
+        ? -1
+        : _lines.indexWhere((l) => l.key == replacingKey);
+    if (index < 0) {
+      _lines.add(line);
+    } else {
+      _lines[index] = line;
+    }
+  }
+
+  /// Prices every line again from a catalog that was just reloaded.
+  void reprice(List<PosProduct> products, {String basis = 'base'}) {
+    _lines
+      ..clear()
+      ..addAll(repriceCart(List.of(_lines), products, basis: basis));
   }
 
   /// Adds an item typed in by the cashier, such as a service or something not kept in stock.

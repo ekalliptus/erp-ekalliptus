@@ -16,12 +16,17 @@ class PosPaymentSheet extends ConsumerStatefulWidget {
       required this.lines,
       required this.method,
       required this.accountId,
-      required this.warehouseId});
+      required this.warehouseId,
+      this.save});
 
   final List<PosLine> lines;
   final String method;
   final String? accountId;
   final String? warehouseId;
+
+  /// Records the payment some other way than a plain sale, as on a work order. Receives what the
+  /// customer pays and returns the saved answer.
+  final Future<Map<String, dynamic>> Function(int paid)? save;
 
   @override
   ConsumerState<PosPaymentSheet> createState() => _PosPaymentSheetState();
@@ -80,24 +85,28 @@ class _PosPaymentSheetState extends ConsumerState<PosPaymentSheet> {
     setState(() => _saving = true);
     try {
       final api = ref.read(apiClientProvider);
-      final response = await api.createPosSale({
-        if (widget.warehouseId != null) 'warehouse_id': widget.warehouseId,
-        'account_id': account,
-        'paid_amount': _amountDue,
-        'payment_method': widget.method,
-        'items': [
-          for (final line in widget.lines)
-            {
-              if (line.inventoryItemId != null)
-                'inventory_item_id': line.inventoryItemId,
-              if (line.sku != null) 'sku': line.sku,
-              'item_name': line.name,
-              'unit': line.unit,
-              'qty': line.qty,
-              'unit_price': line.price,
-            },
-        ],
-      });
+      final save = widget.save;
+      final response = await (save != null
+          ? save(_amountDue)
+          : api.createPosSale({
+              if (widget.warehouseId != null)
+                'warehouse_id': widget.warehouseId,
+              'account_id': account,
+              'paid_amount': _amountDue,
+              'payment_method': widget.method,
+              'items': [
+                for (final line in widget.lines)
+                  {
+                    if (line.inventoryItemId != null)
+                      'inventory_item_id': line.inventoryItemId,
+                    if (line.sku != null) 'sku': line.sku,
+                    'item_name': line.name,
+                    'unit': line.unit,
+                    'qty': line.qty,
+                    'unit_price': line.price,
+                  },
+              ],
+            }));
       if (!mounted) return;
       // The caller shows the receipt from this, so hand back the sale itself.
       final sale = response['sale'];

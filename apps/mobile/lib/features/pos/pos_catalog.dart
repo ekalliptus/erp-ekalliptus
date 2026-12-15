@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers/app_providers.dart';
+import 'service_pricing.dart';
 
 /// One product or service the cashier can sell, with its stock in the chosen warehouse.
 class PosProduct {
@@ -16,6 +17,12 @@ class PosProduct {
     this.allowCustomPrice = false,
     this.costPrice = 0,
     this.minStock = 0,
+    this.baseMinutes = 0,
+    this.difficultyPoints = 0,
+    this.diagnosisRequired = false,
+    this.serviceCategoryCode,
+    this.serviceCategoryName,
+    this.modifierGroups = const [],
   });
 
   final String id;
@@ -30,7 +37,29 @@ class PosProduct {
   final int costPrice;
   final int minStock;
 
+  /// What a repair service costs before any option is picked, how long it takes, and its options.
+  /// For a service, [price] is its base labor price.
+  final int baseMinutes;
+  final int difficultyPoints;
+  final bool diagnosisRequired;
+  final String? serviceCategoryCode;
+  final String? serviceCategoryName;
+  final List<ModifierGroup> modifierGroups;
+
   bool get isService => itemType == 'service';
+
+  /// A service whose price depends on the options picked for it. Such a job can only be sold on a
+  /// work order, and it opens the options sheet instead of the custom-price one.
+  bool get isRepairService => modifierGroups.isNotEmpty && !allowCustomPrice;
+
+  ServiceDefinition get serviceDefinition => ServiceDefinition(
+        id: id,
+        name: name,
+        basePrice: price,
+        baseMinutes: baseMinutes,
+        difficultyPoints: difficultyPoints,
+        modifierGroups: modifierGroups,
+      );
 
   factory PosProduct.fromJson(Map<String, dynamic> json, String? warehouseId) {
     final stocks = json['stocks_by_warehouse'];
@@ -39,6 +68,7 @@ class PosProduct {
       stock = _wholeNumber(stocks[warehouseId]);
     }
     final rawType = (json['item_type'] ?? 'product').toString();
+    final category = json['service_category'];
     return PosProduct(
       id: json['id'].toString(),
       sku: (json['sku'] ?? '').toString(),
@@ -51,6 +81,19 @@ class PosProduct {
       allowCustomPrice: json['allow_custom_price'] == true,
       costPrice: _wholeNumber(json['cost_price']),
       minStock: _wholeNumber(json['min_stock']),
+      baseMinutes: _wholeNumber(json['base_minutes']),
+      difficultyPoints: _wholeNumber(json['difficulty_points']),
+      diagnosisRequired: json['diagnosis_required'] == true,
+      serviceCategoryCode:
+          category is Map ? category['code']?.toString() : null,
+      serviceCategoryName:
+          category is Map ? category['name']?.toString() : null,
+      modifierGroups: [
+        for (final group
+            in (json['modifier_groups'] as List<dynamic>? ?? const [])
+                .whereType<Map>())
+          ModifierGroup.fromJson(Map<String, dynamic>.from(group)),
+      ],
     );
   }
 }
@@ -65,7 +108,8 @@ class PosCatalog {
       required this.accounts,
       required this.warehouseId,
       this.warehouses = const [],
-      this.defaultWarehouseId});
+      this.defaultWarehouseId,
+      this.percentBasis = 'base'});
 
   final List<PosProduct> products;
   final List<Map<String, dynamic>> accounts;
@@ -78,6 +122,9 @@ class PosCatalog {
 
   /// The warehouse sold from when the cashier has not chosen one.
   final String? defaultWarehouseId;
+
+  /// What a percent option is a percent of, as the catalog sends it; `base` on an older API.
+  final String percentBasis;
 
   factory PosCatalog.fromJson(
       Map<String, dynamic> json, String? selectedWarehouseId) {
@@ -103,7 +150,8 @@ class PosCatalog {
         accounts: accounts,
         warehouseId: warehouseId,
         warehouses: warehouses,
-        defaultWarehouseId: defaultWarehouseId);
+        defaultWarehouseId: defaultWarehouseId,
+        percentBasis: (json['percent_basis']?.toString()) ?? 'base');
   }
 
   /// Which account types can receive the money of each payment method, best first.
