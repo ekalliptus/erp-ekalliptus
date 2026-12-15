@@ -25,6 +25,7 @@ import {
 import { formatDateTimeId, formatRupiah, parseBigIntSafe } from '../lib/format.ts';
 import { useCurrentMe } from '../lib/me.ts';
 import { useErpRealtime } from '../lib/realtime.ts';
+import { receiptModifierLines } from '../lib/serviceOrders.ts';
 
 type PosTab = 'pos' | 'reports';
 
@@ -123,6 +124,7 @@ const activeWarehouseId = computed(
 );
 const accounts = computed(() => catalogQuery.data.value?.accounts ?? []);
 const products = computed(() => catalogQuery.data.value?.products ?? []);
+const percentBasis = computed(() => catalogQuery.data.value?.percent_basis ?? 'base');
 
 function stopScannerStream() {
   if (streamRef) {
@@ -510,6 +512,7 @@ const catalogErrorMessage = computed(() =>
         :can-manage-catalog="isOwner"
         :loading="catalogQuery.isLoading.value && products.length === 0"
         :load-error="catalogQuery.isError.value ? catalogErrorMessage : null"
+        :percent-basis="percentBasis"
         @retry="() => void catalogQuery.refetch()"
         @notice="(kind, text) => (feedback = { kind, text })"
         @paid="onPosPaid"
@@ -974,6 +977,16 @@ const catalogErrorMessage = computed(() =>
                     {{ formatRupiah(item.line_total) }}
                   </span>
                 </div>
+                <ul
+                  v-if="receiptModifierLines(item).length"
+                  class="ml-1 mt-1 space-y-0 border-l-2 border-border pl-2 text-[11px] text-text-secondary"
+                  :aria-label="`Rincian ${item.item_name}`"
+                >
+                  <li v-for="line in receiptModifierLines(item)" :key="line.label" class="flex justify-between gap-2">
+                    <span>{{ line.label }}</span>
+                    <span class="tabular-nums">{{ line.amount }}</span>
+                  </li>
+                </ul>
               </div>
             </div>
 

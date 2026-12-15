@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startMockApi, resetCatalogExtras, sales, state } from './mock-api.mjs';
+import { startMockApi, resetCatalogExtras, sales, state, workOrders } from './mock-api.mjs';
 
 // <repo>/scripts/pos-browser-check -> the repo root, whatever it is called and wherever it lives.
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -45,7 +45,23 @@ function send(method, params = {}, sessionId) {
   const payload = { id, method, params };
   if (sessionId) payload.sessionId = sessionId;
   ws.send(JSON.stringify(payload));
-  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+  return new Promise((resolve, reject) => {
+    // A page stuck in a loop never answers: fail the step instead of hanging the whole run.
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`Chrome did not answer ${method} within 30s`));
+    }, 30000);
+    pending.set(id, {
+      resolve: (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      reject: (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    });
+  });
 }
 
 let pageSession;
@@ -97,6 +113,14 @@ async function scenario(name, fn) {
   } catch (err) {
     results.push({ name, ok: false, error: String(err.message ?? err) });
     console.log(`FAIL  ${name}\n      ${String(err.message ?? err).split('\n')[0]}`);
+    // What the page shows, so a failure can be read without rerunning anything.
+    try {
+      const dialog = await evaluate(`(document.querySelector('[role="dialog"]')?.innerText || '').replace(/\\s+/g, ' ').slice(0, 360)`);
+      const url = await evaluate('location.pathname');
+      const checked = await evaluate(`[...document.querySelectorAll('[role="dialog"] input:checked')].map((i) => i.value).join(',')`);
+      const footer = await evaluate(`(document.querySelector('[data-pos-service-dialog] footer')?.textContent || '').replace(/\\s+/g, ' ').slice(-200)`);
+      console.log(`      [diag] ${url} checked={${checked}} footer: ${footer} dialog: ${dialog}`);
+    } catch {}
   }
 }
 
@@ -208,10 +232,13 @@ try {
     user: { id: 'auth-user-1', aud: 'authenticated', email: 'kasir@example.test', app_metadata: {}, user_metadata: {} },
   };
 
-  async function openFinance({ cashOnly = false, role = 'owner', extras = [], theme = 'light', width = 1280, height = 860 } = {}) {
+  async function openFinance({ cashOnly = false, role = 'owner', extras = [], theme = 'light', width = 1280, height = 860, repair = false, keepOrders = false } = {}) {
     sales.length = 0;
+    if (!keepOrders) workOrders.length = 0;
     state.cashOnly = cashOnly;
     state.role = role;
+    state.repair = repair;
+    state.repairBump = 0;
     resetCatalogExtras(extras);
     await send(
       'Emulation.setDeviceMetricsOverride',
@@ -273,6 +300,42 @@ try {
     }
     const txt = (await visibleText()).replace(/\s+/g, ' ');
     throw new Error(`no sale request #${n}; body=` + txt.slice(0, 320));
+  }
+
+  /** Opens another page of the same signed-in session. */
+  async function openPath(path, ready) {
+    await send('Page.navigate', { url: `http://127.0.0.1:${VITE_PORT}${path}` }, sid);
+    await waitUntil(ready, `page ${path}`, 20000);
+    await sleep(200);
+  }
+
+  /** Taps an option in the open service dialog, as the cashier would. */
+  async function clickOption(id) {
+    const ok = await evaluate(`(() => {
+      const input = document.querySelector('[data-pos-service-dialog] [data-option="${id}"] input');
+      if (!input) return false;
+      input.click();
+      return true;
+    })()`);
+    if (!ok) throw new Error('option not in the dialog: ' + id);
+    await sleep(200);
+  }
+
+  async function payCash() {
+    await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'Tunai').click()`);
+    await waitUntil(`document.body.innerText.includes('Uang pas')`, 'cash dialog');
+    await clickText('Uang pas');
+    await clickText('Terima', { exact: false });
+  }
+
+  async function waitOrders(n, timeoutMs = 12000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (workOrders.length >= n) return;
+      await sleep(120);
+    }
+    const txt = (await visibleText()).replace(/\s+/g, ' ');
+    throw new Error(`no work order request #${n}; body=` + txt.slice(0, 320));
   }
 
   const inCart = async (name) => waitUntil(`(() => {
@@ -801,6 +864,173 @@ try {
     if (sale.paid_amount !== 420000 || sale.items?.[0]?.unit_price !== 420000 || sale.items?.[0]?.item_name !== 'Jasa Service Laptop (+ Ganti SSD)') {
       throw new Error('non-owner service sale mismatch: ' + JSON.stringify(sale));
     }
+  });
+
+  // ---- Repair jobs: a base service plus the options picked for it, charged through a work order ----
+  const inServiceDialog = () => waitUntil(`!!document.querySelector('[data-pos-service-dialog]')`, 'options dialog');
+  const addLabel = () => evaluate(`document.querySelector('[data-pos-service-dialog] [data-action="add"]').textContent.trim()`);
+  const fillIntake = async () => {
+    await waitUntil(`!!document.querySelector('[data-pos-intake-dialog]')`, 'intake dialog');
+    await typeInto('#pos-intake-name', 'Budi Santoso');
+    await typeInto('#pos-intake-device', 'Asus VivoBook X441');
+    await typeInto('#pos-intake-complaint', 'Beberapa tombol keyboard mati');
+    await evaluate(`document.querySelector('[data-pos-intake-dialog] [data-action="intake-submit"]').click()`);
+  };
+
+  await scenario('repair job: the dialog prices live, the cart names the options, checkout goes through a work order', async () => {
+    await openFinance({ repair: true });
+    await clickText('Ganti Keyboard', { exact: false });
+    await inServiceDialog();
+    if (!(await addLabel()).includes('100.000')) throw new Error('the dialog must open on the base price: ' + (await addLabel()));
+    await clickOption('keyboard_mount.screwed');
+    await clickOption('device_tier.macbook');
+    await waitUntil(`document.querySelector('[data-pos-service-dialog] [data-action="add"]').textContent.includes('250.000')`, 'live price 250.000');
+    // 100.000 base + 100.000 for the screwed-in keyboard + 50% of the base for a MacBook.
+    // Rupiah is printed with a no-break space after "Rp"; read it as an ordinary one.
+    const shown = (await evaluate(`document.querySelector('[data-pos-service-dialog]').innerText`)).replace(/\u00a0/g, ' ');
+    for (const expected of ['Tanam Baut / Bongkar Mainboard', '+Rp 100.000', 'MacBook', '+Rp 50.000', '2 jam 45 menit']) {
+      if (!shown.includes(expected)) throw new Error(`dialog must show ${expected}: ` + shown.slice(0, 300));
+    }
+    await evaluate(`document.querySelector('[data-pos-service-dialog] [data-action="add"]').click()`);
+    await waitUntil(`!!document.querySelector('[data-pos-cart-options]')`, 'cart summary');
+    const summary = await evaluate(`document.querySelector('[data-pos-cart-options]').textContent`);
+    if (!summary.includes('Tanam Baut / Bongkar Mainboard') || !summary.includes('MacBook')) throw new Error('cart must name the options: ' + summary);
+    // A product in the same cart is sold with the job.
+    await clickText('Kertas HVS A4', { exact: false });
+    await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'Tunai').click()`);
+    await fillIntake();
+    await waitUntil(`document.body.innerText.includes('Uang pas')`, 'cash dialog');
+    await clickText('Uang pas');
+    await clickText('Terima', { exact: false });
+    await waitOrders(1);
+    const { body, order } = workOrders[0];
+    const picked = body.lines[0].option_ids;
+    if (body.status !== 'in_progress' || body.customer_name !== 'Budi Santoso' || body.device_label !== 'Asus VivoBook X441') throw new Error('intake not sent: ' + JSON.stringify(body));
+    if (!picked.includes('keyboard_mount.screwed') || !picked.includes('device_tier.macbook')) throw new Error('options not sent: ' + JSON.stringify(picked));
+    if (body.parts?.length !== 1 || body.parts[0].inventory_item_id !== 'p1' || body.parts[0].qty !== 1) throw new Error('loose product not sent as a part: ' + JSON.stringify(body.parts));
+    if (body.checkout?.expected_total !== 302500 || body.checkout.payment_method !== 'cash') throw new Error('checkout mismatch: ' + JSON.stringify(body.checkout));
+    if (typeof body.request_id !== 'string' || !body.request_id) throw new Error('submission without a request id');
+    if (order.total_amount !== '302500' || order.status !== 'invoiced') throw new Error('order mismatch: ' + JSON.stringify(order));
+    await sleep(500);
+    if ((await cartCount()) !== 0) throw new Error('cart not emptied; cart=' + (await cartCount()));
+    if (sales[0].paid_amount !== 302500) throw new Error('paid ' + sales[0].paid_amount);
+  });
+
+  await scenario('repair job: Tunggu Diagnosa takes the unit in and charges nothing', async () => {
+    await clickText('Servis Mati Total', { exact: false });
+    await inServiceDialog();
+    await waitUntil(`!!document.querySelector('[data-pos-service-dialog] [data-action="diagnosis"]')`, 'diagnosis button');
+    await evaluate(`document.querySelector('[data-pos-service-dialog] [data-action="diagnosis"]').click()`);
+    await waitUntil(`document.body.innerText.includes('Perkiraan biaya')`, 'intake with an estimate');
+    await typeInto('#pos-intake-name', 'Siti Rahma');
+    await typeInto('#pos-intake-device', 'Lenovo IdeaPad 3');
+    await typeInto('#pos-intake-complaint', 'Mati total, tidak mau nyala');
+    await evaluate(`document.querySelector('[data-pos-intake-dialog] [data-action="intake-submit"]').click()`);
+    await waitOrders(2);
+    const { body, order } = workOrders[1];
+    if (body.status !== 'pending_diagnosis' || body.checkout) throw new Error('a diagnosis order must not be paid: ' + JSON.stringify(body));
+    if (order.status !== 'pending_diagnosis') throw new Error('order status ' + order.status);
+    await waitUntil(`!document.querySelector('[data-pos-intake-dialog]')`, 'intake dialog closes');
+    await waitUntil(`document.body.innerText.includes('Work order WO-UJI-0002 tersimpan')`, 'saved notice with the estimate');
+    if ((await cartCount()) !== 0) throw new Error('a waiting job must not sit in the cart; cart=' + (await cartCount()));
+  });
+
+  await scenario('repair job: a total the catalog has outgrown is refused with 409, then priced again from the reloaded catalog', async () => {
+    await clickText('Ganti Keyboard', { exact: false });
+    await inServiceDialog();
+    await evaluate(`document.querySelector('[data-pos-service-dialog] [data-action="add"]').click()`);
+    await waitUntil(`!!document.querySelector('[data-pos-service-line]')`, 'cart line');
+    state.repairBump = 50000;
+    await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'Tunai').click()`);
+    try {
+      await fillIntake();
+      await waitUntil(`document.body.innerText.includes('Uang pas')`, 'cash dialog');
+    } catch (err) {
+      const seen = await evaluate(`JSON.stringify({ subtotal: document.querySelector('[data-pos-cart-subtotal]')?.textContent, intakeTotal: document.querySelector('[data-pos-intake-dialog] footer')?.innerText.replace(/\\s+/g, ' '), alert: document.querySelector('[data-pos-intake-dialog] [role="alert"]')?.textContent, busy: document.querySelector('[data-pos-intake-dialog] [data-action="intake-submit"]')?.disabled })`);
+      throw new Error(`${err.message} :: ${seen}`);
+    }
+    await clickText('Uang pas');
+    await clickText('Terima', { exact: false });
+    await waitUntil(`document.body.innerText.includes('Harga berubah sejak dihitung')`, 'price changed notice');
+    await waitUntil(`(document.querySelector('[data-pos-cart-subtotal]')?.textContent || '').includes('150.000')`, 'cart priced again');
+    if (workOrders.length !== 2) throw new Error('a refused total must not create an order');
+    // The cashier takes the unit in again and pays what the catalog now gives.
+    await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'Tunai').click()`);
+    await fillIntake();
+    await waitUntil(`document.body.innerText.includes('Uang pas')`, 'cash dialog');
+    await clickText('Uang pas');
+    await clickText('Terima', { exact: false });
+    await waitOrders(3);
+    if (workOrders[2].body.checkout.expected_total !== 150000) throw new Error('second attempt sent ' + workOrders[2].body.checkout.expected_total);
+  });
+
+  await scenario('repair job: a job that comes to nothing is closed without a payment', async () => {
+    await openFinance({ repair: true, keepOrders: true });
+    await clickText('Ganti Baterai', { exact: false });
+    await inServiceDialog();
+    await clickOption('battery_access.external');
+    await waitUntil(`document.querySelector('[data-pos-service-dialog] [data-action="add"]').textContent.includes('0')`, 'free job');
+    await evaluate(`document.querySelector('[data-pos-service-dialog] [data-action="add"]').click()`);
+    await waitUntil(`!!document.querySelector('[data-pos-service-line]')`, 'cart line');
+    await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'Tunai').click()`);
+    await fillIntake();
+    await waitOrders(4);
+    const { body, order } = workOrders[3];
+    if (body.checkout) throw new Error('a free job must not carry a payment');
+    if (order.total_amount !== '0' || order.status !== 'invoiced') throw new Error('free order mismatch: ' + JSON.stringify(order));
+  });
+
+  await scenario('work orders: an order waiting for diagnosis is billed once its options match what was found', async () => {
+    state.repairBump = 0;
+    await openPath('/work-orders', `document.body.innerText.includes('Servis & Work Order') && document.body.innerText.includes('WO-UJI-0002')`);
+    await clickText('WO-UJI-0002', { exact: false });
+    const detail = 'section[aria-label="Detail work order"]';
+    await waitUntil(`(document.querySelector('${detail}')?.innerText || '').includes('Menunggu diagnosa')`, 'order detail');
+    await clickText('Mulai dikerjakan');
+    await waitUntil(`(document.querySelector('${detail}')?.innerText || '').includes('Dikerjakan')`, 'order started');
+    await clickText('Tagih', { exact: true });
+    const billing = 'section[aria-label="Tagih work order"]';
+    await waitUntil(`!!document.querySelector('${billing}')`, 'billing panel');
+    await evaluate(`[...document.querySelectorAll('${billing} button')].find((x) => (x.getAttribute('aria-label') || '').startsWith('Ubah opsi')).click()`);
+    await inServiceDialog();
+    await clickOption('board_damage.reball');
+    await evaluate(`document.querySelector('[data-pos-service-dialog] [data-action="add"]').click()`);
+    await waitUntil(`(document.querySelector('${billing}')?.innerText || '').includes('650.000')`, 'billing total with the reball');
+    await evaluate(`document.querySelector('${billing} [data-pay="cash"]').click()`);
+    await waitUntil(`document.body.innerText.includes('Uang pas')`, 'cash dialog');
+    await clickText('Uang pas');
+    await clickText('Terima', { exact: false });
+    await waitUntil(`(document.querySelector('${detail}')?.innerText || '').includes('Ditagih')`, 'order marked as billed');
+    if (workOrders[1].order.status !== 'invoiced' || workOrders[1].order.total_amount !== '650000') throw new Error('order after billing: ' + JSON.stringify(workOrders[1].order.status) + ' ' + workOrders[1].order.total_amount);
+    const last = sales[sales.length - 1];
+    if (last.paid_amount !== 650000) throw new Error('paid ' + last.paid_amount);
+  });
+
+  await scenario('owner: a changed option price is saved for jobs to come', async () => {
+    // An option id holds a dot, so it is read by attribute rather than as a CSS id.
+    const priceInput = '[id="option-value-keyboard_mount.screwed"]';
+    await clickText('Opsi Jasa', { exact: true });
+    await waitUntil(`!!document.querySelector('${priceInput}')`, 'options editor');
+    if ((await evaluate(`document.querySelector('${priceInput}').value`)) !== '100000') throw new Error('editor must show the stored price');
+    await typeInto(priceInput, '120000');
+    await evaluate(`document.querySelector('${priceInput}').closest('form').requestSubmit()`);
+    await sleep(1500);
+    const after = {
+      requests: requests.filter((r) => r.includes('modifier')).slice(-6),
+      value: await evaluate(`document.querySelector('${priceInput}').value`),
+      alert: await evaluate(`document.querySelector('li [role="alert"]')?.textContent || ''`),
+      button: await evaluate(`(() => { const b = document.querySelector('${priceInput}').closest('form').querySelector('button[type="submit"]'); return { disabled: b.disabled, text: b.textContent.trim() }; })()`),
+    };
+    try {
+      await waitUntil(`document.body.innerText.includes('Opsi tersimpan')`, 'saved notice', 6000);
+    } catch (err) {
+      throw new Error(`${err.message} :: ${JSON.stringify(after)}`);
+    }
+    await waitUntil(`(document.querySelector('${priceInput}').value) === '120000'`, 'editor shows the new price');
+    state.repair = true;
+    const price = (await (await fetch(`http://127.0.0.1:${API_PORT}/api/finance/pos/catalog`)).json()).products.find((p) => p.id === 'svc-kb');
+    const screwed = price.modifier_groups.find((g) => g.code === 'keyboard_mount').options.find((o) => o.code === 'screwed');
+    if (screwed.amount !== '120000') throw new Error('the catalog still says ' + screwed.amount);
   });
 
   // Sizes of catalog to time the search on, when asked:

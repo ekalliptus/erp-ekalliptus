@@ -20,6 +20,7 @@ import {
   ShoppingBag,
   Store,
   Users,
+  Wrench,
   X,
 } from 'lucide-vue-next';
 import { computed, onMounted, onUnmounted, ref, useId, watch } from 'vue';
@@ -48,6 +49,7 @@ interface NavEntry {
     | '/portfolio'
     | '/blog'
     | '/website-orders'
+    | '/work-orders'
     | '/printer'
     | '/ai'
     | '/rbac'
@@ -108,6 +110,13 @@ const NAV_ENTRIES: NavEntry[] = [
     group: 'Operasional',
     icon: ShoppingBag,
     ownerOnly: true,
+  },
+  {
+    to: '/work-orders',
+    label: 'Servis & Work Order',
+    group: 'Operasional',
+    icon: Wrench,
+    module: 'finance',
   },
   {
     to: '/printer',

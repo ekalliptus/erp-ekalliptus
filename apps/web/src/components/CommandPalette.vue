@@ -15,6 +15,7 @@ import {
   ShoppingBag,
   Store,
   Users,
+  Wrench,
   X,
 } from 'lucide-vue-next';
 import { computed, onUnmounted, ref, useId, watch, type Component } from 'vue';
@@ -134,6 +135,16 @@ const items = computed<PaletteItem[]>(() => {
       hint: 'Pesanan masuk dari form ekalliptus.com & follow-up WhatsApp',
       path: '/website-orders',
       icon: ShoppingBag,
+    });
+  }
+  if (hasPermission(perms, 'finance', 'view')) {
+    list.push({
+      id: 'nav-work-orders',
+      group: 'Navigasi',
+      label: 'Servis & Work Order',
+      hint: 'Unit servis yang diterima, diagnosa, dan penagihannya',
+      path: '/work-orders',
+      icon: Wrench,
     });
   }
   if (hasPermission(perms, 'printer', 'view')) {

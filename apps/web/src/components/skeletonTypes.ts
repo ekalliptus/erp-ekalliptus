@@ -7,6 +7,7 @@ export type ModuleSkeletonVariant =
   | 'portfolio'
   | 'blog'
   | 'website-orders'
+  | 'work-orders'
   | 'printer'
   | 'ai'
   | 'rbac'

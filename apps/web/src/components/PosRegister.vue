@@ -7,26 +7,49 @@ import {
   type PosCartItem,
   type PosPaymentMethod,
 } from '@ekalliptus/contracts/pos';
+import { servicePriceRange, type PercentBasis } from '@ekalliptus/contracts/service-pricing';
 import { useMutation, useQueryClient } from '@tanstack/vue-query';
 import { Banknote, Camera, ChevronDown, ChevronUp, Landmark, Minus, Pencil, Plus, QrCode, Search, ShoppingBag, SlidersHorizontal, Smartphone, Trash2, Wrench, X } from 'lucide-vue-next';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { ErrorState } from '../components/StateViews.ts';
 import PosCustomPriceDialog from './PosCustomPriceDialog.vue';
+import PosIntakeDialog from './PosIntakeDialog.vue';
 import PosPaymentDialog from './PosPaymentDialog.vue';
-import { erpApi, type FinanceAccount, type PosCatalogProduct, type PosSaleRow } from '../lib/api.ts';
+import PosServiceDialog from './PosServiceDialog.vue';
+import { ApiError, erpApi, type FinanceAccount, type PosCatalogProduct, type PosSaleRow, type WorkOrderRow } from '../lib/api.ts';
 import { formatRupiah } from '../lib/format.ts';
+import {
+  createRequestIdKeeper,
+  intakePayload,
+  isWorkOrderCart,
+  opensServiceDialog,
+  priceConflict,
+  repriceCart,
+  serviceCartLine,
+  toServiceDefinition,
+  workOrderBlocker,
+  workOrderItems,
+  type IntakeForm,
+  type RegisterLine,
+  type ServiceLine,
+} from '../lib/serviceOrders.ts';
 
 const TILE_PAGE_SIZE = 60;
 
-const props = defineProps<{
-  products: PosCatalogProduct[];
-  accounts: FinanceAccount[];
-  warehouseId: string | null;
-  canCreate: boolean;
-  canManageCatalog?: boolean;
-  loading: boolean;
-  loadError: string | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    products: PosCatalogProduct[];
+    accounts: FinanceAccount[];
+    warehouseId: string | null;
+    canCreate: boolean;
+    canManageCatalog?: boolean;
+    loading: boolean;
+    loadError: string | null;
+    /** What a percent option is a percent of, as the catalog sends it. */
+    percentBasis?: PercentBasis;
+  }>(),
+  { percentBasis: 'base' },
+);
 
 const emit = defineEmits<{
   (event: 'retry'): void;
@@ -85,7 +108,8 @@ function stockPercent(p: PosCatalogProduct): number {
 }
 
 // ---------- Cart ----------
-const cart = ref<PosCartItem[]>([]);
+// A line of a job keeps its options in `service`; those lines are charged through a work order.
+const cart = ref<RegisterLine[]>([]);
 const mobileCartOpen = ref(false);
 const cartError = ref<string | null>(null);
 const customPriceTarget = ref<PosCatalogProduct | null>(null);
@@ -182,8 +206,62 @@ function addProduct(p: PosCatalogProduct) {
     customPriceTarget.value = p;
     return;
   }
+  if (opensServiceDialog(p)) {
+    serviceTarget.value = { product: p, key: null, line: null };
+    return;
+  }
   addCatalogLine(p, 0, '');
 }
+
+// ---------- Jobs with options ----------
+const serviceTarget = ref<{ product: PosCatalogProduct; key: string | null; line: ServiceLine | null } | null>(null);
+/** The intake form of the order being taken in. */
+const intake = ref<{ mode: 'checkout' | 'diagnosis'; lines: ServiceLine[]; total: number; estimate: { min: number; max: number } | null } | null>(null);
+const pendingIntake = ref<IntakeForm | null>(null);
+/** Set when the catalog changed under the cashier; the cart is priced again once it arrives. */
+const stalePrices = ref(false);
+let jobSeq = 0;
+const requestIds = createRequestIdKeeper(() => crypto.randomUUID());
+
+function confirmService(line: ServiceLine) {
+  const target = serviceTarget.value;
+  if (!target) return;
+  const product = props.products.find((p) => p.id === target.product.id) ?? target.product;
+  const key = target.key ?? `job-${++jobSeq}`;
+  const priced = serviceCartLine(product, line, props.percentBasis, key);
+  cartError.value = null;
+  cart.value = target.key ? cart.value.map((c) => (c.key === key ? priced : c)) : [...cart.value, priced];
+  flash(key);
+  serviceTarget.value = null;
+}
+
+/** The job is taken in on its own and waits for a technician; the cart is left as it is. */
+function startDiagnosis(line: ServiceLine) {
+  const target = serviceTarget.value;
+  if (!target) return;
+  const range = servicePriceRange(toServiceDefinition(target.product), props.percentBasis);
+  const parts = line.parts.reduce((sum, part) => sum + part.qty * part.unit_price, 0);
+  intake.value = { mode: 'diagnosis', lines: [line], total: 0, estimate: { min: range.min + parts, max: range.max + parts } };
+  serviceTarget.value = null;
+}
+
+function editService(item: RegisterLine) {
+  const product = props.products.find((p) => p.id === item.inventory_item_id);
+  if (!product || !item.service) {
+    emit('notice', 'error', `Jasa ${item.item_name} tidak lagi ada di katalog. Hapus baris ini dari keranjang.`);
+    return;
+  }
+  serviceTarget.value = { product, key: item.key, line: item.service };
+}
+
+watch(
+  () => props.products,
+  (products) => {
+    if (!stalePrices.value) return;
+    stalePrices.value = false;
+    cart.value = repriceCart(cart.value, products, props.percentBasis);
+  },
+);
 
 function confirmCustomPrice(payload: {
   extraPrice: number;
@@ -255,7 +333,7 @@ function submitSearch() {
 
 // A scanner types the code and presses Enter, whatever field has the focus.
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && mobileCartOpen.value && !paying.value && !customPriceTarget.value && !editingCartAddon.value) {
+  if (e.key === 'Escape' && mobileCartOpen.value && !paying.value && !customPriceTarget.value && !editingCartAddon.value && !serviceTarget.value && !intake.value) {
     mobileCartOpen.value = false;
     return;
   }
@@ -314,7 +392,36 @@ function openPayment(method: PosPaymentMethod) {
   cartError.value = null;
   lowStockAlerts.value = [];
   paymentMethod.value = method;
+
+  // A cart with a job in it is charged through a work order, which needs who brought the unit in.
+  if (isWorkOrderCart(cart.value)) {
+    const blocker = workOrderBlocker(cart.value);
+    if (blocker) {
+      cartError.value = blocker;
+      emit('notice', 'error', blocker);
+      return;
+    }
+    intake.value = { mode: 'checkout', lines: [], total: totals.value.totalAmount, estimate: null };
+    return;
+  }
   paying.value = true;
+}
+
+function closeIntake() {
+  intake.value = null;
+  pendingIntake.value = null;
+}
+
+/** The unit is taken in: a job that costs nothing is closed at once, the rest moves on to payment. */
+function submitIntake(form: IntakeForm) {
+  pendingIntake.value = form;
+  if (intake.value?.mode === 'checkout' && totals.value.totalAmount > 0) {
+    intake.value = null;
+    paying.value = true;
+    return;
+  }
+  // The form stays up, disabled, until the order is saved: it still says which mode this is.
+  saleMut.mutate(0);
 }
 
 /** The account the money of a method goes to; null when none of the right kind is active. */
@@ -333,10 +440,35 @@ function methodBlocked(method: PosPaymentMethod): string | null {
   return null;
 }
 
+type Booked = { sale: PosSaleRow | null; low_stock_alerts: Array<{ name: string; sku: string; qty: number }>; work_order?: WorkOrderRow };
+
 const saleMut = useMutation({
-  // The dialog only opens for a method that has an account, so there is always one here.
-  mutationFn: (paidAmount: number) =>
-    erpApi.finance.createPosSale({
+  mutationFn: (paidAmount: number): Promise<Booked> => {
+    // A cart with a job, or a job waiting for diagnosis, goes on a work order.
+    if (pendingIntake.value) {
+      const diagnosis = intake.value?.mode === 'diagnosis';
+      const items = diagnosis ? { lines: intake.value!.lines, parts: [] } : workOrderItems(cart.value);
+      // One request id per submission, so a retry is not booked twice.
+      const submission = JSON.stringify([paymentMethod.value, items, pendingIntake.value]);
+      return erpApi.finance.createWorkOrder({
+        request_id: requestIds.idFor(submission),
+        status: diagnosis ? 'pending_diagnosis' : 'in_progress',
+        ...intakePayload(pendingIntake.value),
+        ...items,
+        // A job that comes to nothing is closed without a payment.
+        checkout:
+          diagnosis || totals.value.totalAmount === 0
+            ? undefined
+            : {
+                account_id: accountId.value ?? '',
+                payment_method: paymentMethod.value,
+                paid_amount: paidAmount,
+                warehouse_id: props.warehouseId,
+                expected_total: totals.value.totalAmount,
+              },
+      }) as Promise<Booked>;
+    }
+    return erpApi.finance.createPosSale({
       warehouse_id: props.warehouseId,
       account_id: accountId.value ?? '',
       payment_method: paymentMethod.value,
@@ -349,18 +481,48 @@ const saleMut = useMutation({
         qty: c.qty,
         unit_price: c.unit_price,
       })),
-    }),
+    }) as Promise<Booked>;
+  },
   onSuccess: (res) => {
     const sale = res.sale;
     lowStockAlerts.value = res.low_stock_alerts ?? [];
     cartError.value = null;
-    cart.value = [];
+    const diagnosis = intake.value?.mode === 'diagnosis';
+    const order = res.work_order;
+    cart.value = diagnosis ? cart.value : [];
+    intake.value = null;
+    pendingIntake.value = null;
+    requestIds.reset();
     paying.value = false;
     mobileCartOpen.value = false;
     void qc.invalidateQueries({ queryKey: ['finance'] });
-    emit('paid', sale, lowStockAlerts.value);
+    void qc.invalidateQueries({ queryKey: ['work-orders'] });
+    if (order) {
+      const estimate =
+        diagnosis && Number(order.estimate_min) !== Number(order.estimate_max)
+          ? ` Perkiraan ${formatRupiah(order.estimate_min)} sampai ${formatRupiah(order.estimate_max)}.`
+          : '';
+      emit('notice', 'success', `Work order ${order.wo_number} tersimpan.${estimate}`);
+    }
+    if (sale) emit('paid', sale, lowStockAlerts.value);
   },
   onError: (err: unknown) => {
+    paying.value = false;
+    const conflict = err instanceof ApiError ? priceConflict(err.details) : null;
+    if (conflict) {
+      // The catalog moved on: the cashier sees the new prices before paying again.
+      stalePrices.value = true;
+      pendingIntake.value = null;
+      intake.value = null;
+      emit('notice', 'error', `Harga berubah sejak dihitung, katalog sekarang ${formatRupiah(conflict.actual)}. Katalog dimuat ulang, periksa keranjang lalu bayar lagi.`);
+      emit('retry');
+      return;
+    }
+    if (pendingIntake.value) {
+      // The order was not taken in, so the form is shown again rather than reused.
+      pendingIntake.value = null;
+      intake.value = null;
+    }
     emit('notice', 'error', err instanceof Error ? err.message : 'Gagal menyimpan penjualan.');
   },
 });
@@ -663,6 +825,7 @@ onUnmounted(() => {
           v-for="item in cart"
           :key="item.key"
           data-pos-cart-row
+          :data-pos-service-line="item.service ? '' : undefined"
           class="flex flex-col gap-2 px-4 py-3 transition-colors"
           :class="flashKey === item.key ? 'bg-accent-soft' : ''"
         >
@@ -673,8 +836,21 @@ onUnmounted(() => {
               <p v-if="item.custom_addon && item.custom_addon > 0" class="mt-0.5 text-[11px] tabular-nums text-text-muted">
                 Patokan {{ formatRupiah(item.base_price ?? 0) }} + {{ formatRupiah(item.custom_addon) }}
               </p>
+              <p v-if="item.service?.summary" data-pos-cart-options class="mt-0.5 text-[11px] leading-snug text-text-secondary">
+                {{ item.service.summary }}
+              </p>
+              <p v-if="item.service?.error" class="mt-0.5 text-[11px] font-semibold text-danger" role="alert">{{ item.service.error }}</p>
             </div>
             <div class="flex shrink-0 items-center gap-0.5">
+              <button
+                v-if="item.service"
+                type="button"
+                class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-text-muted hover:bg-accent-soft hover:text-accent"
+                :aria-label="`Ubah opsi ${item.item_name}`"
+                @click="editService(item)"
+              >
+                <Pencil class="h-4 w-4" aria-hidden="true" />
+              </button>
               <button
                 v-if="item.allow_custom_price"
                 type="button"
@@ -690,7 +866,7 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="flex items-center justify-between gap-3">
-            <div class="flex shrink-0 items-center gap-1" role="group" :aria-label="`Jumlah ${item.item_name}`">
+            <div v-if="!item.service" class="flex shrink-0 items-center gap-1" role="group" :aria-label="`Jumlah ${item.item_name}`">
               <button type="button" class="flex h-11 w-11 items-center justify-center rounded-lg border border-border-strong text-text-primary hover:border-accent" :aria-label="`Kurangi ${item.item_name}`" @click="setQty(item.key, item.qty - 1)">
                 <Minus class="h-5 w-5" aria-hidden="true" />
               </button>
@@ -699,6 +875,9 @@ onUnmounted(() => {
                 <Plus class="h-5 w-5" aria-hidden="true" />
               </button>
             </div>
+            <p v-else class="text-xs text-text-secondary">
+              Satu jasa<template v-if="item.service?.parts.length">, {{ item.service.parts.length }} sparepart</template><template v-if="item.service?.customer_supplied_part">, sparepart dari customer</template>
+            </p>
             <p data-pos-cart-subtotal class="min-w-0 truncate text-right font-mono text-base font-semibold tabular-nums text-text-primary">{{ formatRupiah(item.unit_price * item.qty) }}</p>
           </div>
         </li>
@@ -725,6 +904,29 @@ onUnmounted(() => {
         </div>
       </div>
     </section>
+
+    <PosServiceDialog
+      v-if="serviceTarget"
+      :key="`${serviceTarget.product.id}-${serviceTarget.key ?? 'new'}`"
+      :product="serviceTarget.product"
+      :basis="percentBasis"
+      :parts="products"
+      :initial="serviceTarget.line"
+      :mode="serviceTarget.key ? 'edit' : 'add'"
+      @close="serviceTarget = null"
+      @confirm="confirmService"
+      @diagnosis="startDiagnosis"
+    />
+
+    <PosIntakeDialog
+      v-if="intake"
+      :mode="intake.mode"
+      :total="intake.total"
+      :estimate="intake.estimate"
+      :busy="saleMut.isPending.value"
+      @close="closeIntake"
+      @submit="submitIntake"
+    />
 
     <PosCustomPriceDialog
       v-if="customPriceTarget"

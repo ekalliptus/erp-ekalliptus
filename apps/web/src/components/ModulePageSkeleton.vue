@@ -19,6 +19,7 @@ const resolvedLabel = computed(() => {
   if (props.variant === 'payroll') return 'Memuat modul Payroll MyEkalliptus...';
   if (props.variant === 'blog') return 'Memuat modul Blog & Artikel MyEkalliptus...';
   if (props.variant === 'website-orders') return 'Memuat Pesanan Website MyEkalliptus...';
+  if (props.variant === 'work-orders') return 'Memuat Work Order Servis MyEkalliptus...';
   return `Memuat modul ${props.variant}...`;
 });
 </script>

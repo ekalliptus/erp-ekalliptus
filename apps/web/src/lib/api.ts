@@ -7,6 +7,7 @@ import type {
   PortfolioPriceType,
   RoleCode,
 } from '@ekalliptus/contracts';
+import type { PercentBasis } from '@ekalliptus/contracts/service-pricing';
 import { WEB_APP_BUILD_NUMBER, WEB_APP_VERSION } from './appVersion.ts';
 import { clearAccessTokenCache, getAccessToken } from './auth.ts';
 import { websiteOrdersPath } from './websiteOrders.ts';
@@ -414,6 +415,134 @@ export interface PosCatalogProduct {
   allow_custom_price?: boolean;
   stocks_by_warehouse: Record<string, number>;
   total_stock: number;
+  /** From release 1.3.8; absent on an older API. For a service, `sell_price` is its base labor price. */
+  base_minutes?: number;
+  difficulty_points?: number;
+  diagnosis_required?: boolean;
+  service_category?: { code: string; name: string } | null;
+  modifier_groups?: PosModifierGroup[];
+}
+
+export interface PosModifierOption {
+  id: string;
+  code?: string;
+  name: string;
+  adjustment_type: 'fixed' | 'percent';
+  amount: string;
+  percent_bp: number;
+  extra_minutes: number;
+  difficulty_points: number;
+  is_default: boolean;
+  /** Only in the Owner list (`GET /api/finance/pos/modifier-groups`); the catalog sends active ones. */
+  is_active?: boolean;
+}
+
+export interface PosModifierGroup {
+  id: string;
+  code?: string;
+  name: string;
+  scope?: 'global' | 'service';
+  selection: 'single' | 'multi';
+  required: boolean;
+  max_select: number | null;
+  is_active?: boolean;
+  options: PosModifierOption[];
+}
+
+export type WorkOrderStatus = 'pending_diagnosis' | 'in_progress' | 'ready' | 'invoiced' | 'cancelled';
+
+export interface WorkOrderModifierRow {
+  modifier_option_id: string | null;
+  group_name: string;
+  option_name: string;
+  adjustment_type: 'fixed' | 'percent';
+  amount: string;
+  percent_bp: number;
+  price_delta: string;
+  extra_minutes: number;
+  difficulty_points: number;
+}
+
+export interface WorkOrderItemRow {
+  id: string;
+  line_kind: 'service_labor' | 'sparepart';
+  inventory_item_id: string | null;
+  labor_item_id: string | null;
+  sku: string | null;
+  item_name: string;
+  qty: number;
+  base_price: string;
+  unit_price: string;
+  line_total: string;
+  customer_supplied_part: boolean;
+  minutes: number;
+  difficulty_points: number;
+  technician_note: string | null;
+  modifiers: WorkOrderModifierRow[];
+}
+
+export interface WorkOrderRow {
+  id: string;
+  wo_number: string;
+  status: WorkOrderStatus;
+  customer_name: string;
+  customer_phone: string | null;
+  device_label: string;
+  device_serial: string | null;
+  complaint: string;
+  received_with: string | null;
+  technician_id: string | null;
+  technician_name: string | null;
+  created_by_name: string | null;
+  estimate_min: string;
+  estimate_max: string;
+  total_amount: string;
+  total_minutes: number;
+  difficulty_points: number;
+  sale_id: string | null;
+  sale_number: string | null;
+  cancel_reason: string | null;
+  created_at: string;
+  updated_at: string;
+  invoiced_at: string | null;
+  items: WorkOrderItemRow[];
+}
+
+export interface WorkOrderLineInput {
+  service_id: string;
+  option_ids: string[];
+  customer_supplied_part: boolean;
+  technician_note: string | null;
+  parts: Array<{ inventory_item_id: string; qty: number }>;
+}
+
+export interface WorkOrderCheckoutInput {
+  account_id: string;
+  payment_method: PosPaymentMethod;
+  paid_amount: number | null;
+  warehouse_id: string | null;
+  expected_total: number;
+}
+
+export interface WorkOrderCreateInput {
+  request_id?: string;
+  status: 'in_progress' | 'pending_diagnosis';
+  customer_name: string;
+  customer_phone: string | null;
+  device_label: string;
+  device_serial: string | null;
+  complaint: string;
+  received_with: string | null;
+  technician_id?: string | null;
+  lines: WorkOrderLineInput[];
+  parts: Array<{ inventory_item_id: string; qty: number }>;
+  checkout?: WorkOrderCheckoutInput;
+}
+
+export interface WorkOrderPaidResponse {
+  work_order: WorkOrderRow;
+  sale: PosSaleRow | null;
+  low_stock_alerts: Array<{ name: string; sku: string; qty: number }>;
 }
 
 export interface PosCatalogItemCreateInput {
@@ -450,6 +579,8 @@ export interface PosCatalogResponse {
   default_warehouse_id: string | null;
   accounts: FinanceAccount[];
   products: PosCatalogProduct[];
+  /** What a percent option is a percent of; absent before release 1.3.8. */
+  percent_basis?: PercentBasis;
 }
 
 export interface PosSaleItemRow {
@@ -463,6 +594,9 @@ export interface PosSaleItemRow {
   unit_price: string;
   unit_cost: string;
   line_total: string;
+  /** Set when the line was charged through a work order; its options follow. */
+  work_order_item_id?: string | null;
+  modifiers?: WorkOrderModifierRow[];
 }
 
 export interface PosSaleRow {
@@ -1495,6 +1629,51 @@ export const erpApi = {
       apiFetch<{ sale: PosSaleRow }>(`/api/finance/pos/sales/${id}/void`, {
         method: 'POST',
         body: JSON.stringify({ reason: reason ?? null }),
+      }),
+    createWorkOrder: (body: WorkOrderCreateInput) =>
+      apiFetch<WorkOrderPaidResponse>('/api/finance/pos/work-orders', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    invoiceWorkOrder: (
+      id: string,
+      body: {
+        lines: WorkOrderLineInput[];
+        parts: Array<{ inventory_item_id: string; qty: number }>;
+        checkout?: WorkOrderCheckoutInput | null;
+      },
+    ) =>
+      apiFetch<WorkOrderPaidResponse>(`/api/finance/pos/work-orders/${id}/invoice`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    setWorkOrderStatus: (id: string, status: 'in_progress' | 'ready' | 'cancelled', cancel_reason?: string | null) =>
+      apiFetch<{ work_order: WorkOrderRow }>(`/api/finance/pos/work-orders/${id}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ status, cancel_reason: cancel_reason ?? null }),
+      }),
+    workOrder: (id: string) =>
+      apiFetch<{ work_order: WorkOrderRow }>(`/api/finance/pos/work-orders/${id}`),
+    workOrders: (status: string, offset = 0) =>
+      apiFetch<{ work_orders: WorkOrderRow[]; has_more: boolean }>(
+        `/api/finance/pos/work-orders?status=${encodeURIComponent(status)}&limit=30&offset=${offset}`,
+      ),
+    modifierGroups: () =>
+      apiFetch<{ groups: PosModifierGroup[] }>('/api/finance/pos/modifier-groups'),
+    updateModifierOption: (
+      id: string,
+      body: {
+        name?: string;
+        amount?: number;
+        percent_bp?: number;
+        extra_minutes?: number;
+        difficulty_points?: number;
+        is_active?: boolean;
+      },
+    ) =>
+      apiFetch<{ option: PosModifierOption }>(`/api/finance/pos/modifier-options/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
       }),
   },
 
