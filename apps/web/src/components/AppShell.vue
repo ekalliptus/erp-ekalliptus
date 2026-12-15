@@ -17,6 +17,7 @@ import {
   Printer,
   Radio,
   ShieldCheck,
+  ShoppingBag,
   Store,
   Users,
   X,
@@ -46,6 +47,7 @@ interface NavEntry {
     | '/payroll'
     | '/portfolio'
     | '/blog'
+    | '/website-orders'
     | '/printer'
     | '/ai'
     | '/rbac'
@@ -54,6 +56,7 @@ interface NavEntry {
   label: string;
   group: 'Operasional' | 'Kontrol';
   icon: typeof LayoutDashboard;
+  ownerOnly?: boolean;
   module?:
     | 'finance'
     | 'inventory'
@@ -98,6 +101,13 @@ const NAV_ENTRIES: NavEntry[] = [
     group: 'Operasional',
     icon: FileText,
     module: 'blog',
+  },
+  {
+    to: '/website-orders',
+    label: 'Pesanan Website',
+    group: 'Operasional',
+    icon: ShoppingBag,
+    ownerOnly: true,
   },
   {
     to: '/printer',
@@ -154,6 +164,7 @@ const mobileCloseRef = ref<HTMLButtonElement | null>(null);
 
 const visibleNav = computed(() =>
   NAV_ENTRIES.filter((entry) => {
+    if (entry.ownerOnly) return props.me.role === 'owner';
     if (!entry.module) return true;
     return hasPermission(props.me.permissions, entry.module, 'view');
   }),

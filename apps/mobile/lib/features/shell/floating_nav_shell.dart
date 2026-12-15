@@ -17,6 +17,7 @@ import '../common/theme_transition.dart';
 import '../printer/printer_providers.dart';
 import '../profile/profile_models.dart';
 import '../profile/profile_screen.dart';
+import '../website_orders/website_orders_screen.dart';
 
 /// Identifies the floating dock, so a test can measure what it covers.
 const _dockKey = ValueKey('floating-nav-dock');
@@ -269,6 +270,20 @@ class _FloatingNavShellState extends ConsumerState<FloatingNavShell> {
                     onTap: () {
                       Navigator.of(ctx).pop();
                       _navigateToDestination(context, ErpDestination.printer);
+                    },
+                  ),
+                ),
+              if (profile.roleCode == 'owner')
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: ErpListRowCard(
+                    leadingIcon: Icons.language,
+                    title: 'Pesanan Website',
+                    subtitle: 'Pesanan masuk dari formulir website',
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      context.go(websiteOrdersRoute);
                     },
                   ),
                 ),

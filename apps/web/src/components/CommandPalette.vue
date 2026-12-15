@@ -12,6 +12,7 @@ import {
   Printer,
   Search,
   ShieldCheck,
+  ShoppingBag,
   Store,
   Users,
   X,
@@ -123,6 +124,16 @@ const items = computed<PaletteItem[]>(() => {
       hint: 'Tulis, edit rich HTML, & publikasikan artikel ekalliptus.com/id/blog',
       path: '/blog',
       icon: FileText,
+    });
+  }
+  if (props.me.role === 'owner') {
+    list.push({
+      id: 'nav-website-orders',
+      group: 'Navigasi',
+      label: 'Pesanan Website',
+      hint: 'Pesanan masuk dari form ekalliptus.com & follow-up WhatsApp',
+      path: '/website-orders',
+      icon: ShoppingBag,
     });
   }
   if (hasPermission(perms, 'printer', 'view')) {

@@ -12,7 +12,7 @@ use crate::http::handlers::{
     portfolio_public, print_device_tokens, print_device_whatsapp, print_devices, print_job_approvals, print_job_files,
     print_job_finances, print_job_options, print_job_rejections, print_job_reprints, print_jobs, print_maintenance,
     print_pricing, profile, rbac_employees, rbac_employees_delete, rbac_employees_update, rbac_lists, rbac_roles,
-    rbac_system_reset, realtime, site_public,
+    rbac_system_reset, realtime, site_public, website_orders,
 };
 use crate::http::permissions::require_permission;
 
@@ -29,7 +29,9 @@ pub fn routes(route: &mut Router) {
         route
             .post("/consult", site_public::consult_chat)
             .middleware(Timeout::after(90.seconds()));
-        route.post("/order", site_public::create_order);
+        route
+            .post("/order", site_public::create_order)
+            .middleware(notifications::dispatch_after_mutation);
         route.post("/consult/admin", site_public::consult_admin_handoff);
         route.post("/consult/send", site_public::consult_send);
         route.post("/consult/replies", site_public::consult_replies);
@@ -110,6 +112,7 @@ pub fn routes(route: &mut Router) {
                     .middleware(require_permission("attendance:view"));
             });
             route.get("/me", me::show);
+            route.get("/website-orders", website_orders::index);
             route.post("/me/username", auth_onboarding::set_username);
             route.get("/me/profile-summary", profile::show);
             route.patch("/me/profile", profile::update);

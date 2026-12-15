@@ -301,6 +301,14 @@ class ApiClient {
     return rows.map(NotificationEntry.fromJson).toList();
   }
 
+  /// Satu halaman pesanan dari formulir website, terbaru dulu (khusus Owner).
+  Future<Map<String, dynamic>> fetchWebsiteOrders({int limit = 30, int offset = 0}) {
+    return _request<Map<String, dynamic>>(
+      'GET',
+      '/api/website-orders?limit=$limit&offset=$offset',
+    );
+  }
+
   Future<void> markAllNotificationsRead() async {
     await _request<dynamic>('POST', '/api/notifications/read-all');
   }

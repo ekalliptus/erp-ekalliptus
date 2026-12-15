@@ -75,8 +75,8 @@ async fn guards_reject_disallowed_origin_wrong_content_type_and_oversized_body(a
 }
 
 #[laravel::test]
-async fn order_validates_inputs_and_fails_closed_without_web_supabase_credentials(app: Application) {
-    // Oversized name -> 400 BEFORE checking Supabase credentials
+async fn order_rejects_invalid_fields_before_storage(app: Application) {
+    // Oversized name
     app.post(SITE_ORDER)
         .header("origin", ORIGIN)
         .header("cf-ray", "test-ray")
@@ -106,81 +106,116 @@ async fn order_validates_inputs_and_fails_closed_without_web_supabase_credential
         .assert_bad_request()
         .assert_exact_json(json!({ "success": false, "error": "Nomor WhatsApp tidak valid" }));
 
-    // Valid order without WEB_SUPABASE_* -> 503 fail-closed
+    let mut invalid = order();
+    invalid["request_id"] = json!("not-a-uuid");
     app.post(SITE_ORDER)
         .header("origin", ORIGIN)
-        .header("cf-ray", "test-ray")
-        .header("cf-connecting-ip", "198.51.100.12")
-        .json(json!({
-            "customer_name": "Budi Santoso",
-            "description": "Butuh landing page ekspor kopi",
-            "whatsapp": "0819-9990-0306",
-            "service_type": "web"
-        }))
+        .json(invalid)
         .await
-        .assert_status(StatusCode::SERVICE_UNAVAILABLE);
+        .assert_bad_request();
 }
 
-#[laravel::test(app = with_web_site)]
-async fn order_inserts_into_web_supabase_normalizes_whatsapp_and_creates_lead(app: Application) {
-    let seen_order = Arc::new(Mutex::new(None::<Value>));
-    let seen_lead = Arc::new(Mutex::new(None::<Value>));
-    let seen_order_c = Arc::clone(&seen_order);
-    let seen_lead_c = Arc::clone(&seen_lead);
+fn order() -> Value {
+    json!({
+        "request_id": "11111111-1111-4111-8111-111111111111",
+        "customer_name": " Siti Rahma ",
+        "description": "Butuh website katalog produk ekspor lengkap",
+        "whatsapp": "0819-9990-0306",
+        "service_type": "web"
+    })
+}
 
-    let fake = client::fake()
-        .with(
-            "web-supabase.example.test/rest/v1/orders*",
-            move |req: &client::Request| {
-                let body = req.data();
-                *seen_order_c.lock().expect("lock") = Some(body);
-                client::response()
-                    .status(201)
-                    .json(json!([{ "id": "11111111-1111-4111-8111-111111111111" }]))
-            },
-        )
-        .with(
-            "web-supabase.example.test/rest/v1/leads*",
-            move |req: &client::Request| {
-                let body = req.data();
-                *seen_lead_c.lock().expect("lock") = Some(body);
-                client::response().status(201).json(json!([]))
-            },
-        );
+#[laravel::test(app = support::with_sessions)]
+async fn website_orders_are_private_and_retries_do_not_duplicate_the_order_or_notification(
+    app: Application,
+) -> laravel::Result<()> {
+    db::query!("INSERT INTO roles (code, name) VALUES ('owner', 'Owner'), ('staff', 'Staff')")
+        .insert()
+        .await?;
+    db::query!("INSERT INTO employees (role_id, auth_user_id, employee_code, full_name, email, is_active)
+        SELECT r.id, u.uid, u.uid, u.uid, u.uid || '@example.test', u.active
+        FROM (VALUES ('owner','boss',true), ('owner','inactive',false), ('staff','shop',true)) AS u(role_code, uid, active)
+        JOIN roles r ON r.code = u.role_code").insert().await?;
+    let owner = support::session_token("boss").await;
+    let staff = support::session_token("shop").await;
+    let path = "/api/website-orders";
+    app.get(path).await.assert_unauthorized();
+    app.get(path).token(&staff).await.assert_status(StatusCode::FORBIDDEN);
+    app.get(path)
+        .token(&owner)
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({"orders": [], "has_more": false}));
 
-    let res = app
-        .post(SITE_ORDER)
+    let res = app.post(SITE_ORDER).header("origin", ORIGIN).json(order()).await;
+    res.assert_ok().assert_header("cache-control", "no-store");
+    let id = res.json()["data"]["orderId"].as_str().unwrap().to_owned();
+    assert!(app::http::handlers::site_public::is_valid_uuid_v4(&id));
+    assert_ne!(id, order()["request_id"]);
+    res.assert_exact_json(json!({"success": true, "data": {
+        "orderId": id, "customerName": "Siti Rahma", "whatsapp": "6281999900306", "serviceType": "web"
+    }}));
+    let retry = app.post(SITE_ORDER).header("origin", ORIGIN).json(order()).await;
+    retry.assert_ok().assert_exact_json(res.json().clone());
+    let mut changed = order();
+    changed["customer_name"] = json!("Another customer");
+    app.post(SITE_ORDER)
         .header("origin", ORIGIN)
-        .header("cf-ray", "test-ray")
-        .header("cf-connecting-ip", "198.51.100.20")
-        .json(json!({
-            "customer_name": "Siti Rahma",
-            "description": "Butuh website katalog produk ekspor lengkap",
-            "whatsapp": "0819-9990-0306",
-            "service_type": "web"
-        }))
-        .await;
+        .json(changed)
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    app.assert_database_count("website_orders", 1).await;
+    app.assert_database_count("audit_logs", 1).await;
+    app.assert_database_has(
+        "audit_logs",
+        json!({"module":"website_orders", "action":"create", "entity_id":id}),
+    )
+    .await;
+    app.assert_database_count("notifications", 1).await;
+    app.assert_database_has(
+        "notifications",
+        json!({"recipient_auth_user_id":"boss", "event_type":"website_order_created", "entity_id":id}),
+    )
+    .await;
 
-    res.assert_ok().assert_exact_json(json!({
-        "success": true,
-        "data": {
-            "orderId": "11111111-1111-4111-8111-111111111111",
-            "customerName": "Siti Rahma",
-            "whatsapp": "6281999900306",
-            "serviceType": "web"
-        }
-    }));
+    let listing = app.get(path).token(&owner).await;
+    listing.assert_ok().assert_header("cache-control", "no-store");
+    let listed = &listing.json()["orders"][0];
+    assert_eq!(listed["id"], id);
+    assert_eq!(listed["customer_name"], "Siti Rahma");
+    assert_eq!(listed["whatsapp"], "6281999900306");
+    assert_eq!(listed["description"], order()["description"]);
+    assert_eq!(listed["service_type"], "website");
+    // ISO 8601 in UTC, which the Android and web apps parse with DateTime.parse and new Date().
+    let created_at = listed["created_at"].as_str().expect("created_at");
+    assert!(
+        created_at.len() == 24 && created_at.ends_with('Z') && created_at.as_bytes()[10] == b'T',
+        "expected ISO 8601 in UTC, got {created_at}"
+    );
+    assert!(listed.get("request_id").is_none());
 
-    let order_payload = seen_order.lock().expect("lock").clone().expect("order sent");
-    assert_eq!(order_payload["service_type"], "website");
-    assert_eq!(order_payload["whatsapp"], "6281999900306");
-    assert!(order_payload["price"].is_null());
-
-    let lead_payload = seen_lead.lock().expect("lock").clone().expect("lead sent");
-    assert_eq!(lead_payload["source"], "direct_order");
-    assert_eq!(lead_payload["service_interest"], "website");
-    assert_eq!(lead_payload["order_id"], "11111111-1111-4111-8111-111111111111");
-    fake.assert_sent_count(2);
+    // A cached form without a request id must still work during the rollout.
+    let mut legacy = order();
+    legacy.as_object_mut().unwrap().remove("request_id");
+    legacy["service_type"] = json!("maintenance");
+    app.post(SITE_ORDER)
+        .header("origin", ORIGIN)
+        .json(legacy)
+        .await
+        .assert_ok();
+    db::query!("UPDATE website_orders SET created_at = '2020-01-01' WHERE service_type = 'website'")
+        .update()
+        .await?;
+    let first = app.get("/api/website-orders?limit=1").token(&owner).await;
+    first.assert_ok();
+    assert_eq!(first.json()["has_more"], true);
+    assert_eq!(first.json()["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(first.json()["orders"][0]["service_type"], "maintenance");
+    let second = app.get("/api/website-orders?limit=1&offset=1").token(&owner).await;
+    second.assert_ok();
+    assert_eq!(second.json()["orders"][0]["id"], id);
+    assert_eq!(second.json()["has_more"], false);
+    Ok(())
 }
 
 #[laravel::test(app = with_web_site)]

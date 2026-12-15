@@ -59,6 +59,12 @@ const routes: RouteRecordRaw[] = [
     component: lazyRoute(() => import('./routes/BlogPage.vue')),
   },
   {
+    path: '/website-orders',
+    name: 'website-orders',
+    meta: { skeletonVariant: 'website-orders' },
+    component: lazyRoute(() => import('./routes/WebsiteOrdersPage.vue')),
+  },
+  {
     path: '/printer',
     name: 'printer',
     meta: { skeletonVariant: 'printer' },

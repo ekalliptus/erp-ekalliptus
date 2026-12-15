@@ -109,18 +109,7 @@ fn extract_id(value: Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Inserts a new website order row and returns its created UUID when successful.
-pub async fn insert_order(creds: &WebSupabaseCredentials, payload: &Value) -> laravel::Result<Option<String>> {
-    let res = postgrest_post(creds, "orders?select=id", "return=representation")
-        .json(payload)
-        .await?;
-    if !res.successful() {
-        return Ok(None);
-    }
-    Ok(res.json::<Value>().ok().and_then(extract_id))
-}
-
-/// Creates a CRM lead without blocking order creation or consultation handoff on failure.
+/// Creates a CRM lead without blocking consultation handoff on failure.
 pub async fn insert_lead_best_effort(creds: &WebSupabaseCredentials, payload: &Value) {
     let _ = postgrest_post(creds, "leads", "return=minimal").json(payload).await;
 }

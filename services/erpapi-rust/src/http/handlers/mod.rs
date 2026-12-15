@@ -56,3 +56,4 @@ pub mod rbac_system_reset;
 pub mod realtime;
 pub mod site_public;
 pub mod storage;
+pub mod website_orders;

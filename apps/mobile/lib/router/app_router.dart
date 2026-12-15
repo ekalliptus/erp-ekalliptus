@@ -19,6 +19,7 @@ import '../features/profile/profile_screen.dart';
 import '../features/rbac/rbac_audit_screen.dart';
 import '../features/shell/floating_nav_shell.dart';
 import '../features/splash/splash_screen.dart';
+import '../features/website_orders/website_orders_screen.dart';
 
 CustomTransitionPage<void> _fadePage(GoRouterState state, Widget child) {
   return CustomTransitionPage<void>(
@@ -106,6 +107,17 @@ final routerProvider = Provider<GoRouter>((ref) {
                     builder: (profile) => DashboardScreen(profile: profile),
                   ),
                 ),
+                routes: [
+                  GoRoute(
+                    path: 'website-orders',
+                    pageBuilder: (ctx, state) => _fadePage(
+                      state,
+                      _ProfileBoundScreen(
+                        builder: (profile) => WebsiteOrdersScreen(profile: profile),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),

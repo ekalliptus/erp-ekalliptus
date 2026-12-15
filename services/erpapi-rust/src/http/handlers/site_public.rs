@@ -3,12 +3,13 @@ use laravel::prelude::*;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
 
+use super::website_orders::{self, Recorded, WebsiteOrder};
 use crate::actions::ai_provider::AiChatMessage;
 use crate::actions::rate_limit::{check_rate_limit, client_ip};
 use crate::actions::web_supabase::{
     WebSupabaseCredentials, fetch_admin_replies, find_consultation_by_session, has_open_lead_by_whatsapp,
     insert_audit_log_best_effort, insert_consultation, insert_consultation_messages, insert_lead_best_effort,
-    insert_order, notify_admin_best_effort, update_consultation, upsert_consultation,
+    notify_admin_best_effort, update_consultation, upsert_consultation,
 };
 use crate::config::services::WebSite;
 use crate::http::handlers::ai_public::{execute_public_consult, fetch_consult_config_summary};
@@ -353,13 +354,6 @@ fn now_iso_utc() -> String {
     laravel::now().timestamp().to_string()
 }
 
-fn now_ymd_utc() -> String {
-    laravel::now()
-        .in_tz("UTC")
-        .expect("UTC timezone should exist")
-        .format("%Y-%m-%d")
-}
-
 /// `GET /api/public/site/consult`: returns eBot widget status for `ekalliptus.com`.
 pub async fn consult_status(_request: Request) -> laravel::Result<Response> {
     let summary = fetch_consult_config_summary().await?;
@@ -466,11 +460,24 @@ pub async fn consult_chat(request: Request) -> laravel::Result<Response> {
     Ok(site_json(StatusCode::OK, payload, "no-store"))
 }
 
-/// `POST /api/public/site/order`: creates a price-free website order request and CRM lead.
+/// `POST /api/public/site/order`: records a price-free order request from ekalliptus.com.
 pub async fn create_order(request: Request) -> laravel::Result<Response> {
     let body = match read_public_site_json(&request, "site-order", 10).await? {
         Ok(map) => map,
         Err(resp) => return Ok(resp),
+    };
+
+    // Sent by the order page so a retried submission is not recorded twice.
+    let request_id = match body.get("request_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if is_valid_uuid_v4(raw) => Some(raw.as_str()),
+        _ => {
+            return Ok(site_json(
+                StatusCode::BAD_REQUEST,
+                json!({ "success": false, "error": "Invalid request id" }),
+                "no-store",
+            ));
+        }
     };
 
     let Some(name_raw) = valid_text(body.get("customer_name"), 2, 120) else {
@@ -487,11 +494,11 @@ pub async fn create_order(request: Request) -> laravel::Result<Response> {
             "no-store",
         ));
     };
-    let service_key = body.get("service_type").and_then(Value::as_str).unwrap_or("");
-    let service_type = match service_key {
+    let form_service = body.get("service_type").and_then(Value::as_str).unwrap_or("");
+    let service_type = match form_service {
         "web" => "website",
         "mobile" => "mobile",
-        "maintenance" => "service_device",
+        "maintenance" => "maintenance",
         _ => {
             return Ok(site_json(
                 StatusCode::BAD_REQUEST,
@@ -515,55 +522,26 @@ pub async fn create_order(request: Request) -> laravel::Result<Response> {
         ));
     }
 
-    let Some(creds) = WebSupabaseCredentials::from_config() else {
-        return Ok(site_json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "success": false, "error": "Layanan sementara tidak tersedia. Hubungi WhatsApp." }),
-            "no-store",
-        ));
-    };
-
     let name = name_raw.trim();
     let desc = desc_raw.trim();
-    let wa = normalize_whatsapp(wa_raw);
-
-    let order_payload = json!({
-        "customer_name": name,
-        "whatsapp": wa,
-        "service_type": service_type,
-        "description": desc,
-        "price": Value::Null,
-        "scope": { "source": "web_form", "description": desc },
-        "pricing": {},
-        "status": "new",
-        "schedule_date": now_ymd_utc(),
-        "schedule_time": "10:00",
-        "delivery_method": "pickup"
-    });
-
-    let Ok(Some(order_id)) = insert_order(&creds, &order_payload).await else {
-        return Ok(site_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "success": false, "error": "Gagal membuat order" }),
-            "no-store",
-        ));
+    let order = WebsiteOrder {
+        request_id: request_id.map(str::to_owned),
+        customer_name: name.to_owned(),
+        whatsapp: normalize_whatsapp(wa_raw),
+        description: desc.to_owned(),
+        service_type: service_type.to_owned(),
     };
 
-    let short_id: String = order_id.chars().take(8).collect();
-    insert_lead_best_effort(
-        &creds,
-        &json!({
-            "name": name,
-            "whatsapp": wa,
-            "service_interest": service_type,
-            "stage": "new",
-            "source": "direct_order",
-            "order_id": order_id,
-            "estimated_value": Value::Null,
-            "notes": format!("Auto-created from order {short_id}")
-        }),
-    )
-    .await;
+    let order_id = match website_orders::record(&order).await? {
+        Recorded::New(id) | Recorded::Repeated(id) => id,
+        Recorded::Different => {
+            return Ok(site_json(
+                StatusCode::CONFLICT,
+                json!({ "success": false, "error": "Permintaan ini sudah dipakai untuk pesanan lain." }),
+                "no-store",
+            ));
+        }
+    };
 
     Ok(site_json(
         StatusCode::OK,
@@ -572,8 +550,8 @@ pub async fn create_order(request: Request) -> laravel::Result<Response> {
             "data": {
                 "orderId": order_id,
                 "customerName": name,
-                "whatsapp": wa,
-                "serviceType": service_key,
+                "whatsapp": order.whatsapp,
+                "serviceType": form_service,
             }
         }),
         "no-store",

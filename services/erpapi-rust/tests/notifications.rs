@@ -510,6 +510,45 @@ async fn fcm_dispatch_signs_rs256_groups_targets_platforms_and_prunes_dead_token
     Ok(())
 }
 
+#[laravel::test(app = with_fcm_sessions)]
+async fn public_order_pushes_only_to_owner_without_contact_details(app: Application) -> laravel::Result<()> {
+    seed_employees().await?;
+    db::query!("UPDATE roles SET code = 'owner' WHERE code = 'finance'")
+        .update()
+        .await?;
+    db::query!(
+        "INSERT INTO device_tokens (auth_user_id, token, platform) VALUES
+        ('ntf-user-a', 'owner-phone', 'flutter'), ('ntf-user-a', 'owner-browser', 'web'),
+        ('ntf-user-b', 'staff-token', 'web')"
+    )
+    .insert()
+    .await?;
+    let http = client::fake()
+        .with(
+            "oauth2.googleapis.com/token",
+            json!({"access_token":"test-token", "expires_in":3600}),
+        )
+        .with(
+            "fcm.googleapis.com/v1/projects/ekalliptus-test/messages:send",
+            json!({"name":"mock-message"}),
+        );
+    app.post("/api/public/site/order")
+        .header("origin", "https://ekalliptus.com")
+        .json(json!({"service_type":"mobile", "customer_name":"Private Name", "whatsapp":"08123456789", "description":"Private project details"}))
+        .await.assert_ok();
+    for token in ["owner-phone", "owner-browser"] {
+        http.assert_sent(|req| {
+            let body = req.data();
+            body["message"]["token"] == token
+                && body["message"]["data"]["event_type"] == "website_order_created"
+                && !body.to_string().contains("Private")
+                && !body.to_string().contains("8123456789")
+        });
+    }
+    http.assert_not_sent(|req| req.data()["message"]["token"] == "staff-token");
+    Ok(())
+}
+
 #[laravel::test(app = with_mw_fcm_sessions)]
 async fn post_mutation_middleware_auto_dispatches_fcm_when_configured(app: Application) -> laravel::Result<()> {
     let (tok_a, _) = seed_employees().await?;

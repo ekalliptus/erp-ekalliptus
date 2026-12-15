@@ -9,6 +9,7 @@ import type {
 } from '@ekalliptus/contracts';
 import { WEB_APP_BUILD_NUMBER, WEB_APP_VERSION } from './appVersion.ts';
 import { clearAccessTokenCache, getAccessToken } from './auth.ts';
+import { websiteOrdersPath } from './websiteOrders.ts';
 
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 
@@ -1335,6 +1336,22 @@ export interface PrintJobsResponse {
   summary: PrintJobsSummary;
 }
 
+export type WebsiteOrderServiceType = 'website' | 'mobile' | 'maintenance';
+
+export interface WebsiteOrderRow {
+  id: string;
+  customer_name: string;
+  whatsapp: string;
+  description: string;
+  service_type: WebsiteOrderServiceType;
+  created_at: string;
+}
+
+export interface WebsiteOrdersResponse {
+  orders: WebsiteOrderRow[];
+  has_more: boolean;
+}
+
 export const erpApi = {
   fetchMe: () => apiFetch<MeResponse>('/api/me'),
 
@@ -1848,6 +1865,10 @@ export const erpApi = {
         method: 'POST',
         body: JSON.stringify(body),
       }),
+  },
+
+  websiteOrders: {
+    list: (offset: number) => apiFetch<WebsiteOrdersResponse>(websiteOrdersPath(offset)),
   },
 
   blog: {
