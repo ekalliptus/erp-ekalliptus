@@ -1,0 +1,240 @@
+{
+  "version": 1,
+  "currency": "IDR",
+  "percent_basis": "base",
+  "categories": [
+    { "code": "hardware", "name": "Perbaikan Hardware", "sort_order": 1 },
+    { "code": "board", "name": "Mainboard & Layar Tidak Tampil", "sort_order": 2 },
+    { "code": "upgrade", "name": "Upgrade Komponen", "sort_order": 3 },
+    { "code": "software", "name": "Software & Sistem", "sort_order": 4 }
+  ],
+  "modifier_groups": [
+    {
+      "code": "device_tier", "name": "Kelas Perangkat", "scope": "global",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "standard", "name": "Laptop Standar", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "ultrabook", "name": "Ultrabook / Tipis", "adjustment_type": "percent", "amount": 0, "percent_bp": 2000, "extra_minutes": 30, "difficulty_points": 1, "is_default": false },
+        { "code": "gaming", "name": "Gaming / Workstation", "adjustment_type": "percent", "amount": 0, "percent_bp": 3000, "extra_minutes": 30, "difficulty_points": 1, "is_default": false },
+        { "code": "macbook", "name": "MacBook", "adjustment_type": "percent", "amount": 0, "percent_bp": 5000, "extra_minutes": 45, "difficulty_points": 2, "is_default": false }
+      ]
+    },
+    {
+      "code": "sla", "name": "Prioritas Pengerjaan", "scope": "global",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "regular", "name": "Reguler", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "express", "name": "Express / Ditunggu", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "location", "name": "Lokasi Layanan", "scope": "global",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "workshop", "name": "Di Workshop / Toko", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "onsite", "name": "Panggilan / Onsite Dalam Kota", "adjustment_type": "fixed", "amount": 100000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 1, "is_default": false },
+        { "code": "onsite_far", "name": "Panggilan / Onsite Luar Kota", "adjustment_type": "fixed", "amount": 150000, "percent_bp": 0, "extra_minutes": 120, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "data_backup", "name": "Backup Data", "scope": "global",
+      "selection": "multi", "required": false, "max_select": null,
+      "options": [
+        { "code": "large", "name": "Backup Data > 50 GB", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "screen_type", "name": "Jenis Layar", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "standard_bezel", "name": "Bezel Tebal Standar", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "slim_adhesive", "name": "Bezel Tipis / Slim Adhesive", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 30, "difficulty_points": 1, "is_default": false },
+        { "code": "touchscreen", "name": "Layar Touchscreen / Kaca", "adjustment_type": "fixed", "amount": 150000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 2, "is_default": false },
+        { "code": "oled_2in1", "name": "Panel OLED / 2-in-1", "adjustment_type": "fixed", "amount": 200000, "percent_bp": 0, "extra_minutes": 90, "difficulty_points": 3, "is_default": false }
+      ]
+    },
+    {
+      "code": "keyboard_mount", "name": "Tipe Pemasangan Keyboard", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "clip", "name": "Non-Tanam / Klip", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "screwed", "name": "Tanam Baut / Bongkar Mainboard", "adjustment_type": "fixed", "amount": 100000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 2, "is_default": false },
+        { "code": "riveted", "name": "Tanam Rivet / Plastik Las", "adjustment_type": "fixed", "amount": 175000, "percent_bp": 0, "extra_minutes": 120, "difficulty_points": 3, "is_default": false }
+      ]
+    },
+    {
+      "code": "keyboard_extra", "name": "Tambahan Keyboard", "scope": "service",
+      "selection": "multi", "required": false, "max_select": null,
+      "options": [
+        { "code": "backlight", "name": "Tambahan Backlight / RGB", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 20, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "port_type", "name": "Jenis Port Charger", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "cable_dc", "name": "DC Jack Kabel (Lepas-Pasang)", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "board_dc", "name": "DC Jack Solder di Mainboard", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 45, "difficulty_points": 2, "is_default": false },
+        { "code": "usb_c", "name": "Port USB-C Solder", "adjustment_type": "fixed", "amount": 100000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 3, "is_default": false }
+      ]
+    },
+    {
+      "code": "battery_access", "name": "Akses Baterai", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "external", "name": "Eksternal Lepas-Pasang (Gratis Jasa)", "adjustment_type": "fixed", "amount": -50000, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": false },
+        { "code": "internal", "name": "Internal Baut Standar", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "glued", "name": "Internal Lem / Ultrabook", "adjustment_type": "fixed", "amount": 75000, "percent_bp": 0, "extra_minutes": 45, "difficulty_points": 2, "is_default": false }
+      ]
+    },
+    {
+      "code": "component_access", "name": "Akses Komponen", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "easy", "name": "Tutup Akses Mudah", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "full", "name": "Bongkar Full Cover / Mainboard", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 30, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "storage_package", "name": "Paket Data & OS", "scope": "service",
+      "selection": "multi", "required": false, "max_select": null,
+      "options": [
+        { "code": "cloning", "name": "Cloning OS & Data", "adjustment_type": "fixed", "amount": 150000, "percent_bp": 0, "extra_minutes": 90, "difficulty_points": 1, "is_default": false },
+        { "code": "reinstall", "name": "Instal Ulang Windows", "adjustment_type": "fixed", "amount": 75000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "software_kind", "name": "Jenis Software", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "standard", "name": "Aplikasi Standar / Office", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "heavy", "name": "Software Desain / Teknik Berat", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "os_package", "name": "Paket Instalasi", "scope": "service",
+      "selection": "multi", "required": false, "max_select": null,
+      "options": [
+        { "code": "software_bundle", "name": "+ Paket Software Standar", "adjustment_type": "fixed", "amount": 35000, "percent_bp": 0, "extra_minutes": 30, "difficulty_points": 0, "is_default": false },
+        { "code": "heavy_software", "name": "+ Software Desain / Teknik Berat", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "hinge_repair", "name": "Tingkat Kerusakan Engsel", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "adjust", "name": "Setel & Pelumasan", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "rebuild_one", "name": "Cor / Rekonstruksi Dudukan 1 Sisi", "adjustment_type": "fixed", "amount": 100000, "percent_bp": 0, "extra_minutes": 120, "difficulty_points": 2, "is_default": false },
+        { "code": "rebuild_two", "name": "Cor / Rekonstruksi Dudukan 2 Sisi", "adjustment_type": "fixed", "amount": 200000, "percent_bp": 0, "extra_minutes": 240, "difficulty_points": 4, "is_default": false }
+      ]
+    },
+    {
+      "code": "board_damage", "name": "Jenis Kerusakan Mainboard", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "power_short", "name": "Short Ringan / IC Power", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "trace_bios", "name": "Kerusakan Jalur / BIOS", "adjustment_type": "fixed", "amount": 150000, "percent_bp": 0, "extra_minutes": 120, "difficulty_points": 2, "is_default": false },
+        { "code": "reball", "name": "Reball / Ganti Chipset & VGA", "adjustment_type": "fixed", "amount": 400000, "percent_bp": 0, "extra_minutes": 240, "difficulty_points": 5, "is_default": false }
+      ]
+    },
+    {
+      "code": "board_extra", "name": "Kondisi Tambahan", "scope": "service",
+      "selection": "multi", "required": false, "max_select": null,
+      "options": [
+        { "code": "liquid", "name": "Kena Cairan / Liquid Damage", "adjustment_type": "fixed", "amount": 150000, "percent_bp": 0, "extra_minutes": 120, "difficulty_points": 2, "is_default": false }
+      ]
+    },
+    {
+      "code": "bsod_fix", "name": "Penanganan BlueScreen", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "system_driver", "name": "Perbaikan Sistem & Driver", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "component_check", "name": "Cek & Ganti RAM / SSD Bermasalah", "adjustment_type": "fixed", "amount": 25000, "percent_bp": 0, "extra_minutes": 30, "difficulty_points": 1, "is_default": false },
+        { "code": "reinstall", "name": "Perlu Instal Ulang Windows", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "blackscreen_cause", "name": "Penyebab Layar Hitam", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "software_reset", "name": "Reset BIOS / Software", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "flex_cable", "name": "Kabel Fleksibel / Konektor", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 45, "difficulty_points": 1, "is_default": false },
+        { "code": "backlight_ic", "name": "Backlight / IC Backlight", "adjustment_type": "fixed", "amount": 100000, "percent_bp": 0, "extra_minutes": 90, "difficulty_points": 2, "is_default": false }
+      ]
+    },
+    {
+      "code": "nodisplay_cause", "name": "Penyebab No Display", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "contact_ram", "name": "Bersihkan Kontak / RAM", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "bios_reflash", "name": "Reflash BIOS", "adjustment_type": "fixed", "amount": 100000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 2, "is_default": false },
+        { "code": "vga_chipset", "name": "VGA / Chipset (Reball)", "adjustment_type": "fixed", "amount": 300000, "percent_bp": 0, "extra_minutes": 240, "difficulty_points": 5, "is_default": false }
+      ]
+    },
+    {
+      "code": "blank_cause", "name": "Penyebab Layar Blank", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "flex_cable", "name": "Kabel Fleksibel", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "edp_connector", "name": "Konektor / Jalur eDP", "adjustment_type": "fixed", "amount": 75000, "percent_bp": 0, "extra_minutes": 60, "difficulty_points": 2, "is_default": false },
+        { "code": "display_ic", "name": "IC Display / BIOS", "adjustment_type": "fixed", "amount": 150000, "percent_bp": 0, "extra_minutes": 120, "difficulty_points": 3, "is_default": false }
+      ]
+    },
+    {
+      "code": "wifi_fix", "name": "Penanganan Wifi", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "driver", "name": "Driver / Pengaturan", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "module_swap", "name": "Ganti Modul Wifi", "adjustment_type": "fixed", "amount": 25000, "percent_bp": 0, "extra_minutes": 30, "difficulty_points": 1, "is_default": false },
+        { "code": "antenna", "name": "Antena / Kabel Antena", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 45, "difficulty_points": 1, "is_default": false }
+      ]
+    },
+    {
+      "code": "keyboard_fault", "name": "Penanganan Keyboard Error", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "cleaning", "name": "Pembersihan Tombol / Cairan Ringan", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "connector", "name": "Perbaikan Konektor / Fleksibel", "adjustment_type": "fixed", "amount": 50000, "percent_bp": 0, "extra_minutes": 45, "difficulty_points": 1, "is_default": false },
+        { "code": "board_trace", "name": "Jalur Keyboard di Mainboard", "adjustment_type": "fixed", "amount": 100000, "percent_bp": 0, "extra_minutes": 90, "difficulty_points": 2, "is_default": false }
+      ]
+    },
+    {
+      "code": "speaker_fix", "name": "Penanganan Speaker", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "driver_audio", "name": "Pengaturan Driver / Audio", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "replace_unit", "name": "Ganti Unit Speaker", "adjustment_type": "fixed", "amount": 25000, "percent_bp": 0, "extra_minutes": 30, "difficulty_points": 1, "is_default": false },
+        { "code": "audio_ic", "name": "Jalur / IC Audio", "adjustment_type": "fixed", "amount": 100000, "percent_bp": 0, "extra_minutes": 90, "difficulty_points": 3, "is_default": false }
+      ]
+    },
+    {
+      "code": "activation_product", "name": "Produk Aktivasi", "scope": "service",
+      "selection": "single", "required": true, "max_select": null,
+      "options": [
+        { "code": "windows", "name": "Windows", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
+        { "code": "office", "name": "Office", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": false },
+        { "code": "windows_office", "name": "Windows + Office", "adjustment_type": "fixed", "amount": 25000, "percent_bp": 0, "extra_minutes": 15, "difficulty_points": 0, "is_default": false }
+      ]
+    }
+  ],
+  "services": [
+    { "sku": "SVC-MATI-TOTAL", "name": "Servis Mati Total / Motherboard", "category": "board", "base_price": 250000, "base_minutes": 240, "difficulty_points": 5, "diagnosis_required": true, "modifier_groups": ["board_damage", "board_extra", "device_tier", "sla", "location"] },
+    { "sku": "SVC-GANTI-LAYAR", "name": "Ganti / Bongkar Pasang Layar", "category": "hardware", "base_price": 100000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["screen_type", "device_tier", "sla", "location"] },
+    { "sku": "SVC-GANTI-KEYBOARD", "name": "Ganti Keyboard", "category": "hardware", "base_price": 100000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["keyboard_mount", "keyboard_extra", "device_tier", "sla", "location"] },
+    { "sku": "SVC-PORT-CHARGER", "name": "Perbaikan Port Charger", "category": "hardware", "base_price": 75000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["port_type", "device_tier", "sla", "location"] },
+    { "sku": "SVC-GANTI-BATERAI", "name": "Ganti Baterai", "category": "hardware", "base_price": 50000, "base_minutes": 30, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["battery_access", "device_tier", "sla", "location"] },
+    { "sku": "SVC-UPGRADE-SSD", "name": "Upgrade SSD", "category": "upgrade", "base_price": 50000, "base_minutes": 30, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["component_access", "storage_package", "device_tier", "sla", "location"] },
+    { "sku": "SVC-UPGRADE-RAM", "name": "Upgrade RAM", "category": "upgrade", "base_price": 50000, "base_minutes": 20, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["component_access", "device_tier", "sla", "location"] },
+    { "sku": "SVC-INSTAL-SOFTWARE", "name": "Instal Software", "category": "software", "base_price": 35000, "base_minutes": 30, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["software_kind", "sla", "location"] },
+    { "sku": "SVC-INSTAL-WINDOWS", "name": "Instal Ulang Windows", "category": "software", "base_price": 50000, "base_minutes": 90, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["os_package", "data_backup", "sla", "location"] },
+    { "sku": "SVC-REPAIR-ENGSEL", "name": "Repair Engsel", "category": "hardware", "base_price": 100000, "base_minutes": 90, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["hinge_repair", "device_tier", "sla", "location"] },
+    { "sku": "SVC-BLUESCREEN", "name": "Perbaikan BlueScreen", "category": "software", "base_price": 75000, "base_minutes": 90, "difficulty_points": 2, "diagnosis_required": true, "modifier_groups": ["bsod_fix", "data_backup", "sla", "location"] },
+    { "sku": "SVC-BLACKSCREEN", "name": "Perbaikan BlackScreen", "category": "board", "base_price": 100000, "base_minutes": 90, "difficulty_points": 2, "diagnosis_required": true, "modifier_groups": ["blackscreen_cause", "device_tier", "sla", "location"] },
+    { "sku": "SVC-NO-DISPLAY", "name": "Perbaikan No Display", "category": "board", "base_price": 150000, "base_minutes": 120, "difficulty_points": 3, "diagnosis_required": true, "modifier_groups": ["nodisplay_cause", "board_extra", "device_tier", "sla", "location"] },
+    { "sku": "SVC-WIFI-ERROR", "name": "Perbaikan Wifi Error", "category": "hardware", "base_price": 50000, "base_minutes": 45, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["wifi_fix", "device_tier", "sla", "location"] },
+    { "sku": "SVC-KEYBOARD-ERROR", "name": "Perbaikan Keyboard Error", "category": "hardware", "base_price": 50000, "base_minutes": 45, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["keyboard_fault", "device_tier", "sla", "location"] },
+    { "sku": "SVC-SPEAKER-SEMBER", "name": "Perbaikan Speaker Sember", "category": "hardware", "base_price": 50000, "base_minutes": 45, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["speaker_fix", "device_tier", "sla", "location"] },
+    { "sku": "SVC-LAYAR-BLANK", "name": "Perbaikan Layar Blank", "category": "board", "base_price": 75000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": true, "modifier_groups": ["blank_cause", "device_tier", "sla", "location"] },
+    { "sku": "SVC-AKTIVASI", "name": "Aktivasi Windows / Office", "category": "software", "base_price": 25000, "base_minutes": 15, "difficulty_points": 0, "diagnosis_required": false, "modifier_groups": ["activation_product", "sla", "location"] }
+  ]
+}
