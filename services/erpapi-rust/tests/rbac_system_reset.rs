@@ -81,7 +81,8 @@ async fn fill(caller: &str) -> laravel::Result<()> {
     Ok(())
 }
 
-const WIPED: [&str; 18] = [
+const WIPED: [&str; 19] = [
+    "work_orders",
     "print_wa_outbox",
     "print_jobs",
     "pos_sale_items",

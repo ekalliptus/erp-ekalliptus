@@ -1,3 +1,5 @@
+#[path = "support/repair_cases.rs"]
+mod repair_cases;
 mod support;
 
 use laravel::db;

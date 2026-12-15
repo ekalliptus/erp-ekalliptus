@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::agent_storage::upload_and_sign_download;
 use super::finance_accounts::FinanceAccountRow;
+use super::service_pricing;
 use crate::actions::finance::{
     LockedAccount, ModuleNotice, build_pos_sale_number, compute_pos_discount, into_rejected_response,
     notify_module_viewers_in_tx, parse_optional_nullable_positive_rupiah, parse_positive_rupiah_value,
@@ -24,7 +25,7 @@ use crate::http::handlers::rbac_employees_input::{body_of, invalid, parse_uuid_f
 use crate::models::print_device::parse_uuid;
 use crate::models::print_job::format_rupiah;
 
-const POS_PAYMENT_METHODS: [&str; 4] = ["cash", "qris", "transfer", "ewallet"];
+pub(super) const POS_PAYMENT_METHODS: [&str; 4] = ["cash", "qris", "transfer", "ewallet"];
 const POS_DISCOUNT_TYPES: [&str; 3] = ["none", "amount", "percent"];
 const SIGNED_URL_TTL_SECONDS: i64 = 3600;
 
@@ -106,12 +107,15 @@ pub async fn catalog() -> laravel::Result<Json<Value>> {
             val
         })
         .collect();
+    let mut products = products;
+    service_pricing::enrich_catalog(&mut products).await?;
 
     Ok(Json(json!({
         "warehouses": wh_rows,
         "default_warehouse_id": default_warehouse_id,
         "accounts": acc_rows.iter().map(FinanceAccountRow::to_json).collect::<Vec<_>>(),
         "products": products,
+        "percent_basis": "base",
     })))
 }
 
@@ -155,9 +159,12 @@ pub async fn sales_index(Query(query): Query<PosSalesQuery>) -> laravel::Result<
             db::query!("SELECT * FROM pos_sale_items WHERE sale_id = ANY(string_to_array({ids_csv}, ',')::uuid[])")
                 .select_as::<PosSaleItemRow>()
                 .await?;
+        let modifiers = sale_item_modifiers(&ids_csv).await?;
 
         for item in item_rows {
-            items_by_sale.entry(item.sale_id).or_default().push(item.to_json());
+            let mut line = item.to_json();
+            line["modifiers"] = Value::Array(modifiers.get(&item.id).cloned().unwrap_or_default());
+            items_by_sale.entry(item.sale_id).or_default().push(line);
         }
     }
 
@@ -264,172 +271,266 @@ pub async fn sales_store(
         Err(error) => return Ok(invalid(error)),
     };
 
-    let actor = user.employee.id;
-    let auth_user_id = user.employee.auth_user_id.as_deref();
-    let platform = user.platform.as_str();
+    let actor = sale_actor(&user);
+    let outcome = db::transaction(async |tx| book_sale(tx, &actor, input.into_draft()).await).await;
 
-    let outcome = db::transaction(async |tx| {
-        let Some(acc) = db::query!(
-            tx,
-            "SELECT id, name, balance, is_active FROM finance_accounts WHERE id = {input.account_id} FOR UPDATE"
-        )
-        .select_one_as::<LockedAccount>()
+    let payload = match outcome {
+        Ok(payload) => payload,
+        Err(error) => return into_rejected_response(error),
+    };
+
+    Ok((StatusCode::CREATED, Json(payload)).into_response())
+}
+
+/// One line of a checkout as `book_sale` takes it. A line of a work order carries the job it
+/// belongs to and the options it was priced with; any other line carries neither.
+#[derive(Clone)]
+pub(super) struct SaleLine {
+    pub inventory_item_id: Option<Uuid>,
+    pub sku: Option<String>,
+    pub item_name: String,
+    pub unit: Option<String>,
+    pub qty: i32,
+    pub unit_price: i64,
+    pub work_order_item_id: Option<Uuid>,
+    pub modifiers: Vec<Value>,
+}
+
+pub(super) struct SaleDraft {
+    pub warehouse_id: Option<Uuid>,
+    pub account_id: Uuid,
+    pub customer_name: Option<String>,
+    pub payment_method: String,
+    pub discount_type: String,
+    pub discount_value: i64,
+    pub tax_percent: i32,
+    pub paid_amount: Option<i64>,
+    pub note: Option<String>,
+    pub items: Vec<SaleLine>,
+}
+
+/// Who books a sale: for the stock movements, the finance journal, and the audit trail.
+#[derive(Clone, Copy)]
+pub(super) struct SaleActor<'a> {
+    pub id: Uuid,
+    pub full_name: &'a str,
+    pub auth_user_id: Option<&'a str>,
+    pub platform: &'a str,
+    pub can_override_price: bool,
+}
+
+pub(super) fn sale_actor(user: &AuthenticatedEmployee) -> SaleActor<'_> {
+    SaleActor {
+        id: user.employee.id,
+        full_name: user.employee.full_name.as_str(),
+        auth_user_id: user.employee.auth_user_id.as_deref(),
+        platform: user.platform.as_str(),
+        can_override_price: user.permissions.contains("finance:approve"),
+    }
+}
+
+/// Records a sale inside the caller's transaction: locks the till, takes stock, books the money,
+/// and tells the other users. The one place the money of a checkout is counted, for the cashier
+/// and for work orders alike.
+pub(super) async fn book_sale(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    actor: &SaleActor<'_>,
+    input: SaleDraft,
+) -> laravel::Result<Value> {
+    let SaleActor {
+        id: actor,
+        full_name: cashier_name,
+        auth_user_id,
+        platform,
+        can_override_price,
+    } = *actor;
+    let Some(acc) = db::query!(
+        tx,
+        "SELECT id, name, balance, is_active FROM finance_accounts WHERE id = {input.account_id} FOR UPDATE"
+    )
+    .select_one_as::<LockedAccount>()
+    .await?
+    else {
+        return Err(rejected(StatusCode::NOT_FOUND, "Akun kas pembayaran tidak ditemukan."));
+    };
+
+    if !acc.is_active {
+        return Err(rejected(
+            StatusCode::BAD_REQUEST,
+            format!("Akun kas {} sedang nonaktif.", acc.name),
+        ));
+    }
+
+    // Money must land in an account of a kind that can hold it: a QRIS sale in the till
+    // would make the cash drawer wrong.
+    let Some(kind) = db::query!(tx, "SELECT type FROM finance_accounts WHERE id = {acc.id}")
+        .select_one_as::<AccountKind>()
         .await?
-        else {
-            return Err(rejected(StatusCode::NOT_FOUND, "Akun kas pembayaran tidak ditemukan."));
-        };
+    else {
+        return Err(rejected(StatusCode::NOT_FOUND, "Akun kas pembayaran tidak ditemukan."));
+    };
+    let Some((named, kinds, kinds_named)) = account_kinds_for(&input.payment_method) else {
+        return Err(rejected(StatusCode::BAD_REQUEST, "Metode bayar POS tidak dikenal."));
+    };
+    if !kinds.contains(&kind.account_type.as_str()) {
+        return Err(rejected(
+            StatusCode::BAD_REQUEST,
+            format!("Metode bayar {named} hanya dapat dicatat ke akun {kinds_named}."),
+        ));
+    }
 
-        if !acc.is_active {
-            return Err(rejected(
-                StatusCode::BAD_REQUEST,
-                format!("Akun kas {} sedang nonaktif.", acc.name),
-            ));
+    let mut referenced_ids: BTreeMap<String, Uuid> = BTreeMap::new();
+    for item in &input.items {
+        if let Some(item_id) = item.inventory_item_id {
+            referenced_ids.insert(item_id.to_string(), item_id);
         }
+    }
 
-        // Money must land in an account of a kind that can hold it: a QRIS sale in the till
-        // would make the cash drawer wrong.
-        let Some(kind) = db::query!(tx, "SELECT type FROM finance_accounts WHERE id = {acc.id}")
-            .select_one_as::<AccountKind>()
-            .await?
-        else {
-            return Err(rejected(StatusCode::NOT_FOUND, "Akun kas pembayaran tidak ditemukan."));
-        };
-        let Some((named, kinds, kinds_named)) = account_kinds_for(&input.payment_method) else {
-            return Err(rejected(StatusCode::BAD_REQUEST, "Metode bayar POS tidak dikenal."));
-        };
-        if !kinds.contains(&kind.account_type.as_str()) {
-            return Err(rejected(
-                StatusCode::BAD_REQUEST,
-                format!("Metode bayar {named} hanya dapat dicatat ke akun {kinds_named}."),
-            ));
-        }
-
-        let mut referenced_ids: BTreeMap<String, Uuid> = BTreeMap::new();
-        for item in &input.items {
-            if let Some(item_id) = item.inventory_item_id {
-                referenced_ids.insert(item_id.to_string(), item_id);
-            }
-        }
-
-        let mut item_meta_map: BTreeMap<Uuid, InvMetaRow> = BTreeMap::new();
-        if !referenced_ids.is_empty() {
-            let ids_csv = referenced_ids.keys().cloned().collect::<Vec<_>>().join(",");
-            let inv_rows = db::query!(
-                tx,
-                "SELECT id, sku, name, unit, cost_price, sell_price, min_stock, is_active, item_type, allow_custom_price
+    let mut item_meta_map: BTreeMap<Uuid, InvMetaRow> = BTreeMap::new();
+    if !referenced_ids.is_empty() {
+        let ids_csv = referenced_ids.keys().cloned().collect::<Vec<_>>().join(",");
+        let inv_rows = db::query!(
+            tx,
+            "SELECT id, sku, name, unit, cost_price, sell_price, min_stock, is_active, item_type, allow_custom_price
                  FROM inventory_items
                  WHERE id = ANY(string_to_array({ids_csv}, ',')::uuid[])"
-            )
-            .select_as::<InvMetaRow>()
-            .await?;
+        )
+        .select_as::<InvMetaRow>()
+        .await?;
 
-            for row in inv_rows {
-                if !row.is_active {
-                    return Err(rejected(
-                        StatusCode::BAD_REQUEST,
-                        format!("Produk {} sedang dinonaktifkan.", row.name),
-                    ));
-                }
-                item_meta_map.insert(row.id, row);
-            }
-        }
-
-        let mut qty_needed_by_item: BTreeMap<String, (Uuid, i32)> = BTreeMap::new();
-        for item in &input.items {
-            if let Some(item_id) = item.inventory_item_id {
-                let Some(meta) = item_meta_map.get(&item_id) else {
-                    return Err(rejected(
-                        StatusCode::NOT_FOUND,
-                        format!("Produk inventaris {item_id} tidak ditemukan."),
-                    ));
-                };
-                if meta.item_type == "product" {
-                    qty_needed_by_item
-                        .entry(item_id.to_string())
-                        .and_modify(|(_, q)| *q += item.qty)
-                        .or_insert((item_id, item.qty));
-                }
-            }
-        }
-
-        let needs_warehouse = !qty_needed_by_item.is_empty();
-        let resolved_wh: Option<WhRef> = if let Some(wh_id) = input.warehouse_id {
-            let Some(wh) = db::query!(tx, "SELECT id, name FROM warehouses WHERE id = {wh_id} LIMIT 1")
-                .select_one_as::<WhRef>()
-                .await?
-            else {
-                return Err(rejected(StatusCode::NOT_FOUND, "Gudang outlet tidak ditemukan."));
-            };
-            Some(wh)
-        } else if needs_warehouse {
-            let Some(wh) = db::query!(
-                tx,
-                "SELECT id, name FROM warehouses ORDER BY is_default DESC, name ASC LIMIT 1"
-            )
-            .select_one_as::<WhRef>()
-            .await?
-            else {
+        for row in inv_rows {
+            if !row.is_active {
                 return Err(rejected(
                     StatusCode::BAD_REQUEST,
-                    "Belum ada gudang terdaftar untuk memotong stok inventaris.",
+                    format!("Produk {} sedang dinonaktifkan.", row.name),
+                ));
+            }
+            item_meta_map.insert(row.id, row);
+        }
+    }
+
+    // A job with options is priced by them on its work order. Sold here by its base price alone,
+    // the shop would charge a fraction of the work.
+    let job_ids = input
+        .items
+        .iter()
+        .filter(|line| line.work_order_item_id.is_none())
+        .filter_map(|line| line.inventory_item_id)
+        .filter(|id| item_meta_map.get(id).is_some_and(|meta| meta.item_type == "service"))
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    if !job_ids.is_empty()
+        && let Some(job) = db::query!(
+            tx,
+            "SELECT i.name FROM inventory_items i
+                 JOIN service_modifier_groups sm ON sm.service_id = i.id
+                 WHERE i.id = ANY(string_to_array({job_ids}, ',')::uuid[])
+                 LIMIT 1"
+        )
+        .select_one_as::<NamedRow>()
+        .await?
+    {
+        return Err(rejected(
+            StatusCode::BAD_REQUEST,
+            format!("Layanan {} dijual lewat work order.", job.name),
+        ));
+    }
+
+    let mut qty_needed_by_item: BTreeMap<String, (Uuid, i32)> = BTreeMap::new();
+    for item in &input.items {
+        if let Some(item_id) = item.inventory_item_id {
+            let Some(meta) = item_meta_map.get(&item_id) else {
+                return Err(rejected(
+                    StatusCode::NOT_FOUND,
+                    format!("Produk inventaris {item_id} tidak ditemukan."),
                 ));
             };
-            Some(wh)
-        } else {
-            None
+            if meta.item_type == "product" {
+                qty_needed_by_item
+                    .entry(item_id.to_string())
+                    .and_modify(|(_, q)| *q += item.qty)
+                    .or_insert((item_id, item.qty));
+            }
+        }
+    }
+
+    let needs_warehouse = !qty_needed_by_item.is_empty();
+    let resolved_wh: Option<WhRef> = if let Some(wh_id) = input.warehouse_id {
+        let Some(wh) = db::query!(tx, "SELECT id, name FROM warehouses WHERE id = {wh_id} LIMIT 1")
+            .select_one_as::<WhRef>()
+            .await?
+        else {
+            return Err(rejected(StatusCode::NOT_FOUND, "Gudang outlet tidak ditemukan."));
         };
+        Some(wh)
+    } else if needs_warehouse {
+        let Some(wh) = db::query!(
+            tx,
+            "SELECT id, name FROM warehouses ORDER BY is_default DESC, name ASC LIMIT 1"
+        )
+        .select_one_as::<WhRef>()
+        .await?
+        else {
+            return Err(rejected(
+                StatusCode::BAD_REQUEST,
+                "Belum ada gudang terdaftar untuk memotong stok inventaris.",
+            ));
+        };
+        Some(wh)
+    } else {
+        None
+    };
 
-        let sale_number = build_pos_sale_number();
-        let mut low_stock_alerts: Vec<Value> = Vec::new();
-        let now = laravel::now().timestamp();
+    let sale_number = build_pos_sale_number();
+    let mut low_stock_alerts: Vec<Value> = Vec::new();
+    let now = laravel::now().timestamp();
 
-        if !qty_needed_by_item.is_empty()
-            && let Some(ref wh) = resolved_wh
-        {
-            for &(item_id, need_qty) in qty_needed_by_item.values() {
-                let item_meta = item_meta_map
-                    .get(&item_id)
-                    .expect("product metadata verified above");
+    if !qty_needed_by_item.is_empty()
+        && let Some(ref wh) = resolved_wh
+    {
+        for &(item_id, need_qty) in qty_needed_by_item.values() {
+            let item_meta = item_meta_map.get(&item_id).expect("product metadata verified above");
 
-                db::query!(
-                    tx,
-                    "INSERT INTO inventory_stocks (item_id, warehouse_id, qty)
+            db::query!(
+                tx,
+                "INSERT INTO inventory_stocks (item_id, warehouse_id, qty)
                      VALUES ({item_id}, {wh.id}, 0)
                      ON CONFLICT (item_id, warehouse_id) DO NOTHING"
-                )
-                .insert()
-                .await?;
+            )
+            .insert()
+            .await?;
 
-                let avail = db::query!(
-                    tx,
-                    "SELECT qty FROM inventory_stocks WHERE item_id = {item_id} AND warehouse_id = {wh.id} FOR UPDATE"
-                )
-                .scalar::<i32>()
-                .await?
-                .unwrap_or(0);
+            let avail = db::query!(
+                tx,
+                "SELECT qty FROM inventory_stocks WHERE item_id = {item_id} AND warehouse_id = {wh.id} FOR UPDATE"
+            )
+            .scalar::<i32>()
+            .await?
+            .unwrap_or(0);
 
-                if avail < need_qty {
-                    return Err(rejected(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "Stok {} di {} tidak mencukupi (tersisa {avail}, diminta {need_qty}).",
-                            item_meta.name, wh.name
-                        ),
-                    ));
-                }
+            if avail < need_qty {
+                return Err(rejected(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Stok {} di {} tidak mencukupi (tersisa {avail}, diminta {need_qty}).",
+                        item_meta.name, wh.name
+                    ),
+                ));
+            }
 
-                let next_qty = avail - need_qty;
-                db::query!(
-                    tx,
-                    "UPDATE inventory_stocks SET qty = {next_qty} WHERE item_id = {item_id} AND warehouse_id = {wh.id}"
-                )
-                .update()
-                .await?;
+            let next_qty = avail - need_qty;
+            db::query!(
+                tx,
+                "UPDATE inventory_stocks SET qty = {next_qty} WHERE item_id = {item_id} AND warehouse_id = {wh.id}"
+            )
+            .update()
+            .await?;
 
-                let qty_delta = -need_qty;
-                let note = format!("Penjualan POS {sale_number}");
-                let unit_cost = item_meta.cost_price;
-                db::query!(
+            let qty_delta = -need_qty;
+            let note = format!("Penjualan POS {sale_number}");
+            let unit_cost = item_meta.cost_price;
+            db::query!(
                     tx,
                     "INSERT INTO stock_movements (item_id, warehouse_id, movement_type, qty_delta, unit_cost, note, created_by, created_at)
                      VALUES ({item_id}, {wh.id}, 'out', {qty_delta}, {unit_cost}, {note}, {actor}, {now})"
@@ -437,121 +538,128 @@ pub async fn sales_store(
                 .insert()
                 .await?;
 
-                if next_qty <= item_meta.min_stock {
-                    low_stock_alerts.push(json!({
-                        "name": item_meta.name,
-                        "sku": item_meta.sku,
-                        "qty": next_qty,
-                    }));
-                }
+            if next_qty <= item_meta.min_stock {
+                low_stock_alerts.push(json!({
+                    "name": item_meta.name,
+                    "sku": item_meta.sku,
+                    "qty": next_qty,
+                }));
             }
         }
+    }
 
-        let can_override_price = user.permissions.contains("finance:approve");
-        let mut subtotal: i128 = 0;
-        let mut prepared_items = Vec::with_capacity(input.items.len());
-        for line in &input.items {
-            let meta = line.inventory_item_id.and_then(|id| item_meta_map.get(&id));
-            let unit_price = match meta {
-                Some(m) if m.allow_custom_price => {
-                    if !can_override_price && line.unit_price < m.sell_price {
-                        return Err(rejected(
-                            StatusCode::BAD_REQUEST,
-                            format!(
-                                "Harga {} tidak boleh di bawah harga patokan ({}).",
-                                m.name,
-                                format_rupiah(m.sell_price)
-                            ),
-                        ));
-                    }
-                    line.unit_price
+    let mut subtotal: i128 = 0;
+    let mut prepared_items = Vec::with_capacity(input.items.len());
+    for line in &input.items {
+        let meta = line.inventory_item_id.and_then(|id| item_meta_map.get(&id));
+        // A line of a work order was priced by its options; the catalog price is only its base.
+        let unit_price = match (line.work_order_item_id.is_some(), meta) {
+            (true, _) => line.unit_price,
+            (false, Some(m)) if m.allow_custom_price => {
+                if !can_override_price && line.unit_price < m.sell_price {
+                    return Err(rejected(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Harga {} tidak boleh di bawah harga patokan ({}).",
+                            m.name,
+                            format_rupiah(m.sell_price)
+                        ),
+                    ));
                 }
-                Some(m) if !can_override_price => m.sell_price,
-                _ => line.unit_price,
-            };
-            let line_total_wide = i128::from(line.qty) * i128::from(unit_price);
-            subtotal += line_total_wide;
-            let line_total =
-                i64::try_from(line_total_wide).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Total line POS terlalu besar."))?;
-            let unit = line
-                .unit
-                .clone()
-                .or_else(|| meta.map(|m| m.unit.clone()))
-                .unwrap_or_else(|| "pcs".to_owned());
-            let sku = meta.map(|m| m.sku.clone()).or_else(|| line.sku.clone());
-            prepared_items.push((
-                line.inventory_item_id,
-                sku,
-                line.item_name.clone(),
-                unit,
-                line.qty,
-                unit_price,
-                meta.map_or(0, |m| m.cost_price),
-                line_total,
-            ));
-        }
+                line.unit_price
+            }
+            (false, Some(m)) if !can_override_price => m.sell_price,
+            _ => line.unit_price,
+        };
+        let line_total_wide = i128::from(line.qty) * i128::from(unit_price);
+        subtotal += line_total_wide;
+        let line_total = i64::try_from(line_total_wide)
+            .map_err(|_| rejected(StatusCode::BAD_REQUEST, "Total line POS terlalu besar."))?;
+        let unit = line
+            .unit
+            .clone()
+            .or_else(|| meta.map(|m| m.unit.clone()))
+            .unwrap_or_else(|| "pcs".to_owned());
+        let sku = meta.map(|m| m.sku.clone()).or_else(|| line.sku.clone());
+        prepared_items.push((
+            line.inventory_item_id,
+            sku,
+            line.item_name.clone(),
+            unit,
+            line.qty,
+            unit_price,
+            meta.map_or(0, |m| m.cost_price),
+            line_total,
+            line.work_order_item_id,
+            line.modifiers.clone(),
+        ));
+    }
 
-        let discount_value_wide = i128::from(input.discount_value);
-        let discount_amount_wide = compute_pos_discount(subtotal, &input.discount_type, discount_value_wide)
-            .map_err(|msg| rejected(StatusCode::BAD_REQUEST, msg))?;
-        let taxable = subtotal - discount_amount_wide;
-        let tax_amount_wide = (taxable * i128::from(input.tax_percent)) / 100;
-        let total_amount_wide = taxable + tax_amount_wide;
-        if total_amount_wide <= 0 {
-            return Err(rejected(
-                StatusCode::BAD_REQUEST,
-                "Total pembayaran POS harus lebih besar dari Rp 0.",
-            ));
-        }
+    let discount_value_wide = i128::from(input.discount_value);
+    let discount_amount_wide = compute_pos_discount(subtotal, &input.discount_type, discount_value_wide)
+        .map_err(|msg| rejected(StatusCode::BAD_REQUEST, msg))?;
+    let taxable = subtotal - discount_amount_wide;
+    let tax_amount_wide = (taxable * i128::from(input.tax_percent)) / 100;
+    let total_amount_wide = taxable + tax_amount_wide;
+    if total_amount_wide <= 0 {
+        return Err(rejected(
+            StatusCode::BAD_REQUEST,
+            "Total pembayaran POS harus lebih besar dari Rp 0.",
+        ));
+    }
 
-        let paid_amount_wide = input.paid_amount.map_or(total_amount_wide, i128::from);
-        if paid_amount_wide < total_amount_wide {
-            return Err(rejected(
-                StatusCode::BAD_REQUEST,
-                "Nominal bayar kurang dari total tagihan POS.",
-            ));
-        }
-        let change_amount_wide = paid_amount_wide - total_amount_wide;
+    let paid_amount_wide = input.paid_amount.map_or(total_amount_wide, i128::from);
+    if paid_amount_wide < total_amount_wide {
+        return Err(rejected(
+            StatusCode::BAD_REQUEST,
+            "Nominal bayar kurang dari total tagihan POS.",
+        ));
+    }
+    let change_amount_wide = paid_amount_wide - total_amount_wide;
 
-        let (subtotal_i64, discount_amount_i64, tax_amount_i64, total_amount_i64, paid_amount_i64, change_amount_i64) = (
-            i64::try_from(subtotal).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Subtotal POS terlalu besar."))?,
-            i64::try_from(discount_amount_wide).expect("discount <= subtotal"),
-            i64::try_from(tax_amount_wide).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Pajak POS terlalu besar."))?,
-            i64::try_from(total_amount_wide).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Total POS terlalu besar."))?,
-            i64::try_from(paid_amount_wide).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Bayar POS terlalu besar."))?,
-            i64::try_from(change_amount_wide).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Kembalian POS terlalu besar."))?,
-        );
+    let (subtotal_i64, discount_amount_i64, tax_amount_i64, total_amount_i64, paid_amount_i64, change_amount_i64) = (
+        i64::try_from(subtotal).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Subtotal POS terlalu besar."))?,
+        i64::try_from(discount_amount_wide).expect("discount <= subtotal"),
+        i64::try_from(tax_amount_wide).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Pajak POS terlalu besar."))?,
+        i64::try_from(total_amount_wide).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Total POS terlalu besar."))?,
+        i64::try_from(paid_amount_wide).map_err(|_| rejected(StatusCode::BAD_REQUEST, "Bayar POS terlalu besar."))?,
+        i64::try_from(change_amount_wide)
+            .map_err(|_| rejected(StatusCode::BAD_REQUEST, "Kembalian POS terlalu besar."))?,
+    );
 
-        let before_balance = acc.balance;
-        let next_balance = acc
-            .balance
-            .checked_add(total_amount_i64)
-            .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Saldo akun kas overflow."))?;
-        db::query!(tx, "UPDATE finance_accounts SET balance = {next_balance} WHERE id = {acc.id}")
-            .update()
-            .await?;
+    let before_balance = acc.balance;
+    let next_balance = acc
+        .balance
+        .checked_add(total_amount_i64)
+        .ok_or_else(|| rejected(StatusCode::BAD_REQUEST, "Saldo akun kas overflow."))?;
+    db::query!(
+        tx,
+        "UPDATE finance_accounts SET balance = {next_balance} WHERE id = {acc.id}"
+    )
+    .update()
+    .await?;
 
-        let customer_clean = input.customer_name.as_deref().filter(|s| !s.is_empty());
-        let customer_suffix = customer_clean.map_or_else(String::new, |name| format!(" - {name}"));
-        let method_upper = input.payment_method.to_ascii_uppercase();
-        let tx_desc = format!("Penjualan POS {sale_number} ({method_upper}){customer_suffix}");
-        let fin_tx = db::query!(
-            tx,
-            "INSERT INTO finance_transactions (
+    let customer_clean = input.customer_name.as_deref().filter(|s| !s.is_empty());
+    let customer_suffix = customer_clean.map_or_else(String::new, |name| format!(" - {name}"));
+    let method_upper = input.payment_method.to_ascii_uppercase();
+    let tx_desc = format!("Penjualan POS {sale_number} ({method_upper}){customer_suffix}");
+    let fin_tx = db::query!(
+        tx,
+        "INSERT INTO finance_transactions (
                 account_id, type, amount, description, reference_type, status, created_by, approved_by, transacted_at
              ) VALUES (
                 {acc.id}, 'income', {total_amount_i64}, {tx_desc}, 'pos_sale', 'posted', {actor}, {actor}, {now}
              )
              RETURNING id, pg_current_xact_id()::text AS txid"
-        )
-        .insert_returning_as::<IdTxidRow>()
-        .await?
-        .expect("inserted finance tx must be returned");
+    )
+    .insert_returning_as::<IdTxidRow>()
+    .await?
+    .expect("inserted finance tx must be returned");
 
-        let wh_id = resolved_wh.as_ref().map(|wh| wh.id);
-        let wh_id_ref = wh_id.as_ref();
-        let note_clean = input.note.as_deref().filter(|s| !s.is_empty());
-        let sale = db::query!(
+    let wh_id = resolved_wh.as_ref().map(|wh| wh.id);
+    let wh_id_ref = wh_id.as_ref();
+    let note_clean = input.note.as_deref().filter(|s| !s.is_empty());
+    let sale = db::query!(
             tx,
             "INSERT INTO pos_sales (
                 sale_number, warehouse_id, account_id, finance_transaction_id, cashier_id,
@@ -570,125 +678,238 @@ pub async fn sales_store(
         .await?
         .expect("inserted pos sale must be returned");
 
-        db::query!(
-            tx,
-            "UPDATE finance_transactions SET reference_id = {sale.id} WHERE id = {fin_tx.id}"
-        )
-        .update()
-        .await?;
+    db::query!(
+        tx,
+        "UPDATE finance_transactions SET reference_id = {sale.id} WHERE id = {fin_tx.id}"
+    )
+    .update()
+    .await?;
 
-        let mut inserted_items = Vec::with_capacity(prepared_items.len());
-        for (inv_id, sku, item_name, unit, qty, unit_price, unit_cost, line_total) in prepared_items {
-            let inv_id_ref = inv_id.as_ref();
-            let sku_ref = sku.as_deref();
-            let inserted = db::query!(
+    let mut inserted_items = Vec::with_capacity(prepared_items.len());
+    for (inv_id, sku, item_name, unit, qty, unit_price, unit_cost, line_total, wo_item, modifiers) in prepared_items {
+        let inv_id_ref = inv_id.as_ref();
+        let sku_ref = sku.as_deref();
+        let inserted = db::query!(
                 tx,
                 "INSERT INTO pos_sale_items (
-                    sale_id, inventory_item_id, sku, item_name, unit, qty, unit_price, unit_cost, line_total
+                    sale_id, inventory_item_id, sku, item_name, unit, qty, unit_price, unit_cost, line_total,
+                    work_order_item_id
                  ) VALUES (
-                    {sale.id}, {inv_id_ref}, {sku_ref}, {item_name}, {unit}, {qty}, {unit_price}, {unit_cost}, {line_total}
+                    {sale.id}, {inv_id_ref}, {sku_ref}, {item_name}, {unit}, {qty}, {unit_price}, {unit_cost}, {line_total},
+                    {wo_item}
                  )
                  RETURNING *"
             )
             .insert_returning_as::<PosSaleItemRow>()
             .await?
             .expect("inserted pos sale item must be returned");
-            inserted_items.push(inserted.to_json());
-        }
+        let mut item_json = inserted.to_json();
+        item_json["modifiers"] = Value::Array(modifiers);
+        inserted_items.push(item_json);
+    }
 
-        let entity = sale.id.to_string();
-        let before_data = json!({ "account_balance": before_balance.to_string() });
-        let after_data = json!({
-            "sale_number": sale.sale_number,
-            "total_amount": sale.total_amount.to_string(),
-            "payment_method": sale.payment_method,
-            "account_balance": next_balance.to_string(),
-            "items_count": inserted_items.len(),
-        });
-        db::query!(
-            tx,
-            "INSERT INTO audit_logs (actor_id, platform, module, action, entity_id, before_data, after_data)
+    let entity = sale.id.to_string();
+    let before_data = json!({ "account_balance": before_balance.to_string() });
+    let after_data = json!({
+        "sale_number": sale.sale_number,
+        "total_amount": sale.total_amount.to_string(),
+        "payment_method": sale.payment_method,
+        "account_balance": next_balance.to_string(),
+        "items_count": inserted_items.len(),
+    });
+    db::query!(
+        tx,
+        "INSERT INTO audit_logs (actor_id, platform, module, action, entity_id, before_data, after_data)
              VALUES ({actor}, {platform}, 'finance', 'pos_sale_created', {entity}, {before_data}, {after_data})"
-        )
-        .insert()
-        .await?;
+    )
+    .insert()
+    .await?;
 
-        let fin_event = json!({
+    let fin_event = json!({
+        "sale_id": sale.id,
+        "sale_number": sale.sale_number,
+        "total_amount": sale.total_amount.to_string(),
+        "account_id": acc.id,
+        "account_balance": next_balance.to_string(),
+    });
+    emit_erp_event_in_tx(tx, "erp:finance", "pos_sale_created", &fin_event).await?;
+
+    if !qty_needed_by_item.is_empty() {
+        let inv_event = json!({
             "sale_id": sale.id,
-            "sale_number": sale.sale_number,
-            "total_amount": sale.total_amount.to_string(),
-            "account_id": acc.id,
-            "account_balance": next_balance.to_string(),
+            "warehouse_id": wh_id,
+            "items_count": qty_needed_by_item.len(),
         });
-        emit_erp_event_in_tx(tx, "erp:finance", "pos_sale_created", &fin_event).await?;
+        emit_erp_event_in_tx(tx, "erp:inventory", "stock_movement_recorded", &inv_event).await?;
+    }
 
-        if !qty_needed_by_item.is_empty() {
-            let inv_event = json!({
-                "sale_id": sale.id,
-                "warehouse_id": wh_id,
-                "items_count": qty_needed_by_item.len(),
-            });
-            emit_erp_event_in_tx(tx, "erp:inventory", "stock_movement_recorded", &inv_event).await?;
-        }
+    let title = format!("Penjualan Kasir {}", sale.sale_number);
+    let body = format!(
+        "{method_upper} via {}: {}{customer_suffix}",
+        acc.name,
+        format_rupiah(total_amount_i64)
+    );
+    notify_module_viewers_in_tx(
+        tx,
+        "finance",
+        ModuleNotice {
+            event_type: "pos_sale_created",
+            title: &title,
+            body: &body,
+            exclude_auth_user_id: auth_user_id,
+            actor_employee_id: Some(actor),
+            entity_id: Some(&entity),
+        },
+    )
+    .await?;
 
-        let title = format!("Penjualan Kasir {}", sale.sale_number);
-        let body = format!("{method_upper} via {}: {}{customer_suffix}", acc.name, format_rupiah(total_amount_i64));
+    if let Some(first_low) = low_stock_alerts.first() {
+        let low_body = format!(
+            "{} ({}) tersisa {}.",
+            first_low["name"].as_str().unwrap_or_default(),
+            first_low["sku"].as_str().unwrap_or_default(),
+            first_low["qty"]
+        );
         notify_module_viewers_in_tx(
             tx,
-            "finance",
+            "inventory",
             ModuleNotice {
-                event_type: "pos_sale_created",
-                title: &title,
-                body: &body,
+                event_type: "low_stock_alert",
+                title: "Stok menipis usai penjualan POS",
+                body: &low_body,
                 exclude_auth_user_id: auth_user_id,
                 actor_employee_id: Some(actor),
                 entity_id: Some(&entity),
             },
         )
         .await?;
+    }
 
-        if let Some(first_low) = low_stock_alerts.first() {
-            let low_body = format!(
-                "{} ({}) tersisa {}.",
-                first_low["name"].as_str().unwrap_or_default(),
-                first_low["sku"].as_str().unwrap_or_default(),
-                first_low["qty"]
-            );
-            notify_module_viewers_in_tx(
-                tx,
-                "inventory",
-                ModuleNotice {
-                    event_type: "low_stock_alert",
-                    title: "Stok menipis usai penjualan POS",
-                    body: &low_body,
-                    exclude_auth_user_id: auth_user_id,
-                    actor_employee_id: Some(actor),
-                    entity_id: Some(&entity),
-                },
-            )
-            .await?;
-        }
+    let mut sale_json = sale.to_json();
+    sale_json["cashier_name"] = json!(cashier_name);
+    sale_json["account_name"] = json!(acc.name);
+    sale_json["warehouse_name"] = json!(resolved_wh.map(|w| w.name));
+    sale_json["items"] = Value::Array(inserted_items);
 
-        let mut sale_json = sale.to_json();
-        sale_json["cashier_name"] = json!(user.employee.full_name);
-        sale_json["account_name"] = json!(acc.name);
-        sale_json["warehouse_name"] = json!(resolved_wh.map(|w| w.name));
-        sale_json["items"] = Value::Array(inserted_items);
+    Ok(json!({
+        "sale": sale_json,
+        "txid": fin_tx.txid,
+        "low_stock_alerts": low_stock_alerts,
+    }))
+}
 
-        Ok(json!({
-            "sale": sale_json,
-            "txid": fin_tx.txid,
-            "low_stock_alerts": low_stock_alerts,
-        }))
-    })
-    .await;
+/// The lines a receipt prints under a sale line: what each chosen option added, starting with the
+/// base price of the job. Options that added nothing are left out so the paper stays short.
+fn receipt_details(line: &PosSaleItemRow, modifiers: Option<&[Value]>) -> Vec<(String, i64)> {
+    let modifiers = modifiers.unwrap_or(&[]);
+    if line.work_order_item_id.is_none() {
+        return Vec::new();
+    }
+    let delta = |modifier: &Value| {
+        modifier["price_delta"]
+            .as_str()
+            .and_then(|delta| delta.parse().ok())
+            .unwrap_or(0)
+    };
+    let mut details = vec![(
+        "Jasa dasar".to_owned(),
+        line.unit_price - modifiers.iter().map(delta).sum::<i64>(),
+    )];
+    details.extend(
+        modifiers
+            .iter()
+            .filter(|modifier| delta(modifier) != 0)
+            .map(|modifier| {
+                (
+                    modifier["option_name"].as_str().unwrap_or_default().to_owned(),
+                    delta(modifier),
+                )
+            }),
+    );
+    details
+}
 
-    let payload = match outcome {
-        Ok(payload) => payload,
-        Err(error) => return into_rejected_response(error),
+/// The options each sale line of these sales was priced with, by sale line.
+async fn sale_item_modifiers(sale_ids_csv: &str) -> laravel::Result<BTreeMap<Uuid, Vec<Value>>> {
+    db::transaction(async |tx| sale_item_modifiers_in(tx, sale_ids_csv).await).await
+}
+
+async fn sale_item_modifiers_in(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    sale_ids_csv: &str,
+) -> laravel::Result<BTreeMap<Uuid, Vec<Value>>> {
+    let rows = db::query!(
+        tx,
+        "SELECT psi.id, COALESCE(json_agg(json_build_object(
+                    'modifier_option_id', m.modifier_option_id, 'group_name', m.group_name,
+                    'option_name', m.option_name, 'adjustment_type', m.adjustment_type,
+                    'amount', m.amount::text, 'percent_bp', m.percent_bp, 'price_delta', m.price_delta::text,
+                    'extra_minutes', m.extra_minutes, 'difficulty_points', m.difficulty_points
+                ) ORDER BY m.sort_order), '[]'::json) AS modifiers
+         FROM pos_sale_items psi
+         JOIN work_order_item_modifiers m ON m.work_order_item_id = psi.work_order_item_id
+         WHERE psi.sale_id = ANY(string_to_array({sale_ids_csv}, ',')::uuid[])
+         GROUP BY psi.id"
+    )
+    .select_as::<SaleItemModifiersRow>()
+    .await?;
+
+    Ok(rows.into_iter().map(|row| (row.id, row.modifiers)).collect())
+}
+
+/// One sale as the sale list shows it, lines and options included, or `None` when there is none.
+pub(super) async fn listed_sale(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    sale_id: Uuid,
+) -> laravel::Result<Option<Value>> {
+    let Some(sale) = db::query!(
+        tx,
+        "SELECT ps.id, ps.sale_number, ps.warehouse_id, w.name AS warehouse_name, ps.account_id,
+                fa.name AS account_name, ps.finance_transaction_id, ps.cashier_id,
+                e.full_name AS cashier_name, ps.customer_name, ps.payment_method, ps.subtotal,
+                ps.discount_type, ps.discount_value, ps.discount_amount, ps.tax_percent, ps.tax_amount,
+                ps.total_amount, ps.paid_amount, ps.change_amount, ps.status, ps.note, ps.void_reason,
+                ps.voided_at, ps.created_at
+         FROM pos_sales ps
+         JOIN employees e ON e.id = ps.cashier_id
+         JOIN finance_accounts fa ON fa.id = ps.account_id
+         LEFT JOIN warehouses w ON w.id = ps.warehouse_id
+         WHERE ps.id = {sale_id}"
+    )
+    .select_one_as::<ListedPosSaleRow>()
+    .await?
+    else {
+        return Ok(None);
     };
 
-    Ok((StatusCode::CREATED, Json(payload)).into_response())
+    let items = db::query!(tx, "SELECT * FROM pos_sale_items WHERE sale_id = {sale_id}")
+        .select_as::<PosSaleItemRow>()
+        .await?;
+    let modifiers = sale_item_modifiers_in(tx, &sale_id.to_string()).await?;
+    let mut json = sale.to_json();
+    json["items"] = Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                let mut line = item.to_json();
+                line["modifiers"] = Value::Array(modifiers.get(&item.id).cloned().unwrap_or_default());
+                line
+            })
+            .collect(),
+    );
+    Ok(Some(json))
+}
+
+#[derive(db::FromRow)]
+struct SaleItemModifiersRow {
+    id: Uuid,
+    #[db(json)]
+    modifiers: Vec<Value>,
+}
+
+#[derive(db::FromRow)]
+struct NamedRow {
+    name: String,
 }
 
 /// `GET /api/finance/pos/sales/{id}/receipt-pdf`: generates a POS receipt PDF, uploads it, saves key, and returns signed URL.
@@ -722,6 +943,7 @@ pub async fn receipt_pdf(Params(id): Params<String>) -> laravel::Result<Response
     let items = db::query!("SELECT * FROM pos_sale_items WHERE sale_id = {sale.id}")
         .select_as::<PosSaleItemRow>()
         .await?;
+    let modifiers = sale_item_modifiers(&sale.id.to_string()).await?;
 
     let pdf_bytes = generate_pos_receipt_pdf(&PosReceiptPdfInput {
         sale_number: &sale.sale_number,
@@ -740,6 +962,7 @@ pub async fn receipt_pdf(Params(id): Params<String>) -> laravel::Result<Response
                 unit: &it.unit,
                 unit_price: it.unit_price,
                 line_total: it.line_total,
+                details: receipt_details(it, modifiers.get(&it.id).map(Vec::as_slice)),
             })
             .collect(),
         subtotal: sale.subtotal,
@@ -965,6 +1188,16 @@ pub async fn void(
         .await?
         .expect("locked pos sale must update");
 
+        // A voided sale leaves its job unpaid, so the job goes back to the board to be charged again.
+        db::query!(
+            tx,
+            "UPDATE work_orders
+             SET status = 'ready', sale_id = NULL, invoiced_at = NULL, updated_at = {now}
+             WHERE sale_id = {sale.id}"
+        )
+        .update()
+        .await?;
+
         let entity = sale.id.to_string();
         let before_data = json!({
             "status": sale.status,
@@ -1072,6 +1305,34 @@ impl CreatePosSaleInput {
             note,
             items: items.expect("validated"),
         })
+    }
+
+    fn into_draft(self) -> SaleDraft {
+        SaleDraft {
+            warehouse_id: self.warehouse_id,
+            account_id: self.account_id,
+            customer_name: self.customer_name,
+            payment_method: self.payment_method,
+            discount_type: self.discount_type,
+            discount_value: self.discount_value,
+            tax_percent: self.tax_percent,
+            paid_amount: self.paid_amount,
+            note: self.note,
+            items: self
+                .items
+                .into_iter()
+                .map(|line| SaleLine {
+                    inventory_item_id: line.inventory_item_id,
+                    sku: line.sku,
+                    item_name: line.item_name,
+                    unit: line.unit,
+                    qty: line.qty,
+                    unit_price: line.unit_price,
+                    work_order_item_id: None,
+                    modifiers: Vec::new(),
+                })
+                .collect(),
+        }
     }
 }
 
@@ -1375,6 +1636,7 @@ struct PosSaleItemRow {
     unit_price: i64,
     unit_cost: i64,
     line_total: i64,
+    work_order_item_id: Option<Uuid>,
 }
 
 impl PosSaleItemRow {
@@ -1390,6 +1652,8 @@ impl PosSaleItemRow {
             "unit_price": self.unit_price.to_string(),
             "unit_cost": self.unit_cost.to_string(),
             "line_total": self.line_total.to_string(),
+            "work_order_item_id": self.work_order_item_id,
+            "modifiers": [],
         })
     }
 }

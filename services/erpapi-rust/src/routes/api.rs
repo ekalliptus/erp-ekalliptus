@@ -12,7 +12,7 @@ use crate::http::handlers::{
     portfolio_public, print_device_tokens, print_device_whatsapp, print_devices, print_job_approvals, print_job_files,
     print_job_finances, print_job_options, print_job_rejections, print_job_reprints, print_jobs, print_maintenance,
     print_pricing, profile, rbac_employees, rbac_employees_delete, rbac_employees_update, rbac_lists, rbac_roles,
-    rbac_system_reset, realtime, site_public, website_orders,
+    rbac_system_reset, realtime, service_pricing, site_public, website_orders, work_orders,
 };
 use crate::http::permissions::require_permission;
 
@@ -276,6 +276,27 @@ pub fn routes(route: &mut Router) {
             route
                 .post("/finance/pos/sales/{id}/void", finance_pos::void)
                 .middleware(require_permission("finance:approve"));
+            route
+                .get("/finance/pos/work-orders", work_orders::index)
+                .middleware(require_permission("finance:view"));
+            route
+                .post("/finance/pos/work-orders", work_orders::store)
+                .middleware(require_permission("finance:create"));
+            route
+                .get("/finance/pos/work-orders/{id}", work_orders::show)
+                .middleware(require_permission("finance:view"));
+            route
+                .post("/finance/pos/work-orders/{id}/invoice", work_orders::invoice)
+                .middleware(require_permission("finance:create"));
+            route
+                .post("/finance/pos/work-orders/{id}/status", work_orders::status)
+                .middleware(require_permission("finance:create"));
+            route
+                .get("/finance/pos/modifier-groups", service_pricing::index)
+                .middleware(require_permission("finance:view"));
+            route
+                .patch("/finance/pos/modifier-options/{id}", service_pricing::update)
+                .middleware(require_permission("finance:view"));
             route
                 .get("/inventory/warehouses", inventory_catalog::warehouses_index)
                 .middleware(require_permission("inventory:view"));

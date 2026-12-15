@@ -20,6 +20,8 @@ pub struct PosReceiptItemInput<'a> {
     pub unit: &'a str,
     pub unit_price: i64,
     pub line_total: i64,
+    /// What a repair line is made of, as (name, rupiah added); empty for a plain line.
+    pub details: Vec<(String, i64)>,
 }
 
 pub struct PosReceiptPdfInput<'a> {
@@ -128,7 +130,9 @@ pub fn generate_invoice_pdf(input: &InvoicePdfInput<'_>) -> Vec<u8> {
 /// Renders an 80mm-style thermal POS receipt PDF matching Node `generatePosReceiptPdf`.
 pub fn generate_pos_receipt_pdf(input: &PosReceiptPdfInput<'_>) -> Vec<u8> {
     let width = 240.0_f32;
-    let height = (265 + input.items.len() * 26 + usize::from(input.note.is_some()) * 18).max(380) as f32;
+    let detail_lines: usize = input.items.iter().map(|item| item.details.len()).sum();
+    let height =
+        (265 + input.items.len() * 26 + detail_lines * 10 + usize::from(input.note.is_some()) * 18).max(380) as f32;
     let mut pdf = PdfBuilder::new(width, height);
 
     let left = 14.0_f32;
@@ -190,6 +194,19 @@ pub fn generate_pos_receipt_pdf(input: &PosReceiptPdfInput<'_>) -> Vec<u8> {
         pdf.draw_text("F3", 7.8, left, y, MUTED, &qty_detail);
         pdf.draw_text("F3", 7.8, 150.0, y, MUTED, &format_idr(item.line_total));
         y -= line_h + 2.0;
+        for (name, delta) in &item.details {
+            let name: String = name.chars().take(26).collect();
+            pdf.draw_text("F3", 7.0, left + 6.0, y, MUTED, &name);
+            pdf.draw_text(
+                "F3",
+                7.0,
+                150.0,
+                y,
+                MUTED,
+                &format!("{}{}", if *delta < 0 { "-" } else { "+" }, format_idr(delta.abs())),
+            );
+            y -= 10.0;
+        }
     }
 
     pdf.draw_line(left, y + 4.0, right, y + 4.0, 0.6, (0.82, 0.85, 0.83));

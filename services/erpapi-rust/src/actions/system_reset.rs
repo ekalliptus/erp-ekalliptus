@@ -7,7 +7,9 @@ use crate::http::handlers::agent_storage::delete_object;
 use laravel::db::sqlx;
 
 /// The tables a system reset empties, in the order the Node.js service deletes them.
-pub const RESET_TABLES: [&str; 18] = [
+pub const RESET_TABLES: [&str; 19] = [
+    // Before pos_sales: an order that was charged points at its sale and keeps it from being deleted.
+    "work_orders",
     "print_wa_outbox",
     "print_jobs",
     "pos_sale_items",
