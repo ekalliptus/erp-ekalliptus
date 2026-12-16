@@ -105,35 +105,52 @@ class _Api extends ApiClient {
     };
   }
 
+  /// Status of the one order on the list, moved by [setWorkOrderStatus] as the server would.
+  String orderStatus = 'pending_diagnosis';
+  final statusChanges = <(String, String, String?)>[];
+
+  @override
+  Future<Map<String, dynamic>> setWorkOrderStatus(String id,
+      {required String status, String? cancelReason}) async {
+    statusChanges.add((id, status, cancelReason));
+    orderStatus = status;
+    return {
+      'work_order': {'id': id, 'status': status}
+    };
+  }
+
   @override
   Future<Map<String, dynamic>> fetchWorkOrders(
           {String status = 'open', int limit = 30, int offset = 0}) async =>
       {
         'work_orders': [
-          {
-            'id': 'wo-9',
-            'wo_number': 'WO-9',
-            'status': 'pending_diagnosis',
-            'customer_name': 'Budi',
-            'device_label': 'Asus X441',
-            'estimate_min': '100000',
-            'estimate_max': '200000',
-            'total_amount': '0',
-            'items': [
-              {
-                'id': 'it-1',
-                'line_kind': 'service_labor',
-                'inventory_item_id': 'svc-1',
-                'item_name': 'Ganti Keyboard',
-                'qty': 1,
-                'customer_supplied_part': false,
-                'technician_note': null,
-                'modifiers': [
-                  {'modifier_option_id': 'o-clip'}
-                ]
-              },
-            ],
-          },
+          if (status != 'open' ||
+              const ['pending_diagnosis', 'in_progress', 'ready']
+                  .contains(orderStatus))
+            {
+              'id': 'wo-9',
+              'wo_number': 'WO-9',
+              'status': orderStatus,
+              'customer_name': 'Budi',
+              'device_label': 'Asus X441',
+              'estimate_min': '100000',
+              'estimate_max': '200000',
+              'total_amount': '0',
+              'items': [
+                {
+                  'id': 'it-1',
+                  'line_kind': 'service_labor',
+                  'inventory_item_id': 'svc-1',
+                  'item_name': 'Ganti Keyboard',
+                  'qty': 1,
+                  'customer_supplied_part': false,
+                  'technician_note': null,
+                  'modifiers': [
+                    {'modifier_option_id': 'o-clip'}
+                  ]
+                },
+              ],
+            },
         ],
       };
 }
@@ -245,7 +262,7 @@ void main() {
     await _pumpRegister(tester, api);
     await tester.tap(find.byKey(const ValueKey('open-work-orders')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('work-order-wo-9')));
+    await tester.tap(find.byKey(const ValueKey('bill-wo-9')));
     await tester.pumpAndSettle();
 
     // The order opens with its cart already pulled up.
@@ -262,5 +279,52 @@ void main() {
     expect(invoice['id'], 'wo-9');
     expect((invoice['lines'] as List).single['service_id'], 'svc-1');
     expect(invoice['checkout']['paid_amount'], 100000);
+  });
+
+  testWidgets(
+      'an order waiting for diagnosis is started, then marked done, as on the web',
+      (tester) async {
+    final api = _Api();
+    await _pumpRegister(tester, api);
+    await tester.tap(find.byKey(const ValueKey('open-work-orders')));
+    await tester.pumpAndSettle();
+    // Only the next step is offered: an order waiting for diagnosis cannot be done yet.
+    expect(find.byKey(const ValueKey('done-wo-9')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('start-wo-9')));
+    await tester.pumpAndSettle();
+    expect(api.statusChanges, [('wo-9', 'in_progress', null)]);
+    expect(find.text('Dikerjakan'), findsOneWidget);
+    expect(find.byKey(const ValueKey('start-wo-9')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('done-wo-9')));
+    await tester.pumpAndSettle();
+    expect(api.statusChanges.last, ('wo-9', 'ready', null));
+    expect(find.text('Selesai dikerjakan'), findsOneWidget);
+    // A finished order is still billed from the list.
+    expect(find.byKey(const ValueKey('bill-wo-9')), findsOneWidget);
+  });
+
+  testWidgets('cancelling asks why, and the order leaves the open list',
+      (tester) async {
+    final api = _Api();
+    await _pumpRegister(tester, api);
+    await tester.tap(find.byKey(const ValueKey('open-work-orders')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('cancel-wo-9')));
+    await tester.pumpAndSettle();
+
+    final confirm = find.byKey(const ValueKey('cancel-confirm'));
+    await tester.enterText(find.byKey(const ValueKey('cancel-reason')), 'ok');
+    await tester.pump();
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tester.enterText(
+        find.byKey(const ValueKey('cancel-reason')), '  Pelanggan batal  ');
+    await tester.pump();
+    await tester.tap(confirm);
+    await tester.pumpAndSettle();
+
+    expect(api.statusChanges, [('wo-9', 'cancelled', 'Pelanggan batal')]);
+    expect(find.text('WO-9'), findsNothing);
   });
 }
