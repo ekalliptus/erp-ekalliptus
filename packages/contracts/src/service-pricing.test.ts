@@ -261,6 +261,45 @@ describe('laptop service catalog seed', () => {
     }),
   });
 
+  // The shop's printed price list, "Daftar Harga Servis Laptop": section, name, and starting price
+  // of each service, in the order printed.
+  it('matches the published price list, section by section', () => {
+    const categories = new Map(seed.categories.map((c) => [c.code, c.name]));
+    const printed = [
+      ['Hardware & Upgrade', 'Mati Total', 199000],
+      ['Hardware & Upgrade', 'Ganti Layar', 100000],
+      ['Hardware & Upgrade', 'Ganti Keyboard', 100000],
+      ['Hardware & Upgrade', 'Port Charger', 100000],
+      ['Hardware & Upgrade', 'Ganti Baterai', 50000],
+      ['Hardware & Upgrade', 'Upgrade SSD', 50000],
+      ['Hardware & Upgrade', 'Upgrade RAM', 50000],
+      ['Hardware & Upgrade', 'Repair Engsel', 100000],
+      ['Hardware & Upgrade', 'Speaker Sember', 100000],
+      ['Software & Perbaikan', 'Instal Windows', 50000],
+      ['Software & Perbaikan', 'Instal Software', 25000],
+      ['Software & Perbaikan', 'Aktivasi', 25000],
+      ['Software & Perbaikan', 'BlueScreen', 75000],
+      ['Software & Perbaikan', 'BlackScreen', 100000],
+      ['Software & Perbaikan', 'No Display', 150000],
+      ['Software & Perbaikan', 'Layar Blank', 150000],
+      ['Software & Perbaikan', 'Keyboard Error', 50000],
+      ['Software & Perbaikan', 'Wifi Error', 25000],
+    ];
+    assert.deepEqual(
+      seed.services.map((s) => [categories.get(s.category), s.name, s.base_price]),
+      printed,
+    );
+    assert.deepEqual([...categories.values()], ['Hardware & Upgrade', 'Software & Perbaikan']);
+  });
+
+  // The list prices are "mulai dari": no choice of options may quote less than that.
+  it('never quotes a service below its starting price', () => {
+    for (const service of seed.services) {
+      const range = servicePriceRange(definition(service), seed.percent_basis);
+      assert.equal(range.min, service.base_price, service.sku);
+    }
+  });
+
   it('lists the 18 services the shop offers, each once', () => {
     assert.equal(seed.services.length, 18);
     assert.equal(new Set(seed.services.map((s) => s.sku)).size, 18);

@@ -3,10 +3,8 @@
   "currency": "IDR",
   "percent_basis": "base",
   "categories": [
-    { "code": "hardware", "name": "Perbaikan Hardware", "sort_order": 1 },
-    { "code": "board", "name": "Mainboard & Layar Tidak Tampil", "sort_order": 2 },
-    { "code": "upgrade", "name": "Upgrade Komponen", "sort_order": 3 },
-    { "code": "software", "name": "Software & Sistem", "sort_order": 4 }
+    { "code": "hardware", "name": "Hardware & Upgrade", "sort_order": 1 },
+    { "code": "software", "name": "Software & Perbaikan", "sort_order": 2 }
   ],
   "modifier_groups": [
     {
@@ -82,7 +80,7 @@
       "code": "battery_access", "name": "Akses Baterai", "scope": "service",
       "selection": "single", "required": true, "max_select": null,
       "options": [
-        { "code": "external", "name": "Eksternal Lepas-Pasang (Gratis Jasa)", "adjustment_type": "fixed", "amount": -50000, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": false },
+        { "code": "external", "name": "Eksternal Lepas-Pasang", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": false },
         { "code": "internal", "name": "Internal Baut Standar", "adjustment_type": "fixed", "amount": 0, "percent_bp": 0, "extra_minutes": 0, "difficulty_points": 0, "is_default": true },
         { "code": "glued", "name": "Internal Lem / Ultrabook", "adjustment_type": "fixed", "amount": 75000, "percent_bp": 0, "extra_minutes": 45, "difficulty_points": 2, "is_default": false }
       ]
@@ -218,23 +216,23 @@
     }
   ],
   "services": [
-    { "sku": "SVC-MATI-TOTAL", "name": "Servis Mati Total / Motherboard", "category": "board", "base_price": 250000, "base_minutes": 240, "difficulty_points": 5, "diagnosis_required": true, "modifier_groups": ["board_damage", "board_extra", "device_tier", "sla", "location"] },
-    { "sku": "SVC-GANTI-LAYAR", "name": "Ganti / Bongkar Pasang Layar", "category": "hardware", "base_price": 100000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["screen_type", "device_tier", "sla", "location"] },
+    { "sku": "SVC-MATI-TOTAL", "name": "Mati Total", "category": "hardware", "base_price": 199000, "base_minutes": 240, "difficulty_points": 5, "diagnosis_required": true, "modifier_groups": ["board_damage", "board_extra", "device_tier", "sla", "location"] },
+    { "sku": "SVC-GANTI-LAYAR", "name": "Ganti Layar", "category": "hardware", "base_price": 100000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["screen_type", "device_tier", "sla", "location"] },
     { "sku": "SVC-GANTI-KEYBOARD", "name": "Ganti Keyboard", "category": "hardware", "base_price": 100000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["keyboard_mount", "keyboard_extra", "device_tier", "sla", "location"] },
-    { "sku": "SVC-PORT-CHARGER", "name": "Perbaikan Port Charger", "category": "hardware", "base_price": 75000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["port_type", "device_tier", "sla", "location"] },
+    { "sku": "SVC-PORT-CHARGER", "name": "Port Charger", "category": "hardware", "base_price": 100000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["port_type", "device_tier", "sla", "location"] },
     { "sku": "SVC-GANTI-BATERAI", "name": "Ganti Baterai", "category": "hardware", "base_price": 50000, "base_minutes": 30, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["battery_access", "device_tier", "sla", "location"] },
-    { "sku": "SVC-UPGRADE-SSD", "name": "Upgrade SSD", "category": "upgrade", "base_price": 50000, "base_minutes": 30, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["component_access", "storage_package", "device_tier", "sla", "location"] },
-    { "sku": "SVC-UPGRADE-RAM", "name": "Upgrade RAM", "category": "upgrade", "base_price": 50000, "base_minutes": 20, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["component_access", "device_tier", "sla", "location"] },
-    { "sku": "SVC-INSTAL-SOFTWARE", "name": "Instal Software", "category": "software", "base_price": 35000, "base_minutes": 30, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["software_kind", "sla", "location"] },
-    { "sku": "SVC-INSTAL-WINDOWS", "name": "Instal Ulang Windows", "category": "software", "base_price": 50000, "base_minutes": 90, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["os_package", "data_backup", "sla", "location"] },
+    { "sku": "SVC-UPGRADE-SSD", "name": "Upgrade SSD", "category": "hardware", "base_price": 50000, "base_minutes": 30, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["component_access", "storage_package", "device_tier", "sla", "location"] },
+    { "sku": "SVC-UPGRADE-RAM", "name": "Upgrade RAM", "category": "hardware", "base_price": 50000, "base_minutes": 20, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["component_access", "device_tier", "sla", "location"] },
     { "sku": "SVC-REPAIR-ENGSEL", "name": "Repair Engsel", "category": "hardware", "base_price": 100000, "base_minutes": 90, "difficulty_points": 2, "diagnosis_required": false, "modifier_groups": ["hinge_repair", "device_tier", "sla", "location"] },
-    { "sku": "SVC-BLUESCREEN", "name": "Perbaikan BlueScreen", "category": "software", "base_price": 75000, "base_minutes": 90, "difficulty_points": 2, "diagnosis_required": true, "modifier_groups": ["bsod_fix", "data_backup", "sla", "location"] },
-    { "sku": "SVC-BLACKSCREEN", "name": "Perbaikan BlackScreen", "category": "board", "base_price": 100000, "base_minutes": 90, "difficulty_points": 2, "diagnosis_required": true, "modifier_groups": ["blackscreen_cause", "device_tier", "sla", "location"] },
-    { "sku": "SVC-NO-DISPLAY", "name": "Perbaikan No Display", "category": "board", "base_price": 150000, "base_minutes": 120, "difficulty_points": 3, "diagnosis_required": true, "modifier_groups": ["nodisplay_cause", "board_extra", "device_tier", "sla", "location"] },
-    { "sku": "SVC-WIFI-ERROR", "name": "Perbaikan Wifi Error", "category": "hardware", "base_price": 50000, "base_minutes": 45, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["wifi_fix", "device_tier", "sla", "location"] },
-    { "sku": "SVC-KEYBOARD-ERROR", "name": "Perbaikan Keyboard Error", "category": "hardware", "base_price": 50000, "base_minutes": 45, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["keyboard_fault", "device_tier", "sla", "location"] },
-    { "sku": "SVC-SPEAKER-SEMBER", "name": "Perbaikan Speaker Sember", "category": "hardware", "base_price": 50000, "base_minutes": 45, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["speaker_fix", "device_tier", "sla", "location"] },
-    { "sku": "SVC-LAYAR-BLANK", "name": "Perbaikan Layar Blank", "category": "board", "base_price": 75000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": true, "modifier_groups": ["blank_cause", "device_tier", "sla", "location"] },
-    { "sku": "SVC-AKTIVASI", "name": "Aktivasi Windows / Office", "category": "software", "base_price": 25000, "base_minutes": 15, "difficulty_points": 0, "diagnosis_required": false, "modifier_groups": ["activation_product", "sla", "location"] }
+    { "sku": "SVC-SPEAKER-SEMBER", "name": "Speaker Sember", "category": "hardware", "base_price": 100000, "base_minutes": 45, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["speaker_fix", "device_tier", "sla", "location"] },
+    { "sku": "SVC-INSTAL-WINDOWS", "name": "Instal Windows", "category": "software", "base_price": 50000, "base_minutes": 90, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["os_package", "data_backup", "sla", "location"] },
+    { "sku": "SVC-INSTAL-SOFTWARE", "name": "Instal Software", "category": "software", "base_price": 25000, "base_minutes": 30, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["software_kind", "sla", "location"] },
+    { "sku": "SVC-AKTIVASI", "name": "Aktivasi", "category": "software", "base_price": 25000, "base_minutes": 15, "difficulty_points": 0, "diagnosis_required": false, "modifier_groups": ["activation_product", "sla", "location"] },
+    { "sku": "SVC-BLUESCREEN", "name": "BlueScreen", "category": "software", "base_price": 75000, "base_minutes": 90, "difficulty_points": 2, "diagnosis_required": true, "modifier_groups": ["bsod_fix", "data_backup", "sla", "location"] },
+    { "sku": "SVC-BLACKSCREEN", "name": "BlackScreen", "category": "software", "base_price": 100000, "base_minutes": 90, "difficulty_points": 2, "diagnosis_required": true, "modifier_groups": ["blackscreen_cause", "device_tier", "sla", "location"] },
+    { "sku": "SVC-NO-DISPLAY", "name": "No Display", "category": "software", "base_price": 150000, "base_minutes": 120, "difficulty_points": 3, "diagnosis_required": true, "modifier_groups": ["nodisplay_cause", "board_extra", "device_tier", "sla", "location"] },
+    { "sku": "SVC-LAYAR-BLANK", "name": "Layar Blank", "category": "software", "base_price": 150000, "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": true, "modifier_groups": ["blank_cause", "device_tier", "sla", "location"] },
+    { "sku": "SVC-KEYBOARD-ERROR", "name": "Keyboard Error", "category": "software", "base_price": 50000, "base_minutes": 45, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["keyboard_fault", "device_tier", "sla", "location"] },
+    { "sku": "SVC-WIFI-ERROR", "name": "Wifi Error", "category": "software", "base_price": 25000, "base_minutes": 45, "difficulty_points": 1, "diagnosis_required": false, "modifier_groups": ["wifi_fix", "device_tier", "sla", "location"] }
   ]
 }

@@ -221,7 +221,7 @@ async fn a_job_waits_for_diagnosis_before_it_is_charged(app: Application) -> lar
 
     let mut form = job(product(&catalog, "SVC-MATI-TOTAL"), &[]);
     form["status"] = json!("pending_diagnosis");
-    form["checkout"] = checkout(250000);
+    form["checkout"] = checkout(199000);
     app.post(WO).token(&token).json(form.clone()).await.assert_bad_request();
 
     // Nothing is charged until the job is known: the customer is told a range instead.
@@ -230,8 +230,8 @@ async fn a_job_waits_for_diagnosis_before_it_is_charged(app: Application) -> lar
     created.assert_created();
     let wo = created.json()["work_order"].clone();
     assert_eq!(wo["status"], "pending_diagnosis");
-    assert_eq!(wo["estimate_min"], "250000");
-    assert_eq!(wo["estimate_max"], "1125000");
+    assert_eq!(wo["estimate_min"], "199000");
+    assert_eq!(wo["estimate_max"], "1048500");
     let path = format!("{WO}/{}", wo["id"].as_str().unwrap());
     app.get(format!("{WO}?status=open"))
         .token(&token)
@@ -260,10 +260,10 @@ async fn a_job_waits_for_diagnosis_before_it_is_charged(app: Application) -> lar
         .await
         .assert_ok();
 
-    // The technician found a damaged trace: 250000 + 150000.
+    // The technician found a damaged trace: 199000 + 150000.
     let invoice = format!("{path}/invoice");
     let mut found_job = job(product(&catalog, "SVC-MATI-TOTAL"), &["trace_bios"]);
-    found_job["checkout"] = checkout(400000);
+    found_job["checkout"] = checkout(349000);
     found_job["checkout"]["paid_amount"] = json!(100);
     app.post(&invoice)
         .token(&token)
@@ -271,7 +271,7 @@ async fn a_job_waits_for_diagnosis_before_it_is_charged(app: Application) -> lar
         .await
         .assert_bad_request();
     let mut stale = found_job.clone();
-    stale["checkout"] = checkout(250000);
+    stale["checkout"] = checkout(199000);
     app.post(&invoice).token(&token).json(stale).await.assert_conflict();
     let mut unpaid = found_job.clone();
     unpaid.as_object_mut().unwrap().remove("checkout");
@@ -281,12 +281,12 @@ async fn a_job_waits_for_diagnosis_before_it_is_charged(app: Application) -> lar
         .token(&token)
         .await
         .assert_ok()
-        .assert_json(json!({ "work_order": { "total_amount": "250000" } }));
+        .assert_json(json!({ "work_order": { "total_amount": "199000" } }));
 
-    found_job["checkout"] = checkout(400000);
+    found_job["checkout"] = checkout(349000);
     let paid = app.post(&invoice).token(&token).json(found_job).await;
     paid.assert_ok()
-        .assert_json(json!({ "work_order": { "status": "invoiced", "total_amount": "400000" } }));
+        .assert_json(json!({ "work_order": { "status": "invoiced", "total_amount": "349000" } }));
     app.assert_database_count("finance_transactions", 1).await;
     app.post(&status)
         .token(&token)
@@ -299,7 +299,25 @@ async fn a_job_waits_for_diagnosis_before_it_is_charged(app: Application) -> lar
 #[laravel::test(app = support::with_sessions)]
 async fn a_free_job_with_the_customers_part_is_closed_without_a_sale(app: Application) -> laravel::Result<()> {
     let (token, _) = seed_pos().await?;
+    let owner = seed_owner().await?;
     import_catalog().await?;
+    // The price list starts every job at its list price, so the Owner makes this option free first.
+    let catalog = app.get(CATALOG).token(&token).await.json();
+    let battery = product(&catalog, "SVC-GANTI-BATERAI");
+    let external = battery["modifier_groups"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["code"] == "external")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    app.patch(format!("/api/finance/pos/modifier-options/{external}"))
+        .token(&owner)
+        .json(json!({ "amount": -50000 }))
+        .await
+        .assert_ok();
     let catalog = app.get(CATALOG).token(&token).await.json();
 
     let mut form = job(product(&catalog, "SVC-GANTI-BATERAI"), &["external"]);

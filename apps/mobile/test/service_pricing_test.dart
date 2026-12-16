@@ -361,24 +361,24 @@ void main() {
     // the engine or the seed that moves a quoted estimate shows up here.
     test('quotes the estimate ranges listed in the design document', () {
       const expected = {
-        'SVC-MATI-TOTAL': (min: 250000, max: 1125000),
+        'SVC-MATI-TOTAL': (min: 199000, max: 1048500),
         'SVC-GANTI-LAYAR': (min: 100000, max: 550000),
         'SVC-GANTI-KEYBOARD': (min: 100000, max: 575000),
-        'SVC-PORT-CHARGER': (min: 75000, max: 412500),
-        'SVC-GANTI-BATERAI': (min: 0, max: 350000),
+        'SVC-PORT-CHARGER': (min: 100000, max: 450000),
+        'SVC-GANTI-BATERAI': (min: 50000, max: 350000),
         'SVC-UPGRADE-SSD': (min: 50000, max: 550000),
         'SVC-UPGRADE-RAM': (min: 50000, max: 325000),
-        'SVC-INSTAL-SOFTWARE': (min: 35000, max: 285000),
-        'SVC-INSTAL-WINDOWS': (min: 50000, max: 385000),
         'SVC-REPAIR-ENGSEL': (min: 100000, max: 550000),
+        'SVC-SPEAKER-SEMBER': (min: 100000, max: 450000),
+        'SVC-INSTAL-WINDOWS': (min: 50000, max: 385000),
+        'SVC-INSTAL-SOFTWARE': (min: 25000, max: 275000),
+        'SVC-AKTIVASI': (min: 25000, max: 250000),
         'SVC-BLUESCREEN': (min: 75000, max: 375000),
         'SVC-BLACKSCREEN': (min: 100000, max: 450000),
         'SVC-NO-DISPLAY': (min: 150000, max: 875000),
-        'SVC-WIFI-ERROR': (min: 50000, max: 325000),
+        'SVC-LAYAR-BLANK': (min: 150000, max: 575000),
         'SVC-KEYBOARD-ERROR': (min: 50000, max: 375000),
-        'SVC-SPEAKER-SEMBER': (min: 50000, max: 375000),
-        'SVC-LAYAR-BLANK': (min: 75000, max: 462500),
-        'SVC-AKTIVASI': (min: 25000, max: 250000),
+        'SVC-WIFI-ERROR': (min: 25000, max: 287500),
       };
       expect(services.map((s) => s['sku']).toSet(), expected.keys.toSet());
       for (final service in services) {

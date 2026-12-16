@@ -85,30 +85,32 @@ Rentang harga tiap layanan dari data awal (untuk estimasi "Tunggu Diagnosa"):
 
 | Layanan | Dasar | Rentang |
 |---|---|---|
-| Servis Mati Total / Motherboard | 250.000 | 250.000 sampai 1.125.000 |
-| Ganti / Bongkar Pasang Layar | 100.000 | 100.000 sampai 550.000 |
+| **Hardware & Upgrade** | | |
+| Mati Total | 199.000 | 199.000 sampai 1.048.500 |
+| Ganti Layar | 100.000 | 100.000 sampai 550.000 |
 | Ganti Keyboard | 100.000 | 100.000 sampai 575.000 |
-| Perbaikan Port Charger | 75.000 | 75.000 sampai 412.500 |
-| Ganti Baterai | 50.000 | 0 sampai 350.000 |
+| Port Charger | 100.000 | 100.000 sampai 450.000 |
+| Ganti Baterai | 50.000 | 50.000 sampai 350.000 |
 | Upgrade SSD | 50.000 | 50.000 sampai 550.000 |
 | Upgrade RAM | 50.000 | 50.000 sampai 325.000 |
-| Instal Software | 35.000 | 35.000 sampai 285.000 |
-| Instal Ulang Windows | 50.000 | 50.000 sampai 385.000 |
 | Repair Engsel | 100.000 | 100.000 sampai 550.000 |
-| Perbaikan BlueScreen | 75.000 | 75.000 sampai 375.000 |
-| Perbaikan BlackScreen | 100.000 | 100.000 sampai 450.000 |
-| Perbaikan No Display | 150.000 | 150.000 sampai 875.000 |
-| Perbaikan Wifi Error | 50.000 | 50.000 sampai 325.000 |
-| Perbaikan Keyboard Error | 50.000 | 50.000 sampai 375.000 |
-| Perbaikan Speaker Sember | 50.000 | 50.000 sampai 375.000 |
-| Perbaikan Layar Blank | 75.000 | 75.000 sampai 462.500 |
-| Aktivasi Windows / Office | 25.000 | 25.000 sampai 250.000 |
+| Speaker Sember | 100.000 | 100.000 sampai 450.000 |
+| **Software & Perbaikan** | | |
+| Instal Windows | 50.000 | 50.000 sampai 385.000 |
+| Instal Software | 25.000 | 25.000 sampai 275.000 |
+| Aktivasi | 25.000 | 25.000 sampai 250.000 |
+| BlueScreen | 75.000 | 75.000 sampai 375.000 |
+| BlackScreen | 100.000 | 100.000 sampai 450.000 |
+| No Display | 150.000 | 150.000 sampai 875.000 |
+| Layar Blank | 150.000 | 150.000 sampai 575.000 |
+| Keyboard Error | 50.000 | 50.000 sampai 375.000 |
+| Wifi Error | 25.000 | 25.000 sampai 287.500 |
 
-Harga ini perkiraan pasar jasa servis di Jawa Tengah. Pemilik menyesuaikannya lewat berkas seed sebelum diterapkan, atau lewat CRUD Owner setelahnya.
+Nama, bagian, dan harga dasar mengikuti daftar harga resmi toko ("Daftar Harga Servis Laptop": harga mulai dari, jasa teknisi saja, belum termasuk sparepart), dan tes seed mencocokkannya baris demi baris. Karena harga itu "mulai dari", tidak ada pilihan opsi bawaan yang membuat jasa lebih murah dari harga dasarnya. Nominal opsi (tingkat kesulitan, tipe perangkat, kecepatan, lokasi) tidak ada di daftar itu dan masih perkiraan; Owner mengubahnya lewat editor opsi.
 
 ## 4. Data awal
 
-`packages/db/seeds/laptop-service-catalog.json` memuat 4 kategori, 24 grup opsi, dan 18 layanan. Grup global (`device_tier`, `sla`, `location`, `data_backup`) dipakai ulang oleh banyak layanan; grup lain khusus satu layanan. Kode grup dan opsi stabil, jadi penerapan ke database bisa `INSERT ... ON CONFLICT (code) DO UPDATE` tanpa menggandakan. Tes seed menjaga:
+`packages/db/seeds/laptop-service-catalog.json` memuat 2 kategori, 24 grup opsi, dan 18 layanan. Grup global (`device_tier`, `sla`, `location`, `data_backup`) dipakai ulang oleh banyak layanan; grup lain khusus satu layanan. Kode grup dan opsi stabil, jadi penerapan ke database bisa `INSERT ... ON CONFLICT (code) DO UPDATE` tanpa menggandakan. Tes seed menjaga:
 
 - 18 layanan dengan SKU dan nama unik;
 - setiap rujukan kategori dan grup ada;
@@ -131,7 +133,7 @@ Respons yang ada ditambah `service_pricing`. Grup dan opsi disertakan per layana
   "products": [],
   "service_pricing": {
     "percent_basis": "base",
-    "categories": [{ "id": "3c1e...", "code": "hardware", "name": "Perbaikan Hardware" }],
+    "categories": [{ "id": "3c1e...", "code": "hardware", "name": "Hardware & Upgrade" }],
     "services": [
       {
         "id": "6f1c...",

@@ -152,7 +152,9 @@ it('labels each option with what it does to the price', () => {
   assert.equal(plain(optionBadge(def, opt('device_tier.standard'))), 'Gratis');
   const bat = toServiceDefinition(battery);
   const external = bat.modifier_groups[0]!.options.find((o) => o.id === 'battery_access.external')!;
-  assert.equal(plain(optionBadge(bat, external)), '-Rp 50.000');
+  assert.equal(plain(optionBadge(bat, external)), 'Gratis');
+  // The seed has no discount left, but the Owner can still set one.
+  assert.equal(plain(optionBadge(bat, { ...external, amount: -50000 })), '-Rp 50.000');
   // Half a percent of the base is rounded the way the engine rounds it.
   assert.equal(plain(optionBadge({ ...def, base_price: 75000 }, { ...opt('device_tier.ultrabook'), percent_bp: 1250 })), '+12,5% · Rp 9.375');
 });

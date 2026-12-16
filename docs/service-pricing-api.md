@@ -14,7 +14,7 @@ Kontrak yang dibangun di rilis 1.3.8. Ini menggantikan bagian 5 `service-pricing
   "id": "6f1c...", "sku": "SVC-GANTI-KEYBOARD", "name": "Ganti Keyboard", "unit": "jasa",
   "item_type": "service", "sell_price": "100000", "allow_custom_price": false,
   "base_minutes": 60, "difficulty_points": 2, "diagnosis_required": false,
-  "service_category": { "code": "hardware", "name": "Perbaikan Hardware" },
+  "service_category": { "code": "hardware", "name": "Hardware & Upgrade" },
   "modifier_groups": [
     {
       "id": "a01d...", "code": "keyboard_mount", "name": "Tipe Pemasangan Keyboard",
