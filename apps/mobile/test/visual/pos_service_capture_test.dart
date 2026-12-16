@@ -75,7 +75,14 @@ class _Api extends ApiClient {
             'type': 'cash',
             'balance': '250000',
             'is_active': true
-          }
+          },
+          {
+            'id': 'qris-1',
+            'name': 'QRIS DANA',
+            'type': 'qris',
+            'balance': '0',
+            'is_active': true
+          },
         ],
         'products': [
           {
@@ -159,6 +166,17 @@ class _Api extends ApiClient {
               'stocks_by_warehouse': {'wh-1': 9}
             },
         ],
+      };
+
+  /// A real dynamic QRIS (made by the Rust server from a test static QRIS), so the code drawn is
+  /// the size a wallet app would scan.
+  @override
+  Future<Map<String, dynamic>> fetchPosQris(int amount) async => {
+        'qris':
+            '00020101021226630011ID.DANA.WWW011893600915000000000102150000000000000010303UMI51440014ID.CO.QRIS.WWW0215ID10200000000000303UMI5204899953033605405$amount'
+                '5802ID5918Ekalliptus Digital6010Kota Tegal6105521116304ABCD',
+        'amount': amount,
+        'merchant_name': 'Ekalliptus Digital',
       };
 
   @override
@@ -320,6 +338,14 @@ final _scenes = <String, Future<void> Function(WidgetTester)>{
   },
   'work-orders': (tester) async {
     await tester.tap(find.byKey(const ValueKey('open-work-orders')));
+    await _settle(tester);
+  },
+  'pay-qris': (tester) async {
+    await tester.tap(find.text('Aksesoris Laptop Nomor 1'));
+    await _settle(tester);
+    await tester.tap(find.byType(PosCartBar));
+    await _settle(tester);
+    await tester.tap(find.text('QRIS'));
     await _settle(tester);
   },
 };

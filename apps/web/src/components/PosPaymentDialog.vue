@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { moneyFromKeypad, validateSale } from '@ekalliptus/contracts/pos';
+import { useQuery } from '@tanstack/vue-query';
 import { Banknote, Delete, Landmark, QrCode, Smartphone, X } from 'lucide-vue-next';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import type { PosCartItem, PosPaymentMethod } from '@ekalliptus/contracts/pos';
+import { ApiError, erpApi } from '../lib/api.ts';
 import { formatRupiah } from '../lib/format.ts';
+import QrCodeCanvas from './QrCodeCanvas.vue';
 
 const props = defineProps<{
   cart: PosCartItem[];
@@ -38,6 +41,17 @@ const quickAmounts = computed(() => {
 });
 
 const shortBy = computed(() => Math.max(0, props.total - paid.value));
+
+// The QR the customer scans already carries the total, so their app fills in the amount.
+const qris = useQuery({
+  queryKey: computed(() => ['pos', 'qris', props.total]),
+  queryFn: () => erpApi.finance.posQris(props.total),
+  enabled: computed(() => props.method === 'qris' && props.total > 0),
+  staleTime: Infinity,
+  retry: (count, error) => !(error instanceof ApiError && error.status < 500) && count < 2,
+});
+/** The shop has no QRIS set up: the customer scans the one at the counter and types the total. */
+const qrisMissing = computed(() => qris.error.value instanceof ApiError && qris.error.value.status === 503);
 
 /** Why the sale cannot be completed yet with what has been entered so far. */
 const reason = computed(
@@ -138,7 +152,25 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
           </div>
         </template>
 
+        <template v-else-if="method === 'qris' && !qrisMissing">
+          <div class="flex flex-col items-center gap-1.5 text-center">
+            <div v-if="qris.data.value" :data-qris="qris.data.value.qris" class="flex flex-col items-center gap-1">
+              <QrCodeCanvas :value="qris.data.value.qris" :size="232" :label="`QRIS ${formatRupiah(total)}`" />
+              <p class="text-xs font-semibold text-text-primary">{{ qris.data.value.merchant_name }}</p>
+            </div>
+            <div v-else-if="qris.isError.value" role="alert" class="w-full rounded-xl bg-danger-soft px-4 py-3 text-sm text-danger">
+              QR tidak bisa dimuat. Periksa koneksi, lalu
+              <button type="button" class="font-bold underline" @click="qris.refetch()">coba lagi</button>.
+            </div>
+            <div v-else class="h-[258px] w-[258px] max-w-full animate-pulse rounded-lg bg-surface-subtle" aria-label="Memuat QRIS" />
+            <p class="text-sm text-text-secondary">
+              Pelanggan scan dengan aplikasi bank atau e-wallet; nominal {{ formatRupiah(total) }} terisi otomatis. Tekan konfirmasi setelah notifikasi uang masuk.
+            </p>
+          </div>
+        </template>
+
         <p v-else class="rounded-xl bg-surface-subtle px-4 py-3 text-sm text-text-secondary">
+          <template v-if="qrisMissing">QRIS toko belum diatur, jadi QR berisi nominal belum bisa dibuat. </template>
           Minta pelanggan membayar sebesar {{ formatRupiah(total) }} lewat {{ METHOD_LABELS[method] }}, lalu tekan konfirmasi setelah pembayaran diterima.
         </p>
 

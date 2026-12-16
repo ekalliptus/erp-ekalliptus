@@ -15,7 +15,9 @@ use crate::actions::finance::{
     parse_required_enum, rejected,
 };
 use crate::actions::finance_pdf::{PosReceiptItemInput, PosReceiptPdfInput, generate_pos_receipt_pdf};
+use crate::actions::qris;
 use crate::actions::realtime::emit_erp_event_in_tx;
+use crate::config::services::Payments;
 use crate::http::guards::AuthenticatedEmployee;
 use crate::http::handlers::print_jobs::{
     parse_optional_enum, parse_optional_i32_range, parse_optional_nullable_string, parse_optional_rupiah,
@@ -59,6 +61,48 @@ pub struct PosSalesQuery {
     pub status: Option<String>,
     pub payment_method: Option<String>,
     pub limit: Option<i64>,
+}
+
+#[laravel::query]
+pub struct PosQrisQuery {
+    pub amount: Option<String>,
+}
+
+/// The largest bill a QRIS is made for; well above any sale, and short enough for tag 54.
+const MAX_QRIS_AMOUNT: u64 = 10_000_000_000;
+
+/// `GET /api/finance/pos/qris?amount=`: the shop's QRIS carrying the exact amount, so the customer's
+/// wallet app fills it in. Nothing is recorded; the sale is booked as usual once the money is in.
+pub async fn qris(Query(query): Query<PosQrisQuery>) -> laravel::Result<Response> {
+    let amount = query
+        .amount
+        .as_deref()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|amount| (1..=MAX_QRIS_AMOUNT).contains(amount));
+    let Some(amount) = amount else {
+        return Ok(invalid(
+            json!({ "formErrors": [], "fieldErrors": { "amount": ["Expected a whole rupiah from 1"] } }),
+        ));
+    };
+    let config = laravel::config();
+    let static_qris = config.section::<Payments>().static_qris.clone().unwrap_or_default();
+    let dynamic = qris::validate_static(&static_qris).and_then(|()| qris::to_dynamic(&static_qris, amount));
+    let Ok(dynamic) = dynamic else {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "QRIS toko belum diatur. Hubungi Owner." })),
+        )
+            .into_response());
+    };
+    let tags = qris::parse(&dynamic).unwrap_or_default();
+    let tag = |wanted: &str| tags.iter().find(|(t, _)| t == wanted).map(|(_, v)| v.clone());
+    Ok(Json(json!({
+        "qris": dynamic,
+        "amount": amount,
+        "merchant_name": tag("59"),
+        "merchant_city": tag("60"),
+    }))
+    .into_response())
 }
 
 /// `GET /api/finance/pos/catalog`: warehouses, active accounts, and active inventory products with per-warehouse stocks.

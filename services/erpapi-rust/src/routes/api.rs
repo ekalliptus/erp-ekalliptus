@@ -271,6 +271,9 @@ pub fn routes(route: &mut Router) {
                 .post("/finance/pos/sales", finance_pos::sales_store)
                 .middleware(require_permission("finance:create"));
             route
+                .get("/finance/pos/qris", finance_pos::qris)
+                .middleware(require_permission("finance:create"));
+            route
                 .get("/finance/pos/sales/{id}/receipt-pdf", finance_pos::receipt_pdf)
                 .middleware(require_permission("finance:view"));
             route

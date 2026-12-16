@@ -7,6 +7,7 @@ import '../../core/providers/app_providers.dart';
 import '../../core/theme/eucalyptus_theme.dart';
 import '../../core/utils/formatters.dart';
 import 'pos_cart.dart';
+import 'pos_qris_code.dart';
 import 'pos_register_screen.dart' show posPaymentMethods;
 
 /// Takes the payment for a sale and records it. Closes with the saved sale, for the receipt.
@@ -227,6 +228,10 @@ class _PosPaymentSheetState extends ConsumerState<PosPaymentSheet> {
                             ],
                           ),
                         ),
+                        if (widget.method == 'qris') ...[
+                          const SizedBox(height: 12),
+                          PosQrisPanel(amount: _total),
+                        ],
                         if (_isCash) ...[
                           const SizedBox(height: 8),
                           SizedBox(

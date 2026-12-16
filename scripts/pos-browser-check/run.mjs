@@ -101,6 +101,16 @@ async function clickText(text, { exact = true, nth = 0 } = {}) {
   await sleep(250);
 }
 
+/** Saves a PNG of the page to the folder in POS_SHOTS; does nothing when it is not set. */
+async function shot(name) {
+  const dir = process.env.POS_SHOTS;
+  if (!dir) return;
+  const { data } = await send('Page.captureScreenshot', { format: 'png' }, pageSession);
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${name}.png`), Buffer.from(data, 'base64'));
+}
+
 async function visibleText() {
   return evaluate(`(document.body && document.body.innerText) || ''`);
 }
@@ -413,6 +423,17 @@ try {
     // A non-cash sale charges exactly the total; the dialog states the amount to collect.
     const shown = await evaluate(`document.querySelector('[role="dialog"]').innerText`);
     if (!shown.includes('52.500')) throw new Error('QRIS must charge the exact total, dialog says: ' + shown.replace(/\s+/g, ' ').slice(0, 200));
+    // The customer scans a QR that already carries the total, so nobody types the amount.
+    await waitUntil(`!!document.querySelector('[role="dialog"] canvas')`, 'dynamic QRIS drawn');
+    const qr = await evaluate(`(() => {
+      const box = document.querySelector('[role="dialog"] [data-qris]');
+      const canvas = box && box.querySelector('canvas');
+      const r = canvas ? canvas.getBoundingClientRect() : null;
+      return { payload: box ? box.dataset.qris : null, width: r ? r.width : 0, merchant: box ? box.innerText : '' };
+    })()`);
+    if (!qr.payload || !qr.payload.includes('540552500')) throw new Error('QR must carry the total in tag 54, got ' + qr.payload);
+    if (qr.width < 200) throw new Error('QR too small to scan from a counter: ' + qr.width + 'px');
+    if (!requests.some((r) => r === 'GET /api/finance/pos/qris')) throw new Error('dialog did not ask the server for the QR');
     await clickText('Konfirmasi QRIS', { exact: true });
     await waitSales(3);
     const sale = sales[2];
@@ -421,6 +442,46 @@ try {
     if (sale.paid_amount !== 52500) throw new Error('paid ' + sale.paid_amount);
     await sleep(400);
     if ((await cartCount()) !== 0) throw new Error('cart not emptied after QRIS; cart=' + (await cartCount()));
+  });
+
+  await scenario('QRIS on a phone and a desktop: the whole QR and the confirm button fit the screen', async () => {
+    for (const [theme, width, height] of [['light', 360, 640], ['dark', 360, 640], ['dark', 1280, 860]]) {
+      await openFinance({ theme, width, height });
+      await clickText('Kertas HVS A4', { exact: false });
+      if (width < 1024) {
+        await waitUntil(`!!document.querySelector('button[data-pos-mobile-cart-bar]')`, 'mobile cart bar');
+        await evaluate(`document.querySelector('button[data-pos-mobile-cart-bar]').click()`);
+        await sleep(400);
+      }
+      await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'QRIS').click()`);
+      await waitUntil(`!!document.querySelector('[role="dialog"] [data-qris] canvas')`, 'dynamic QRIS drawn on a phone');
+      await sleep(300);
+      const fit = await evaluate(`(() => {
+        const canvas = document.querySelector('[role="dialog"] [data-qris] canvas').getBoundingClientRect();
+        const confirm = [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent.trim() === 'Konfirmasi QRIS');
+        const c = confirm ? confirm.getBoundingClientRect() : null;
+        return { qr: [canvas.left, canvas.right, canvas.width], confirm: c ? [c.top, c.bottom] : null, vw: innerWidth, vh: innerHeight };
+      })()`);
+      if (fit.qr[0] < 0 || fit.qr[1] > fit.vw || fit.qr[2] < 200) throw new Error(theme + ': QR cut off or too small: ' + JSON.stringify(fit));
+      if (!fit.confirm || fit.confirm[1] > fit.vh) throw new Error(theme + ': confirm button off screen: ' + JSON.stringify(fit));
+      await shot(`qris-${width}-${theme}`);
+    }
+  });
+
+  await scenario('QRIS not set up yet: the dialog says so and the cashier can still confirm by hand', async () => {
+    state.qrisMissing = true;
+    try {
+      await openFinance();
+      await clickText('Kertas HVS A4', { exact: false });
+      await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'QRIS').click()`);
+      await waitUntil(`document.querySelector('[role="dialog"]')?.innerText.includes('QRIS toko belum diatur')`, 'missing QRIS notice');
+      if (await evaluate(`!!document.querySelector('[role="dialog"] canvas')`)) throw new Error('a QR was drawn without a shop QRIS');
+      const n = sales.length;
+      await clickText('Konfirmasi QRIS', { exact: true });
+      await waitSales(n + 1);
+    } finally {
+      state.qrisMissing = false;
+    }
   });
 
   await scenario('a shop with only a cash account: QRIS is refused with the reason, cash still works', async () => {

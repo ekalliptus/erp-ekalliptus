@@ -10,6 +10,14 @@ use serde_json::json;
 
 const CATALOG: &str = "/api/finance/pos/catalog";
 const SALES: &str = "/api/finance/pos/sales";
+const QRIS: &str = "/api/finance/pos/qris";
+
+/// A static merchant QRIS with made-up account numbers; its CRC was computed outside this crate.
+const STATIC_QRIS: &str = "00020101021126630011ID.DANA.WWW011893600915000000000102150000000000000010303UMI51440014ID.CO.QRIS.WWW0215ID10200000000000303UMI5204899953033605802ID5918Ekalliptus Digital6010Kota Tegal61055211163046E93";
+
+fn with_qris() -> Application {
+    support::with_sessions_env(&[("POS_STATIC_QRIS", STATIC_QRIS)])
+}
 
 const ROLE_FINANCE: &str = "00000000-0000-4000-8000-00000000ea01";
 const ROLE_INV: &str = "00000000-0000-4000-8000-00000000ea02";
@@ -931,5 +939,71 @@ async fn owner_pos_catalog_service_crud_custom_addon_and_non_owner_guard(app: Ap
         "archived service should not remain in active POS catalog"
     );
 
+    Ok(())
+}
+
+/// Splits a TLV string the way a wallet app reads it.
+fn qris_tags(payload: &str) -> Vec<(String, String)> {
+    let mut tags = Vec::new();
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let len: usize = rest[2..4].parse().unwrap();
+        tags.push((rest[..2].to_owned(), rest[4..4 + len].to_owned()));
+        rest = &rest[4 + len..];
+    }
+    tags
+}
+
+#[laravel::test(app = with_qris)]
+async fn pos_qris_turns_the_shop_qris_into_one_for_the_exact_total(app: Application) -> laravel::Result<()> {
+    let (token, nop) = seed_pos().await?;
+
+    let res = app.get(format!("{QRIS}?amount=199000")).token(&token).await;
+    res.assert_ok();
+    let body = res.json();
+    assert_eq!(body["amount"], 199000);
+    assert_eq!(body["merchant_name"], "Ekalliptus Digital");
+    assert_eq!(body["merchant_city"], "Kota Tegal");
+    let qris = body["qris"].as_str().unwrap();
+    let tags = qris_tags(qris);
+    let value = |tag: &str| tags.iter().find(|(t, _)| t == tag).map(|(_, v)| v.as_str());
+    assert_eq!(value("01"), Some("12"), "a dynamic QRIS");
+    assert_eq!(value("54"), Some("199000"), "the wallet app fills in this amount");
+    // The merchant account is the shop's, untouched.
+    assert_eq!(
+        value("26"),
+        qris_tags(STATIC_QRIS)
+            .iter()
+            .find(|(t, _)| t == "26")
+            .map(|(_, v)| v.as_str())
+    );
+    assert_eq!(
+        &qris[qris.len() - 4..],
+        app::actions::qris::crc16(&qris[..qris.len() - 4])
+    );
+
+    // Only someone who can take a payment asks for one.
+    app.get(format!("{QRIS}?amount=199000"))
+        .token(&nop)
+        .await
+        .assert_forbidden();
+    app.get(format!("{QRIS}?amount=199000")).await.assert_unauthorized();
+
+    for bad in ["0", "-5", "abc", "1.5", "", "10000000001"] {
+        app.get(format!("{QRIS}?amount={bad}"))
+            .token(&token)
+            .await
+            .assert_bad_request();
+    }
+    app.get(QRIS).token(&token).await.assert_bad_request();
+    Ok(())
+}
+
+#[laravel::test(app = support::with_sessions)]
+async fn pos_qris_says_so_when_the_shop_qris_is_not_set(app: Application) -> laravel::Result<()> {
+    let (token, _) = seed_pos().await?;
+    let res = app.get(format!("{QRIS}?amount=50000")).token(&token).await;
+    res.assert_status(503);
+    assert_eq!(res.json()["error"], "QRIS toko belum diatur. Hubungi Owner.");
     Ok(())
 }

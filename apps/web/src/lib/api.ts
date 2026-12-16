@@ -1594,6 +1594,11 @@ export const erpApi = {
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       return apiFetch<PosSalesResponse>(`/api/finance/pos/sales${suffix}`);
     },
+    /** The shop's QRIS carrying the exact amount; 503 when the Owner has not set one. */
+    posQris: (amount: number) =>
+      apiFetch<{ qris: string; amount: number; merchant_name: string | null; merchant_city: string | null }>(
+        `/api/finance/pos/qris?amount=${encodeURIComponent(String(amount))}`,
+      ),
     createPosSale: (body: {
       warehouse_id?: string | null;
       account_id: string;

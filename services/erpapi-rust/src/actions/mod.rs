@@ -5,6 +5,7 @@ pub mod finance;
 pub mod finance_pdf;
 pub mod notifications;
 pub mod print_jobs;
+pub mod qris;
 pub mod rate_limit;
 pub mod realtime;
 pub mod supabase_admin;

@@ -89,9 +89,11 @@ class _QrMatrixPainter extends CustomPainter {
     final count = image.moduleCount;
     if (count <= 0) return;
     final moduleSize = size.width / count;
+    // Hard edges: smoothed modules leave faint seams that a scanner can misread.
     final paint = Paint()
       ..color = const Color(0xFF0F172A)
-      ..style = PaintingStyle.fill;
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = false;
 
     for (var row = 0; row < count; row++) {
       for (var col = 0; col < count; col++) {

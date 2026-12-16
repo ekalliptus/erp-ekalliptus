@@ -703,6 +703,11 @@ class ApiClient {
     return _request<Map<String, dynamic>>('POST', '/api/finance/pos/sales', data: body);
   }
 
+  /// QRIS toko yang sudah berisi nominal pas; 503 bila Owner belum mengatur QRIS toko.
+  Future<Map<String, dynamic>> fetchPosQris(int amount) async {
+    return _request<Map<String, dynamic>>('GET', '/api/finance/pos/qris?amount=$amount');
+  }
+
   /// Membuka work order servis; dengan `checkout` langsung ditagih.
   Future<Map<String, dynamic>> createWorkOrder(Map<String, dynamic> body) async {
     return _request<Map<String, dynamic>>('POST', '/api/finance/pos/work-orders', data: body);

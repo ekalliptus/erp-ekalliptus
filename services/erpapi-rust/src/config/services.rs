@@ -54,6 +54,14 @@ pub struct Portfolio {
     pub cloudflare_browser_token: Option<String>,
 }
 
+/// The shop's static merchant QRIS (the text inside the QR printed at the counter). The cashier's
+/// QR for each sale is made from it with the exact total.
+#[derive(Clone, Section)]
+pub struct Payments {
+    #[env("POS_STATIC_QRIS")]
+    pub static_qris: Option<String>,
+}
+
 #[derive(Clone, Section)]
 pub struct WebSite {
     #[env("WEB_SUPABASE_URL")]

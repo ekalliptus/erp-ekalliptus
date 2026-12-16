@@ -60,7 +60,13 @@ export const workOrders = [];
  *  `extras` holds owner-managed catalog items added during a test.
  *  `repair` adds the repair services, whose price depends on the options picked for them;
  *  `repairBump` raises their base price by that much, as a catalog change would. */
-export const state = { cashOnly: false, productCount: 0, role: 'owner', extras: [], repair: false, repairBump: 0 };
+export const state = { cashOnly: false, productCount: 0, role: 'owner', extras: [], repair: false, repairBump: 0, qrisMissing: false };
+
+/** The shape of the server's dynamic QRIS: the amount sits in tag 54. */
+function fakeDynamicQris(amount) {
+  const value = String(amount);
+  return `00020101021226630011ID.DANA.WWW54${String(value.length).padStart(2, '0')}${value}5802ID5918Ekalliptus Digital6304ABCD`;
+}
 let extraSeq = 0;
 const requests = [];
 
@@ -321,6 +327,12 @@ export function startMockApi(port) {
       const repaired = state.repair ? repairProducts() : [];
       const products = state.productCount ? [...base, ...generatedProducts(state.productCount)] : [...base, ...repaired];
       return json(res, 200, { ...CATALOG, accounts, products, percent_basis: 'base' });
+    }
+    if (url.pathname === '/api/finance/pos/qris' && req.method === 'GET') {
+      if (state.qrisMissing) return json(res, 503, { error: 'QRIS toko belum diatur. Hubungi Owner.' });
+      const amount = Number(url.searchParams.get('amount'));
+      if (!Number.isInteger(amount) || amount < 1) return json(res, 400, { error: { formErrors: [], fieldErrors: { amount: ['Expected a whole rupiah from 1'] } } });
+      return json(res, 200, { qris: fakeDynamicQris(amount), amount, merchant_name: 'Ekalliptus Digital', merchant_city: 'Kota Tegal' });
     }
     if (url.pathname === '/api/finance/pos/modifier-groups' && req.method === 'GET') {
       if (state.role !== 'owner') return json(res, 403, { error: 'Hanya role Owner yang dapat mengelola opsi jasa.' });
