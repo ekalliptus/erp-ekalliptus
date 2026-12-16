@@ -20,7 +20,7 @@ class AppConfig {
   );
 
   static const String supportEmail = 'alul@ekalliptus.com';
-  static const String appVersion = '1.3.9';
-  static const int appBuildNumber = 13;
+  static const String appVersion = '1.3.10';
+  static const int appBuildNumber = 14;
   static const String defaultUpdateUrl = 'https://my.ekalliptus.com';
 }
