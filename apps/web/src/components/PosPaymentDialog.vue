@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { moneyFromKeypad, validateSale } from '@ekalliptus/contracts/pos';
 import { useQuery } from '@tanstack/vue-query';
-import { Banknote, Delete, Landmark, QrCode, Smartphone, X } from 'lucide-vue-next';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { Banknote, Delete, Landmark, LoaderCircle, QrCode, Smartphone, X } from 'lucide-vue-next';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { PosCartItem, PosPaymentMethod } from '@ekalliptus/contracts/pos';
-import { ApiError, erpApi } from '../lib/api.ts';
+import { ApiError, erpApi, type QrisPayment } from '../lib/api.ts';
 import { formatRupiah } from '../lib/format.ts';
 import QrCodeCanvas from './QrCodeCanvas.vue';
 
@@ -19,7 +19,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (event: 'close'): void;
-  (event: 'confirm', paid: number): void;
+  /** `qrisPaymentId` names the QRIS payment that paid the sale, when there is one. */
+  (event: 'confirm', paid: number, qrisPaymentId?: string): void;
 }>();
 
 const METHOD_LABELS: Record<PosPaymentMethod, string> = {
@@ -42,16 +43,42 @@ const quickAmounts = computed(() => {
 
 const shortBy = computed(() => Math.max(0, props.total - paid.value));
 
-// The QR the customer scans already carries the total, so their app fills in the amount.
-const qris = useQuery({
-  queryKey: computed(() => ['pos', 'qris', props.total]),
-  queryFn: () => erpApi.finance.posQris(props.total),
-  enabled: computed(() => props.method === 'qris' && props.total > 0),
-  staleTime: Infinity,
-  retry: (count, error) => !(error instanceof ApiError && error.status < 500) && count < 2,
-});
+// QRIS: a payment of its own, asking for the total less a unique code, so the merchant's phone
+// can tell this customer's money apart and confirm it. The QR already carries that amount.
+const payment = ref<(QrisPayment & { qris: string; merchant_name: string | null }) | null>(null);
+const paymentError = ref<unknown>(null);
+
+async function openPayment() {
+  paymentError.value = null;
+  payment.value = null;
+  try {
+    payment.value = await erpApi.finance.openQrisPayment(props.total);
+  } catch (err) {
+    paymentError.value = err;
+  }
+}
+
 /** The shop has no QRIS set up: the customer scans the one at the counter and types the total. */
-const qrisMissing = computed(() => qris.error.value instanceof ApiError && qris.error.value.status === 503);
+const qrisMissing = computed(() => paymentError.value instanceof ApiError && paymentError.value.status === 503);
+
+// Asked every two seconds until the money arrives or the payment lapses.
+const watched = useQuery({
+  queryKey: computed(() => ['pos', 'qris-payment', payment.value?.id]),
+  queryFn: () => erpApi.finance.qrisPayment(payment.value!.id),
+  enabled: computed(() => payment.value !== null),
+  refetchInterval: (query) => (query.state.data && query.state.data.status !== 'pending' ? false : 2000),
+  staleTime: 0,
+});
+const paymentStatus = computed(() => watched.data.value?.status ?? payment.value?.status ?? null);
+
+// The phone saw the money: book the sale once, as if the cashier had pressed the button.
+let autoBooked = false;
+watch(paymentStatus, (status) => {
+  if (status === 'paid' && payment.value && !autoBooked && !props.submitting) {
+    autoBooked = true;
+    emit('confirm', payment.value.gross_amount, payment.value.id);
+  }
+});
 
 /** Why the sale cannot be completed yet with what has been entered so far. */
 const reason = computed(
@@ -68,7 +95,10 @@ function press(key: string) {
 
 function accept() {
   if (reason.value || props.submitting) return;
-  emit('confirm', props.method === 'cash' ? paid.value : props.total);
+  if (props.method === 'cash') emit('confirm', paid.value);
+  // By hand: the cashier saw the money, the phone did not report it (yet).
+  else if (payment.value && paymentStatus.value !== 'cancelled') emit('confirm', payment.value.gross_amount, payment.value.id);
+  else emit('confirm', props.total);
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -90,8 +120,17 @@ function requestClose() {
   if (!props.submitting) emit('close');
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown));
-onUnmounted(() => window.removeEventListener('keydown', onKeydown));
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown);
+  if (props.method === 'qris') void openPayment();
+});
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown);
+  // Walking away gives the amount back; the server refuses if the money already arrived.
+  if (payment.value && paymentStatus.value === 'pending') {
+    erpApi.finance.cancelQrisPayment(payment.value.id).catch(() => undefined);
+  }
+});
 </script>
 
 <template>
@@ -154,18 +193,30 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
 
         <template v-else-if="method === 'qris' && !qrisMissing">
           <div class="flex flex-col items-center gap-1.5 text-center">
-            <div v-if="qris.data.value" :data-qris="qris.data.value.qris" class="flex flex-col items-center gap-1">
-              <QrCodeCanvas :value="qris.data.value.qris" :size="232" :label="`QRIS ${formatRupiah(total)}`" />
-              <p class="text-xs font-semibold text-text-primary">{{ qris.data.value.merchant_name }}</p>
+            <div v-if="payment" :data-qris="payment.qris" class="flex flex-col items-center gap-1">
+              <QrCodeCanvas :value="payment.qris" :size="232" :label="`QRIS ${formatRupiah(payment.gross_amount)}`" />
+              <p class="text-xs font-semibold text-text-primary">{{ payment.merchant_name }}</p>
             </div>
-            <div v-else-if="qris.isError.value" role="alert" class="w-full rounded-xl bg-danger-soft px-4 py-3 text-sm text-danger">
-              QR tidak bisa dimuat. Periksa koneksi, lalu
-              <button type="button" class="font-bold underline" @click="qris.refetch()">coba lagi</button>.
+            <div v-else-if="paymentError" role="alert" class="w-full rounded-xl bg-danger-soft px-4 py-3 text-sm text-danger">
+              QR tidak bisa dibuat. Periksa koneksi, lalu
+              <button type="button" class="font-bold underline" @click="openPayment">coba lagi</button>.
             </div>
             <div v-else class="h-[258px] w-[258px] max-w-full animate-pulse rounded-lg bg-surface-subtle" aria-label="Memuat QRIS" />
-            <p class="text-sm text-text-secondary">
-              Pelanggan scan dengan aplikasi bank atau e-wallet; nominal {{ formatRupiah(total) }} terisi otomatis. Tekan konfirmasi setelah notifikasi uang masuk.
-            </p>
+            <template v-if="payment">
+              <p class="text-sm text-text-primary">
+                Pelanggan membayar <strong class="font-mono tabular-nums">{{ formatRupiah(payment.gross_amount) }}</strong>
+                <span class="text-text-secondary"> (dipotong kode unik {{ formatRupiah(payment.unique_code) }})</span>
+              </p>
+              <p v-if="paymentStatus === 'paid'" role="status" class="text-sm font-semibold text-accent">Pembayaran diterima. Menyimpan penjualan…</p>
+              <p v-else-if="paymentStatus === 'expired' || paymentStatus === 'cancelled'" role="alert" class="text-sm text-danger">
+                QR kedaluwarsa.
+                <button type="button" class="font-bold underline" @click="openPayment">Buat QR baru</button>
+              </p>
+              <p v-else role="status" class="flex items-start justify-center gap-1.5 text-xs text-text-secondary sm:text-sm">
+                <LoaderCircle class="mt-0.5 h-4 w-4 shrink-0 animate-spin text-accent" aria-hidden="true" />
+                <span>Menunggu pembayaran masuk; penjualan tersimpan sendiri. Konfirmasi manual hanya bila uang sudah masuk tapi belum terdeteksi.</span>
+              </p>
+            </template>
           </div>
         </template>
 

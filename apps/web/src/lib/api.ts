@@ -522,6 +522,18 @@ export interface WorkOrderCheckoutInput {
   paid_amount: number | null;
   warehouse_id: string | null;
   expected_total: number;
+  qris_payment_id?: string | null;
+}
+
+/** A QRIS payment the cashier waits for; `paid` once the merchant's phone saw the money arrive. */
+export interface QrisPayment {
+  id: string;
+  amount: number;
+  unique_code: number;
+  gross_amount: number;
+  status: 'pending' | 'paid' | 'cancelled' | 'expired';
+  confirmed_via: 'relay' | 'cashier' | null;
+  sale_id: string | null;
 }
 
 export interface WorkOrderCreateInput {
@@ -1594,12 +1606,18 @@ export const erpApi = {
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       return apiFetch<PosSalesResponse>(`/api/finance/pos/sales${suffix}`);
     },
-    /** The shop's QRIS carrying the exact amount; 503 when the Owner has not set one. */
-    posQris: (amount: number) =>
-      apiFetch<{ qris: string; amount: number; merchant_name: string | null; merchant_city: string | null }>(
-        `/api/finance/pos/qris?amount=${encodeURIComponent(String(amount))}`,
-      ),
+    /** Opens a QRIS payment for `amount`: the QR asks for it less a unique code. 503 without a shop QRIS. */
+    openQrisPayment: (amount: number) =>
+      apiFetch<QrisPayment & { qris: string; merchant_name: string | null }>('/api/finance/pos/qris-payments', {
+        method: 'POST',
+        body: JSON.stringify({ amount }),
+      }),
+    qrisPayment: (id: string) => apiFetch<QrisPayment>(`/api/finance/pos/qris-payments/${encodeURIComponent(id)}`),
+    cancelQrisPayment: (id: string) =>
+      apiFetch<QrisPayment>(`/api/finance/pos/qris-payments/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
     createPosSale: (body: {
+      /** The QRIS payment that paid this sale; its unique code comes off as a discount. */
+      qris_payment_id?: string | null;
       warehouse_id?: string | null;
       account_id: string;
       customer_name?: string | null;

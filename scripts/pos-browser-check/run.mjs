@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startMockApi, resetCatalogExtras, sales, state, workOrders } from './mock-api.mjs';
+import { startMockApi, resetCatalogExtras, sales, state, workOrders, qrisPayments } from './mock-api.mjs';
 
 // <repo>/scripts/pos-browser-check -> the repo root, whatever it is called and wherever it lives.
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -431,17 +431,40 @@ try {
       const r = canvas ? canvas.getBoundingClientRect() : null;
       return { payload: box ? box.dataset.qris : null, width: r ? r.width : 0, merchant: box ? box.innerText : '' };
     })()`);
-    if (!qr.payload || !qr.payload.includes('540552500')) throw new Error('QR must carry the total in tag 54, got ' + qr.payload);
+    // The customer pays the total minus the payment's unique code (37 in the mock).
+    if (!qr.payload || !qr.payload.includes('540552463')) throw new Error('QR must carry the total less the code in tag 54, got ' + qr.payload);
     if (qr.width < 200) throw new Error('QR too small to scan from a counter: ' + qr.width + 'px');
-    if (!requests.some((r) => r === 'GET /api/finance/pos/qris')) throw new Error('dialog did not ask the server for the QR');
+    if (!requests.some((r) => r === 'POST /api/finance/pos/qris-payments')) throw new Error('dialog did not open a QRIS payment');
+    const asked = await evaluate(`document.querySelector('[role="dialog"]').innerText`);
+    if (!asked.includes('52.463')) throw new Error('the amount to pay with the code off is not shown: ' + asked.replace(/\s+/g, ' ').slice(0, 300));
+    // The phone did not report it here: the cashier saw the money and confirms by hand.
     await clickText('Konfirmasi QRIS', { exact: true });
     await waitSales(3);
     const sale = sales[2];
     if (sale.payment_method !== 'qris') throw new Error('method ' + sale.payment_method);
     if (sale.account_id !== 'bank-1') throw new Error('QRIS should go to the bank account, got ' + sale.account_id);
-    if (sale.paid_amount !== 52500) throw new Error('paid ' + sale.paid_amount);
+    if (sale.qris_payment_id !== qrisPayments.at(-1).id) throw new Error('sale not tied to its QRIS payment: ' + sale.qris_payment_id);
     await sleep(400);
     if ((await cartCount()) !== 0) throw new Error('cart not emptied after QRIS; cart=' + (await cartCount()));
+  });
+
+  await scenario('QRIS paid on the phone: the sale is booked without anyone pressing a button', async () => {
+    state.qrisAutoPay = true;
+    try {
+      await openFinance();
+      await clickText('Kertas HVS A4', { exact: false });
+      const n = sales.length;
+      await evaluate(`[...document.querySelectorAll('section[aria-label="Keranjang"] button')].find((x) => x.textContent.trim() === 'QRIS').click()`);
+      await waitUntil(`document.querySelector('[role="dialog"]')?.innerText.includes('Menunggu pembayaran')`, 'waiting for the money');
+      await waitSales(n + 1);
+      const sale = sales[n];
+      if (sale.qris_payment_id !== qrisPayments.at(-1).id) throw new Error('auto sale not tied to its payment: ' + JSON.stringify(sale));
+      await sleep(500);
+      if (sales.length !== n + 1) throw new Error('the paid payment was booked more than once: ' + (sales.length - n));
+      if ((await cartCount()) !== 0) throw new Error('cart not emptied after the payment came in');
+    } finally {
+      state.qrisAutoPay = false;
+    }
   });
 
   await scenario('QRIS on a phone and a desktop: the whole QR and the confirm button fit the screen', async () => {
@@ -465,6 +488,12 @@ try {
       if (fit.qr[0] < 0 || fit.qr[1] > fit.vw || fit.qr[2] < 200) throw new Error(theme + ': QR cut off or too small: ' + JSON.stringify(fit));
       if (!fit.confirm || fit.confirm[1] > fit.vh) throw new Error(theme + ': confirm button off screen: ' + JSON.stringify(fit));
       await shot(`qris-${width}-${theme}`);
+      // Walking away from the payment gives its amount back.
+      const open = qrisPayments.at(-1);
+      await evaluate(`document.querySelector('[role="dialog"] button[aria-label="Tutup"]').click()`);
+      await waitUntil(`!document.querySelector('[role="dialog"]')`, 'dialog closed');
+      await sleep(300);
+      if (open.status !== 'cancelled') throw new Error(theme + ': closing the dialog left the payment ' + open.status);
     }
   });
 

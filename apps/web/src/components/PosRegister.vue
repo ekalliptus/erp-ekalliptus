@@ -421,7 +421,7 @@ function submitIntake(form: IntakeForm) {
     return;
   }
   // The form stays up, disabled, until the order is saved: it still says which mode this is.
-  saleMut.mutate(0);
+  saleMut.mutate({ paid: 0 });
 }
 
 /** The account the money of a method goes to; null when none of the right kind is active. */
@@ -443,7 +443,7 @@ function methodBlocked(method: PosPaymentMethod): string | null {
 type Booked = { sale: PosSaleRow | null; low_stock_alerts: Array<{ name: string; sku: string; qty: number }>; work_order?: WorkOrderRow };
 
 const saleMut = useMutation({
-  mutationFn: (paidAmount: number): Promise<Booked> => {
+  mutationFn: ({ paid: paidAmount, qrisPaymentId }: { paid: number; qrisPaymentId?: string }): Promise<Booked> => {
     // A cart with a job, or a job waiting for diagnosis, goes on a work order.
     if (pendingIntake.value) {
       const diagnosis = intake.value?.mode === 'diagnosis';
@@ -465,6 +465,7 @@ const saleMut = useMutation({
                 paid_amount: paidAmount,
                 warehouse_id: props.warehouseId,
                 expected_total: totals.value.totalAmount,
+                qris_payment_id: qrisPaymentId ?? null,
               },
       }) as Promise<Booked>;
     }
@@ -473,6 +474,7 @@ const saleMut = useMutation({
       account_id: accountId.value ?? '',
       payment_method: paymentMethod.value,
       paid_amount: paidAmount,
+      qris_payment_id: qrisPaymentId ?? null,
       items: cart.value.map((c) => ({
         inventory_item_id: c.inventory_item_id,
         sku: c.sku,
@@ -959,7 +961,7 @@ onUnmounted(() => {
       :block-reason="null"
       :low-stock-alerts="lowStockAlerts"
       @close="paying = false"
-      @confirm="(paid) => saleMut.mutate(paid)"
+      @confirm="(paid, qrisPaymentId) => saleMut.mutate({ paid, qrisPaymentId })"
     />
   </div>
 </template>

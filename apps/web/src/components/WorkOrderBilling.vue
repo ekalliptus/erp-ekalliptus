@@ -83,7 +83,11 @@ function startPay(next: PosPaymentMethod) {
 }
 
 const invoice = useMutation({
-  mutationFn: (checkout: { account_id: string; payment_method: PosPaymentMethod; paid_amount: number; expected_total: number } | undefined) =>
+  mutationFn: (
+    checkout:
+      | { account_id: string; payment_method: PosPaymentMethod; paid_amount: number; expected_total: number; qris_payment_id: string | null }
+      | undefined,
+  ) =>
     erpApi.finance.invoiceWorkOrder(props.order.id, {
       ...workOrderItems(cart.value ?? []),
       checkout: checkout ? { ...checkout, warehouse_id: warehouseId.value } : null,
@@ -104,12 +108,18 @@ const invoice = useMutation({
   },
 });
 
-function pay(paid: number) {
+function pay(paid: number, qrisPaymentId?: string) {
   const account_id = accountFor(method.value, accounts.value);
   if (!account_id) return;
   invoice.mutate(
     total.value > 0
-      ? { account_id, payment_method: method.value, paid_amount: paid, expected_total: total.value }
+      ? {
+          account_id,
+          payment_method: method.value,
+          paid_amount: paid,
+          expected_total: total.value,
+          qris_payment_id: qrisPaymentId ?? null,
+        }
       : undefined,
   );
 }

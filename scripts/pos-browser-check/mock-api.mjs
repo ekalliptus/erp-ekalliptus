@@ -60,7 +60,9 @@ export const workOrders = [];
  *  `extras` holds owner-managed catalog items added during a test.
  *  `repair` adds the repair services, whose price depends on the options picked for them;
  *  `repairBump` raises their base price by that much, as a catalog change would. */
-export const state = { cashOnly: false, productCount: 0, role: 'owner', extras: [], repair: false, repairBump: 0, qrisMissing: false };
+export const state = { cashOnly: false, productCount: 0, role: 'owner', extras: [], repair: false, repairBump: 0, qrisMissing: false, qrisAutoPay: false };
+/** QRIS payments the cashier opened, newest last. */
+export const qrisPayments = [];
 
 /** The shape of the server's dynamic QRIS: the amount sits in tag 54. */
 function fakeDynamicQris(amount) {
@@ -327,6 +329,31 @@ export function startMockApi(port) {
       const repaired = state.repair ? repairProducts() : [];
       const products = state.productCount ? [...base, ...generatedProducts(state.productCount)] : [...base, ...repaired];
       return json(res, 200, { ...CATALOG, accounts, products, percent_basis: 'base' });
+    }
+    if (url.pathname === '/api/finance/pos/qris-payments' && req.method === 'POST') {
+      if (state.qrisMissing) return json(res, 503, { error: 'QRIS toko belum diatur. Hubungi Owner.' });
+      const body = await readJson(req);
+      const amount = Number(body.amount);
+      if (!Number.isInteger(amount) || amount < 1000) return json(res, 400, { error: { formErrors: [], fieldErrors: { amount: ['Expected a whole rupiah from 1000'] } } });
+      const payment = { id: `qp-${qrisPayments.length + 1}`, amount, unique_code: 37, gross_amount: amount - 37, status: 'pending', confirmed_via: null, sale_id: null, polls: 0 };
+      qrisPayments.push(payment);
+      const { polls, ...shown } = payment;
+      return json(res, 201, { ...shown, qris: fakeDynamicQris(payment.gross_amount), merchant_name: 'Ekalliptus Digital', expires_in_seconds: 1800 });
+    }
+    const qrisRoute = url.pathname.match(/^\/api\/finance\/pos\/qris-payments\/(qp-\d+)(\/cancel)?$/);
+    if (qrisRoute) {
+      const payment = qrisPayments.find((p) => p.id === qrisRoute[1]);
+      if (!payment) return json(res, 404, { error: 'Pembayaran QRIS tidak ditemukan.' });
+      if (qrisRoute[2] && req.method === 'POST') {
+        if (payment.status === 'paid') return json(res, 409, { error: 'Uang untuk pembayaran ini sudah masuk; selesaikan penjualannya.' });
+        payment.status = 'cancelled';
+      } else if (req.method === 'GET' && payment.status === 'pending' && state.qrisAutoPay) {
+        // The phone reports the money on the second look, as if the customer took a moment.
+        payment.polls += 1;
+        if (payment.polls >= 2) Object.assign(payment, { status: 'paid', confirmed_via: 'relay' });
+      }
+      const { polls, ...shown } = payment;
+      return json(res, 200, shown);
     }
     if (url.pathname === '/api/finance/pos/qris' && req.method === 'GET') {
       if (state.qrisMissing) return json(res, 503, { error: 'QRIS toko belum diatur. Hubungi Owner.' });
