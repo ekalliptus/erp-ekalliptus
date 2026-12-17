@@ -1,5 +1,5 @@
-export const WEB_APP_VERSION = '1.3.10';
-export const WEB_APP_BUILD_NUMBER = 14;
+export const WEB_APP_VERSION = '1.3.11';
+export const WEB_APP_BUILD_NUMBER = 15;
 
 const SNOOZE_STORAGE_KEY = 'ekalliptus_snoozed_update_build';
 
