@@ -335,7 +335,7 @@ export function startMockApi(port) {
       const body = await readJson(req);
       const amount = Number(body.amount);
       if (!Number.isInteger(amount) || amount < 1000) return json(res, 400, { error: { formErrors: [], fieldErrors: { amount: ['Expected a whole rupiah from 1000'] } } });
-      const payment = { id: `qp-${qrisPayments.length + 1}`, amount, unique_code: 37, gross_amount: amount - 37, status: 'pending', confirmed_via: null, sale_id: null, polls: 0 };
+      const payment = { id: `qp-${qrisPayments.length + 1}`, amount, auto_match: !state.manualOnly, gross_amount: amount, status: 'pending', confirmed_via: null, sale_id: null, polls: 0 };
       qrisPayments.push(payment);
       const { polls, ...shown } = payment;
       return json(res, 201, { ...shown, qris: fakeDynamicQris(payment.gross_amount), merchant_name: 'Ekalliptus Digital', expires_in_seconds: 1800 });

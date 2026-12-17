@@ -74,8 +74,6 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
   String _flashKey = '';
   int _flashToken = 0;
 
-  /// The unit taken in before the order is saved; kept so a failed payment does not ask again.
-  PosIntake? _intake;
   final _requestKeeper = RequestIdKeeper(newRequestId);
 
   /// The order from the list that is back on the cart, with the keys of the lines it was made of.
@@ -95,6 +93,8 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
     // Another warehouse means other stock, so a cart from the old one must not be sold.
     if (oldWidget.warehouseId != widget.warehouseId && _cart.lines.isNotEmpty) {
       _cart.clear();
+      _resuming = null;
+      _requestKeeper.reset();
       _closeCart();
       _notice('Gudang berubah; keranjang dikosongkan.');
     }
@@ -304,9 +304,29 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
     }
     final catalog = _catalog;
     if (catalog == null) return;
-    final loaded =
-        cartFromWorkOrder(order, catalog.products, basis: catalog.percentBasis);
+    final Map<String, dynamic> response;
+    try {
+      response = await ref
+          .read(apiClientProvider)
+          .fetchWorkOrder(order['id'].toString());
+    } catch (err) {
+      if (mounted) _notice(err.toString());
+      return;
+    }
+    if (!mounted || _cart.lines.isNotEmpty || _catalog != catalog) return;
+    final detail = response['work_order'];
+    if (detail is! Map<String, dynamic> ||
+        detail['id'] != order['id'] ||
+        !const ['pending_diagnosis', 'in_progress', 'ready']
+            .contains(detail['status'])) {
+      return _notice('Work order tidak tersedia untuk ditagih.');
+    }
+    final loaded = cartFromWorkOrder(detail, catalog.products,
+        basis: catalog.percentBasis);
     if (loaded.error != null) return _notice(loaded.error!);
+    if (!isWorkOrderCart(loaded.cart)) {
+      return _notice('Rincian jasa tidak tersedia.');
+    }
     setState(() {
       for (final line in loaded.cart) {
         _cart.putLine(line);
@@ -414,14 +434,19 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
       return;
     }
     // A cart with a job is booked as a work order, so the unit is asked about first.
+    PosIntake? intake;
     final asJob = isWorkOrderCart(_cart.lines);
+    if (!_cart.lines
+        .any((line) => _resuming?.keys.contains(line.key) == true)) {
+      _resuming = null;
+    }
     if (asJob) {
       final blocker = workOrderBlocker(_cart.lines);
       if (blocker != null) return _notice(blocker);
       // An order from the list already says whose unit it is.
       if (_resuming == null) {
-        _intake = await _askIntake(_intake);
-        if (!mounted || _intake == null) return;
+        intake = await _askIntake(null);
+        if (!mounted || intake == null) return;
       }
     }
     final sold = await showModalBottomSheet<Map<String, dynamic>>(
@@ -441,14 +466,13 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
         save: asJob
             ? (paid, qrisPaymentId) async {
                 try {
-                  return await _bookWorkOrder(_intake, checkout: {
+                  return await _bookWorkOrder(intake, checkout: {
                     'account_id': accountId,
                     'payment_method': method,
                     'paid_amount': paid,
                     'warehouse_id': catalog.warehouseId,
                     'expected_total': posTotals(_cart.lines).total,
-                    if (qrisPaymentId != null)
-                      'qris_payment_id': qrisPaymentId,
+                    if (qrisPaymentId != null) 'qris_payment_id': qrisPaymentId,
                   });
                 } on ApiException catch (err) {
                   await _afterWorkOrderError(err);
@@ -467,10 +491,7 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
     _resuming = null;
     widget.onNotice
         ?.call(asJob ? 'Work order tersimpan.' : 'Penjualan tersimpan.');
-    final sale = sold['sale'];
-    if (sale is Map || !asJob) {
-      widget.onSale?.call(sale is Map ? Map<String, dynamic>.from(sale) : sold);
-    }
+    if (sold['id'] != null) widget.onSale?.call(sold);
   }
 
   @override

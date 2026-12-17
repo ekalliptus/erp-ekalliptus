@@ -25,6 +25,16 @@ fn signal(gross: i64, nonce: &str, timestamp: i64, secret: &str) -> Value {
     json!({ "gross_amount": gross.to_string(), "status": status, "timestamp": timestamp, "nonce": nonce, "signature": signature })
 }
 
+/// What the relay's test button sends: signed, but with no amount behind it.
+fn probe(nonce: &str, timestamp: i64, secret: &str) -> Value {
+    let mut body = signal(0, nonce, timestamp, secret);
+    body["status"] = json!("probe");
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = hmac::sign(&key, format!("|0|probe|{timestamp}|{nonce}").as_bytes());
+    body["signature"] = json!(tag.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>());
+    body
+}
+
 fn sale_for(payment: &Value, qty: i64) -> Value {
     json!({
         "account_id": ACC_QRIS,
@@ -36,34 +46,21 @@ fn sale_for(payment: &Value, qty: i64) -> Value {
 }
 
 #[laravel::test(app = with_relay)]
-async fn the_phone_confirms_a_qris_payment_and_the_sale_takes_the_code_off(app: Application) -> laravel::Result<()> {
+async fn the_phone_confirms_the_exact_qris_total_once(app: Application) -> laravel::Result<()> {
     let (token, _) = seed_pos().await?;
     seed_cashless_accounts().await?;
 
     let opened = app.post(PAYMENTS).token(&token).json(json!({ "amount": 50000 })).await;
     opened.assert_created();
     let payment = opened.json();
-    let code = payment["unique_code"].as_i64().unwrap();
-    let gross = payment["gross_amount"].as_i64().unwrap();
-    assert!((1..=99).contains(&code), "code {code}");
-    assert_eq!(gross, 50000 - code);
-    assert_eq!(payment["status"], "pending");
-    let qris = payment["qris"].as_str().unwrap();
-    let gross_text = gross.to_string();
-    assert!(
-        qris.contains(&format!("54{:02}{gross_text}", gross_text.len())),
-        "the QR asks for the amount with the code off"
-    );
-
-    // A second customer at the same price gets another amount, so one notification cannot pay both.
-    let other = app
-        .post(PAYMENTS)
-        .token(&token)
-        .json(json!({ "amount": 50000 }))
+    let gross = 50000;
+    assert_eq!(payment["gross_amount"], gross);
+    assert_eq!(payment["auto_match"], true);
+    assert!(payment["qris"].as_str().unwrap().contains("5405500005802ID"));
+    app.post(WEBHOOK)
+        .json(signal(gross, "nonce-before-0001", now() - 60, RELAY_SECRET))
         .await
-        .json();
-    assert_ne!(other["gross_amount"], payment["gross_amount"]);
-
+        .assert_not_found();
     let path = format!("{PAYMENTS}/{}", payment["id"].as_str().unwrap());
     app.get(&path)
         .token(&token)
@@ -90,6 +87,18 @@ async fn the_phone_confirms_a_qris_payment_and_the_sale_takes_the_code_off(app: 
     )
     .await;
 
+    // The relay's test button proves the secret works and can never pay anything.
+    app.post(WEBHOOK)
+        .json(probe("nonce-probe-bad01", now(), "wrong"))
+        .await
+        .assert_forbidden();
+    app.post(WEBHOOK)
+        .json(probe("nonce-probe-00001", now(), RELAY_SECRET))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "status": "ok", "probe": true }));
+    app.assert_database_count("qris_payment_signals", 2).await;
+
     let paid = app
         .post(WEBHOOK)
         .json(signal(gross, "nonce-paid-000001", now(), RELAY_SECRET))
@@ -105,12 +114,11 @@ async fn the_phone_confirms_a_qris_payment_and_the_sale_takes_the_code_off(app: 
         .assert_ok()
         .assert_json(json!({ "status": "paid", "confirmed_via": "relay" }));
 
-    // The sale counts the code as a discount: the account grows by what arrived, nothing is "change".
     let sold = app.post(SALES).token(&token).json(sale_for(&payment, 1)).await;
     sold.assert_created();
     let sale = sold.json()["sale"].clone();
     assert_eq!(sale["total_amount"], gross.to_string());
-    assert_eq!(sale["discount_amount"], code.to_string());
+    assert_eq!(sale["discount_amount"], "0");
     assert_eq!(sale["paid_amount"], gross.to_string());
     assert_eq!(sale["change_amount"], "0");
     app.assert_database_has("finance_accounts", json!({ "id": ACC_QRIS, "balance": 100000 + gross }))
@@ -222,5 +230,74 @@ async fn without_a_shop_qris_or_a_relay_secret_nothing_is_opened_or_accepted(app
         .await
         .assert_status(503);
     app.assert_database_count("qris_payment_signals", 0).await;
+    Ok(())
+}
+
+#[laravel::test(app = with_relay)]
+async fn repeated_amounts_stay_manual_even_after_cancellation(app: Application) -> laravel::Result<()> {
+    let (token, _) = seed_pos().await?;
+    seed_cashless_accounts().await?;
+    let other = support::session_token("pos-fin-peer").await;
+    let open = |amount| app.post(PAYMENTS).token(&token).json(json!({ "amount": amount }));
+    let first = open(50000).await.json();
+    let second = open(50000).await.json();
+    assert_eq!(second["gross_amount"], 50000);
+    assert_eq!(second["auto_match"], false);
+    let path = format!("{PAYMENTS}/{}", first["id"].as_str().unwrap());
+    app.get(&path).token(&other).await.assert_not_found();
+    app.post(format!("{path}/cancel"))
+        .token(&other)
+        .await
+        .assert_not_found();
+    app.post(SALES)
+        .token(&other)
+        .json(sale_for(&first, 1))
+        .await
+        .assert_not_found();
+    app.get(&path)
+        .token(&token)
+        .await
+        .assert_json(json!({"status":"pending", "auto_match":false}));
+    app.post(format!("{path}/cancel")).token(&token).await.assert_ok();
+    app.post(WEBHOOK)
+        .json(signal(50000, "same-total-01", now(), RELAY_SECRET))
+        .await
+        .assert_not_found();
+    app.assert_database_has("qris_payments", json!({"id": second["id"], "status":"pending"}))
+        .await;
+    app.post(SALES)
+        .token(&token)
+        .json(sale_for(&second, 1))
+        .await
+        .assert_created();
+    let odd = open(20037).await.json();
+    assert_eq!(odd["gross_amount"], 20037);
+    assert_eq!(odd["auto_match"], false);
+    app.assert_database_count("pos_sales", 1).await;
+    Ok(())
+}
+
+#[laravel::test(app = with_relay)]
+async fn expired_qris_and_wrong_paid_amount_never_move_money(app: Application) -> laravel::Result<()> {
+    let (token, _) = seed_pos().await?;
+    seed_cashless_accounts().await?;
+    let payment = app
+        .post(PAYMENTS)
+        .token(&token)
+        .json(json!({"amount":50000}))
+        .await
+        .json();
+    let mut wrong = sale_for(&payment, 1);
+    wrong["paid_amount"] = json!(49999);
+    app.post(SALES).token(&token).json(wrong).await.assert_conflict();
+    db::query!("UPDATE qris_payments SET created_at=now()-interval '31 minutes'")
+        .update()
+        .await?;
+    app.post(SALES)
+        .token(&token)
+        .json(sale_for(&payment, 1))
+        .await
+        .assert_conflict();
+    app.assert_database_count("finance_transactions", 0).await;
     Ok(())
 }

@@ -235,9 +235,10 @@ class PosCart {
 
   /// Prices every line again from a catalog that was just reloaded.
   void reprice(List<PosProduct> products, {String basis = 'base'}) {
+    final fresh = repriceCart(_lines, products, basis: basis);
     _lines
       ..clear()
-      ..addAll(repriceCart(List.of(_lines), products, basis: basis));
+      ..addAll(fresh);
   }
 
   /// Adds an item typed in by the cashier, such as a service or something not kept in stock.

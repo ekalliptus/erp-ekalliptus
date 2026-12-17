@@ -15,6 +15,7 @@ class _Api extends ApiClient {
   _Api() : super(auth: AuthService());
 
   final workOrders = <Map<String, dynamic>>[];
+  final receipts = <String>[];
   final invoices = <Map<String, dynamic>>[];
 
   @override
@@ -136,22 +137,30 @@ class _Api extends ApiClient {
               'estimate_min': '100000',
               'estimate_max': '200000',
               'total_amount': '0',
-              'items': [
-                {
-                  'id': 'it-1',
-                  'line_kind': 'service_labor',
-                  'inventory_item_id': 'svc-1',
-                  'item_name': 'Ganti Keyboard',
-                  'qty': 1,
-                  'customer_supplied_part': false,
-                  'technician_note': null,
-                  'modifiers': [
-                    {'modifier_option_id': 'o-clip'}
-                  ]
-                },
-              ],
             },
         ],
+      };
+
+  @override
+  Future<Map<String, dynamic>> fetchWorkOrder(String id) async => {
+        'work_order': {
+          'id': id,
+          'status': orderStatus,
+          'items': [
+            {
+              'id': 'it-1',
+              'line_kind': 'service_labor',
+              'inventory_item_id': 'svc-1',
+              'item_name': 'Ganti Keyboard',
+              'qty': 1,
+              'customer_supplied_part': false,
+              'technician_note': null,
+              'modifiers': [
+                {'modifier_option_id': 'o-clip'}
+              ]
+            },
+          ],
+        }
       };
 }
 
@@ -160,7 +169,10 @@ Future<void> _pumpRegister(WidgetTester tester, _Api api) async {
     overrides: [apiClientProvider.overrideWithValue(api)],
     child: MaterialApp(
       theme: AppTheme.build(Brightness.light),
-      home: const Scaffold(body: PosRegisterScreen(canCreate: true)),
+      home: Scaffold(
+          body: PosRegisterScreen(
+              canCreate: true,
+              onSale: (sale) => api.receipts.add(sale['id'].toString()))),
     ),
   ));
   for (var i = 0; i < 6; i++) {
@@ -279,6 +291,7 @@ void main() {
     expect(invoice['id'], 'wo-9');
     expect((invoice['lines'] as List).single['service_id'], 'svc-1');
     expect(invoice['checkout']['paid_amount'], 100000);
+    expect(api.receipts, ['sale-1']);
   });
 
   testWidgets(

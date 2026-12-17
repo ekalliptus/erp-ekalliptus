@@ -89,6 +89,15 @@ class _PosApiClient extends ApiClient {
       };
 
   @override
+  Future<Map<String, dynamic>> openQrisPayment(int amount) async => {
+    'id': 'qp-1', 'qris': 'test', 'amount': amount, 'gross_amount': amount,
+    'auto_match': false, 'status': 'pending',
+  };
+
+  @override
+  Future<Map<String, dynamic>> cancelQrisPayment(String id) async => {};
+
+  @override
   Future<Map<String, dynamic>> createPosSale(Map<String, dynamic> body) async {
     sales.add(body);
     return pending == null ? response : await pending!.future;

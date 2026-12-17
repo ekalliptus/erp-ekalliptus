@@ -146,6 +146,12 @@ ModifierOption optionOf(PosProduct service, String id) =>
         .firstWhere((o) => o.id == id);
 
 void main() {
+  test('reloading prices keeps the cart and updates its total', () {
+    final cart = PosCart()
+      ..putLine(plain(product('mouse', 'Mouse', 85000), qty: 2));
+    cart.reprice([product('mouse', 'Mouse', 90000)]);
+    expect(posTotals(cart.lines).total, 180000);
+  });
   group('a repair service in the cart', () {
     test(
         'opens the options sheet, while products and custom-priced services keep theirs',

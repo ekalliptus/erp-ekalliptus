@@ -1,17 +1,12 @@
 //! QRIS payments the cashier waits for, and the signals from the merchant's phone that confirm them.
 //!
-//! The cashier opens a payment for a sale's total; the customer is asked for that total minus a
-//! unique code of Rp 1 to 99, so each waiting payment has an amount of its own. The pay-relay app
-//! on the merchant's phone reads the wallet's money-in notification and posts the amount here,
-//! signed the way EL-Saver's server takes it. The cashier's screen sees the payment turn paid and
-//! books the sale with the code as a discount (`finance_pos::book_sale`).
+//! Amount-only matching is advisory. A repeated amount stays manual even if one customer leaves.
 
 use laravel::db;
 use laravel::http::Request;
 use laravel::prelude::*;
 use laravel::str::Uuid;
 use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
 use super::rbac_employees_input::{body_of, invalid};
@@ -23,9 +18,9 @@ use crate::http::guards::AuthenticatedEmployee;
 use crate::models::print_device::parse_uuid;
 
 /// How long the cashier waits for the money before the payment lapses.
-const WAIT_MINUTES: i64 = 30;
+pub(super) const WAIT_MINUTES: i64 = 30;
 /// A notification must arrive within this many seconds of being signed.
-const SIGNAL_TOLERANCE_SECONDS: i64 = 300;
+const SIGNAL_TOLERANCE_SECONDS: u64 = 300;
 const MIN_AMOUNT: i64 = 1_000;
 const MAX_AMOUNT: i64 = 10_000_000_000;
 
@@ -33,7 +28,7 @@ const MAX_AMOUNT: i64 = 10_000_000_000;
 struct PaymentRow {
     id: Uuid,
     amount: i64,
-    unique_code: i32,
+    auto_match: bool,
     gross_amount: i64,
     status: String,
     confirmed_via: Option<String>,
@@ -46,7 +41,7 @@ impl PaymentRow {
         json!({
             "id": self.id,
             "amount": self.amount,
-            "unique_code": self.unique_code,
+            "auto_match": self.auto_match,
             "gross_amount": self.gross_amount,
             // A payment nobody paid in time is over, even before the next one sweeps it away.
             "status": if self.lapsed { "expired" } else { self.status.as_str() },
@@ -79,61 +74,37 @@ pub async fn store(
             json!({ "formErrors": [], "fieldErrors": { "amount": ["Expected a whole rupiah from 1000"] } }),
         ));
     };
-    let static_qris = payments().static_qris.unwrap_or_default();
+    let config = payments();
+    let static_qris = config.static_qris.unwrap_or_default();
+    // EL-Saver uses non-round amounts on this merchant. Never auto-match those or unconfigured phones.
+    let eligible = amount % 1000 == 0 && config.relay_secret.is_some_and(|s| !s.trim().is_empty());
     if qris::validate_static(&static_qris).is_err() {
         return Ok(unavailable("QRIS toko belum diatur. Hubungi Owner."));
     }
 
     let created_by = user.employee.id;
     let outcome = db::transaction(async |tx| {
-        // Payments nobody paid in time give their amounts back.
+        lock_amount(tx, amount).await?;
+        // Never restore automatic matching after cancellation: a customer can still scan an old QR.
         db::query!(
             tx,
-            "UPDATE qris_payments SET status = 'cancelled'
-             WHERE status = 'pending' AND created_at < now() - {WAIT_MINUTES} * interval '1 minute'"
+            "UPDATE qris_payments SET auto_match = false
+            WHERE gross_amount = {amount} AND status = 'pending' AND auto_match"
         )
         .update()
         .await?;
-        // An amount used in the last hour is not handed out again: the phone skips a notification
-        // of an amount it already reported in the last ten minutes.
-        let low = amount - 99;
-        let used = db::query!(
+        let id = db::query!(
             tx,
-            "SELECT gross_amount FROM qris_payments
-             WHERE gross_amount BETWEEN {low} AND {amount} AND created_at > now() - interval '1 hour'"
+            "INSERT INTO qris_payments (amount, gross_amount, created_by, auto_match)
+            SELECT {amount}, {amount}, {created_by}, {eligible} AND NOT EXISTS (
+                SELECT 1 FROM qris_payments WHERE gross_amount = {amount}
+                  AND GREATEST(created_at, paid_at) >= now() - interval '30 minutes'
+            ) RETURNING id"
         )
-        .select_as::<i64>()
-        .await?;
-
-        let mut order = [0u8; 99];
-        SystemRandom::new()
-            .fill(&mut order)
-            .map_err(|_| rejected(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membuat kode unik."))?;
-        let mut codes: Vec<i32> = (1..=99).collect();
-        codes.sort_by_key(|code| order[usize::try_from(*code).unwrap_or(1) - 1]);
-
-        for code in codes {
-            let gross = amount - i64::from(code);
-            if used.contains(&gross) {
-                continue;
-            }
-            let inserted = db::query!(
-                tx,
-                "INSERT INTO qris_payments (amount, unique_code, gross_amount, created_by)
-                 VALUES ({amount}, {code}, {gross}, {created_by})
-                 ON CONFLICT (gross_amount) WHERE status = 'pending' DO NOTHING
-                 RETURNING id"
-            )
-            .insert_returning_as::<Uuid>()
-            .await?;
-            if let Some(id) = inserted {
-                return load(tx, id).await;
-            }
-        }
-        Err(rejected(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Terlalu banyak pembayaran QRIS untuk nominal ini. Coba lagi sebentar.",
-        ))
+        .insert_returning_as::<Uuid>()
+        .await?
+        .expect("payment inserted");
+        load(tx, id, created_by).await
     })
     .await;
     let row = match outcome {
@@ -155,12 +126,20 @@ pub async fn store(
     Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 
-async fn load(tx: &mut laravel::db::AnyTransaction<'_>, id: Uuid) -> laravel::Result<PaymentRow> {
+// Serialize a new checkout and a notification for the same amount, including when no row exists yet.
+async fn lock_amount(tx: &mut db::AnyTransaction<'_>, amount: i64) -> laravel::Result<()> {
+    db::query!(tx, "SELECT 1::bigint FROM pg_advisory_xact_lock({amount}::bigint)")
+        .select_one_as::<i64>()
+        .await?;
+    Ok(())
+}
+
+async fn load(tx: &mut db::AnyTransaction<'_>, id: Uuid, actor: Uuid) -> laravel::Result<PaymentRow> {
     db::query!(
         tx,
-        "SELECT id, amount, unique_code, gross_amount, status, confirmed_via, sale_id,
+        "SELECT id, amount, auto_match, gross_amount, status, confirmed_via, sale_id,
                 (status = 'pending' AND created_at < now() - {WAIT_MINUTES} * interval '1 minute') AS lapsed
-         FROM qris_payments WHERE id = {id}"
+         FROM qris_payments WHERE id = {id} AND created_by = {actor}"
     )
     .select_one_as::<PaymentRow>()
     .await?
@@ -169,13 +148,13 @@ async fn load(tx: &mut laravel::db::AnyTransaction<'_>, id: Uuid) -> laravel::Re
 
 /// `GET /api/finance/pos/qris-payments/{id}`: whether the money has arrived yet.
 pub async fn show(
-    Authenticated(_user): Authenticated<AuthenticatedEmployee>,
+    Authenticated(user): Authenticated<AuthenticatedEmployee>,
     Params(id): Params<String>,
 ) -> laravel::Result<Response> {
     let Some(id) = parse_uuid(&id) else {
         return Ok(invalid(json!("Invalid payment id UUID.")));
     };
-    match db::transaction(async |tx| load(tx, id).await).await {
+    match db::transaction(async |tx| load(tx, id, user.employee.id).await).await {
         Ok(row) => Ok(Json(row.to_json()).into_response()),
         Err(error) => into_rejected_response(error),
     }
@@ -184,7 +163,7 @@ pub async fn show(
 /// `POST /api/finance/pos/qris-payments/{id}/cancel`: the cashier stopped waiting. Money that
 /// already arrived cannot be cancelled away; the sale has to be booked.
 pub async fn cancel(
-    Authenticated(_user): Authenticated<AuthenticatedEmployee>,
+    Authenticated(user): Authenticated<AuthenticatedEmployee>,
     Params(id): Params<String>,
 ) -> laravel::Result<Response> {
     let Some(id) = parse_uuid(&id) else {
@@ -193,11 +172,11 @@ pub async fn cancel(
     let outcome = db::transaction(async |tx| {
         db::query!(
             tx,
-            "UPDATE qris_payments SET status = 'cancelled' WHERE id = {id} AND status = 'pending'"
+            "UPDATE qris_payments SET status = 'cancelled' WHERE id = {id} AND status = 'pending' AND created_by = {user.employee.id}"
         )
         .update()
         .await?;
-        let row = load(tx, id).await?;
+        let row = load(tx, id, user.employee.id).await?;
         if row.status == "paid" {
             return Err(rejected(
                 StatusCode::CONFLICT,
@@ -222,7 +201,7 @@ fn refused(status: StatusCode, message: &str) -> Response {
 }
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    if text.len() != 64 {
         return None;
     }
     (0..text.len())
@@ -262,7 +241,7 @@ pub async fn webhook(request: Request) -> laravel::Result<Response> {
         return Ok(refused(StatusCode::FORBIDDEN, "Nonce sinyal tidak sah."));
     }
     let now = laravel::now().timestamp().as_second();
-    if (now - timestamp).abs() > SIGNAL_TOLERANCE_SECONDS {
+    if now.abs_diff(timestamp) > SIGNAL_TOLERANCE_SECONDS {
         return Ok(refused(StatusCode::FORBIDDEN, "Sinyal QRIS kedaluwarsa."));
     }
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
@@ -272,6 +251,12 @@ pub async fn webhook(request: Request) -> laravel::Result<Response> {
         return Ok(refused(StatusCode::FORBIDDEN, "Tanda tangan sinyal tidak sah."));
     }
 
+    if status == "probe" && gross == 0 && order_id.is_empty() {
+        return Ok(Json(json!({"status":"ok", "probe":true})).into_response());
+    }
+    if !order_id.is_empty() || !(MIN_AMOUNT..=MAX_AMOUNT).contains(&gross) {
+        return Ok(invalid(json!("Sinyal bukan pembayaran kasir.")));
+    }
     let settled = matches!(status.to_ascii_lowercase().as_str(), "settlement" | "paid" | "success");
     let outcome = db::transaction(async |tx| {
         let fresh = db::query!(
@@ -287,10 +272,12 @@ pub async fn webhook(request: Request) -> laravel::Result<Response> {
         if !settled {
             return Ok(json!({ "status": "ignored" }));
         }
+        lock_amount(tx, gross).await?;
         let waiting = db::query!(
             tx,
             "SELECT id FROM qris_payments
-             WHERE status = 'pending' AND gross_amount = {gross}
+             WHERE status = 'pending' AND gross_amount = {gross} AND auto_match
+               AND floor(extract(epoch FROM created_at))::bigint <= {timestamp}
                AND created_at > now() - {WAIT_MINUTES} * interval '1 minute'
              FOR UPDATE"
         )

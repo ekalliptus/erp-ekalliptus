@@ -431,16 +431,16 @@ try {
       const r = canvas ? canvas.getBoundingClientRect() : null;
       return { payload: box ? box.dataset.qris : null, width: r ? r.width : 0, merchant: box ? box.innerText : '' };
     })()`);
-    // The customer pays the total minus the payment's unique code (37 in the mock).
-    if (!qr.payload || !qr.payload.includes('540552463')) throw new Error('QR must carry the total less the code in tag 54, got ' + qr.payload);
+    if (!qr.payload || !qr.payload.includes('540552500')) throw new Error('QR must carry the exact total in tag 54, got ' + qr.payload);
     if (qr.width < 200) throw new Error('QR too small to scan from a counter: ' + qr.width + 'px');
     if (!requests.some((r) => r === 'POST /api/finance/pos/qris-payments')) throw new Error('dialog did not open a QRIS payment');
     const asked = await evaluate(`document.querySelector('[role="dialog"]').innerText`);
-    if (!asked.includes('52.463')) throw new Error('the amount to pay with the code off is not shown: ' + asked.replace(/\s+/g, ' ').slice(0, 300));
+    if (asked.includes('kode unik') || !asked.includes('52.500')) throw new Error('the exact payment is not shown: ' + asked.replace(/\s+/g, ' ').slice(0, 300));
     // The phone did not report it here: the cashier saw the money and confirms by hand.
     await clickText('Konfirmasi QRIS', { exact: true });
     await waitSales(3);
     const sale = sales[2];
+    if (sale.paid_amount !== 52500) throw new Error('wrong paid amount');
     if (sale.payment_method !== 'qris') throw new Error('method ' + sale.payment_method);
     if (sale.account_id !== 'bank-1') throw new Error('QRIS should go to the bank account, got ' + sale.account_id);
     if (sale.qris_payment_id !== qrisPayments.at(-1).id) throw new Error('sale not tied to its QRIS payment: ' + sale.qris_payment_id);
@@ -465,6 +465,20 @@ try {
     } finally {
       state.qrisAutoPay = false;
     }
+  });
+
+  await scenario('QRIS: repeated amounts require a manual check', async () => {
+    state.manualOnly = true;
+    try {
+      await openFinance();
+      await clickText('Kertas HVS A4', { exact: false });
+      await clickText('QRIS', { exact: true });
+      await waitUntil(`document.querySelector('[role="dialog"]')?.innerText.includes('Periksa mutasi')`, 'manual check required');
+      if (sales.length) throw new Error('ambiguous payment booked automatically');
+      await clickText('Konfirmasi QRIS', { exact: true });
+      await waitSales(1);
+      if (sales[0].paid_amount !== 52500 || !sales[0].qris_payment_id) throw new Error('wrong manual payment');
+    } finally { state.manualOnly = false; }
   });
 
   await scenario('QRIS on a phone and a desktop: the whole QR and the confirm button fit the screen', async () => {

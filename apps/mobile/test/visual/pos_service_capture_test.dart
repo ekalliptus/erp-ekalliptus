@@ -62,6 +62,9 @@ Map<String, dynamic> _option(String id, String name, int amount,
 class _Api extends ApiClient {
   _Api() : super(auth: AuthService());
 
+  /// False to show the state of an amount another waiting payment already uses.
+  static var autoMatch = true;
+
   @override
   Future<Map<String, dynamic>> fetchPosCatalog() async => {
         'warehouses': [
@@ -173,11 +176,11 @@ class _Api extends ApiClient {
   Future<Map<String, dynamic>> openQrisPayment(int amount) async => {
         'id': 'qp-1',
         'amount': amount,
-        'unique_code': 37,
-        'gross_amount': amount - 37,
+        'auto_match': autoMatch,
+        'gross_amount': amount,
         'status': 'pending',
         'qris':
-            '00020101021226630011ID.DANA.WWW011893600915000000000102150000000000000010303UMI51440014ID.CO.QRIS.WWW0215ID10200000000000303UMI5204899953033605405${amount - 37}'
+            '00020101021226630011ID.DANA.WWW011893600915000000000102150000000000000010303UMI51440014ID.CO.QRIS.WWW0215ID10200000000000303UMI5204899953033605405$amount'
                 '5802ID5918Ekalliptus Digital6010Kota Tegal6105521116304ABCD',
         'merchant_name': 'Ekalliptus Digital',
       };
@@ -346,6 +349,16 @@ final _scenes = <String, Future<void> Function(WidgetTester)>{
   'work-orders': (tester) async {
     await tester.tap(find.byKey(const ValueKey('open-work-orders')));
     await _settle(tester);
+  },
+  'pay-qris-manual': (tester) async {
+    _Api.autoMatch = false;
+    await tester.tap(find.text('Aksesoris Laptop Nomor 1'));
+    await _settle(tester);
+    await tester.tap(find.byType(PosCartBar));
+    await _settle(tester);
+    await tester.tap(find.text('QRIS'));
+    await _settle(tester);
+    _Api.autoMatch = true;
   },
   'pay-qris': (tester) async {
     await tester.tap(find.text('Aksesoris Laptop Nomor 1'));

@@ -333,7 +333,7 @@ async fn a_free_job_with_the_customers_part_is_closed_without_a_sale(app: Applic
 }
 
 #[laravel::test(app = crate::qris_cases::with_relay)]
-async fn a_work_order_paid_by_qris_takes_the_code_off_the_sale_not_the_job(app: Application) -> laravel::Result<()> {
+async fn a_work_order_paid_by_qris_books_the_exact_job_price(app: Application) -> laravel::Result<()> {
     let (token, _) = seed_pos().await?;
     seed_cashless_accounts().await?;
     import_catalog().await?;
@@ -356,7 +356,7 @@ async fn a_work_order_paid_by_qris_takes_the_code_off_the_sale_not_the_job(app: 
     res.assert_created();
     let body = res.json();
     assert_eq!(body["work_order"]["status"], "invoiced");
-    // The job keeps its list price; only the money taken is short of the code.
+    assert_eq!(body["sale"]["total_amount"], "50000");
     assert_eq!(body["work_order"]["total_amount"], "50000");
     assert_eq!(
         body["sale"]["total_amount"],

@@ -56,11 +56,8 @@ class _PosPaymentSheetState extends ConsumerState<PosPaymentSheet> {
   /// The QRIS payment open for this sale, once the server made one.
   Map<String, dynamic>? _qrisPayment;
 
-  /// What the customer pays: what was typed for cash, the total less the QRIS unique code, or
-  /// the total for the other methods.
-  int get _amountDue => _isCash
-      ? _paid
-      : int.tryParse('${_qrisPayment?['gross_amount']}') ?? _total;
+  int get _amountDue => _isCash ? _paid : _total;
+  bool get _waitingForQr => widget.method == 'qris' && _qrisPayment == null;
 
   /// The total itself, the next round figure above it, and the common notes that cover it.
   List<int> get _quickAmounts {
@@ -88,7 +85,7 @@ class _PosPaymentSheetState extends ConsumerState<PosPaymentSheet> {
 
   Future<void> _confirm() async {
     final reason = _blockReason;
-    if (reason != null || _saving) return;
+    if (reason != null || _saving || _waitingForQr) return;
     final account = widget.accountId;
     setState(() => _saving = true);
     try {
@@ -345,7 +342,9 @@ class _PosPaymentSheetState extends ConsumerState<PosPaymentSheet> {
                 ],
                 const SizedBox(height: 8),
                 FilledButton(
-                  onPressed: reason == null && !_saving ? _confirm : null,
+                  onPressed: reason == null && !_saving && !_waitingForQr
+                      ? _confirm
+                      : null,
                   style: FilledButton.styleFrom(
                       minimumSize: const Size.fromHeight(54)),
                   child: _saving

@@ -56,14 +56,6 @@ struct AccountKind {
     account_type: String,
 }
 
-#[derive(db::FromRow)]
-struct QrisPaymentLock {
-    amount: i64,
-    unique_code: i32,
-    status: String,
-    sale_id: Option<Uuid>,
-}
-
 #[laravel::query]
 pub struct PosSalesQuery {
     pub status: Option<String>,
@@ -359,7 +351,7 @@ pub(super) struct SaleDraft {
     pub paid_amount: Option<i64>,
     pub note: Option<String>,
     pub items: Vec<SaleLine>,
-    /// The QRIS payment that pays this sale; its unique code is taken off as a discount.
+    /// Links a single payment to a single sale.
     pub qris_payment_id: Option<Uuid>,
 }
 
@@ -650,11 +642,11 @@ pub(super) async fn book_sale(
     }
 
     let discount_value_wide = i128::from(input.discount_value);
-    let mut discount_amount_wide = compute_pos_discount(subtotal, &input.discount_type, discount_value_wide)
+    let discount_amount_wide = compute_pos_discount(subtotal, &input.discount_type, discount_value_wide)
         .map_err(|msg| rejected(StatusCode::BAD_REQUEST, msg))?;
     let taxable = subtotal - discount_amount_wide;
     let tax_amount_wide = (taxable * i128::from(input.tax_percent)) / 100;
-    let mut total_amount_wide = taxable + tax_amount_wide;
+    let total_amount_wide = taxable + tax_amount_wide;
     if total_amount_wide <= 0 {
         return Err(rejected(
             StatusCode::BAD_REQUEST,
@@ -662,59 +654,35 @@ pub(super) async fn book_sale(
         ));
     }
 
-    // Paid through a QRIS payment: the customer was asked for the total minus its unique code, so
-    // the code comes off as a discount and exactly what arrived is booked.
-    let mut discount_type = input.discount_type.clone();
-    let mut discount_value = input.discount_value;
-    let qris_payment = match input.qris_payment_id {
-        Some(payment_id) => {
-            if input.payment_method != "qris" {
-                return Err(rejected(
-                    StatusCode::BAD_REQUEST,
-                    "Pembayaran QRIS hanya untuk metode QRIS.",
-                ));
-            }
-            if input.discount_type != "none" {
-                return Err(rejected(
-                    StatusCode::BAD_REQUEST,
-                    "Diskon tidak bisa digabung dengan kode unik QRIS.",
-                ));
-            }
-            let Some(payment) = db::query!(
-                tx,
-                "SELECT amount, unique_code, status, sale_id FROM qris_payments WHERE id = {payment_id} FOR UPDATE"
-            )
-            .select_one_as::<QrisPaymentLock>()
-            .await?
-            else {
-                return Err(rejected(StatusCode::NOT_FOUND, "Pembayaran QRIS tidak ditemukan."));
-            };
-            if payment.sale_id.is_some() || payment.status == "cancelled" {
-                return Err(rejected(
-                    StatusCode::CONFLICT,
-                    "Pembayaran QRIS ini sudah dipakai atau dibatalkan.",
-                ));
-            }
-            if i128::from(payment.amount) != total_amount_wide {
-                return Err(rejected(
-                    StatusCode::CONFLICT,
-                    "Total berubah sejak QR dibuat; buat QR baru.",
-                ));
-            }
-            let code = i128::from(payment.unique_code);
-            discount_amount_wide += code;
-            total_amount_wide -= code;
-            discount_type = "amount".to_owned();
-            discount_value = i64::from(payment.unique_code);
-            Some(payment_id)
+    let paid_amount_wide = input.paid_amount.map_or(total_amount_wide, i128::from);
+    let qris_payment = input.qris_payment_id;
+    if let Some(payment_id) = qris_payment {
+        if input.payment_method != "qris" {
+            return Err(rejected(
+                StatusCode::BAD_REQUEST,
+                "Pembayaran QRIS hanya untuk metode QRIS.",
+            ));
         }
-        None => None,
-    };
-
-    let paid_amount_wide = match qris_payment {
-        Some(_) => total_amount_wide,
-        None => input.paid_amount.map_or(total_amount_wide, i128::from),
-    };
+        let wait = super::qris_payments::WAIT_MINUTES;
+        let Some(amount) = db::query!(
+            tx,
+            "SELECT CASE WHEN sale_id IS NULL AND unique_code = 0 AND
+             (status = 'paid' OR (status = 'pending' AND created_at > now() - {wait} * interval '1 minute'))
+             THEN gross_amount ELSE 0 END FROM qris_payments
+             WHERE id = {payment_id} AND created_by = {actor} FOR UPDATE"
+        )
+        .select_one_as::<i64>()
+        .await?
+        else {
+            return Err(rejected(StatusCode::NOT_FOUND, "Pembayaran QRIS tidak ditemukan."));
+        };
+        if i128::from(amount) != total_amount_wide || paid_amount_wide != total_amount_wide {
+            return Err(rejected(
+                StatusCode::CONFLICT,
+                "Cek mutasi QRIS. Nominal berbeda, QR kedaluwarsa, dibatalkan, atau sudah dipakai.",
+            ));
+        }
+    }
     if paid_amount_wide < total_amount_wide {
         return Err(rejected(
             StatusCode::BAD_REQUEST,
@@ -774,7 +742,7 @@ pub(super) async fn book_sale(
                 status, note, created_at, qris_payment_id
              ) VALUES (
                 {sale_number}, {wh_id_ref}, {acc.id}, {fin_tx.id}, {actor},
-                {customer_clean}, {input.payment_method}, {subtotal_i64}, {discount_type}, {discount_value},
+                {customer_clean}, {input.payment_method}, {subtotal_i64}, {input.discount_type}, {input.discount_value},
                 {discount_amount_i64}, {input.tax_percent}, {tax_amount_i64}, {total_amount_i64}, {paid_amount_i64}, {change_amount_i64},
                 'completed', {note_clean}, {now}, {qris_payment}
              )

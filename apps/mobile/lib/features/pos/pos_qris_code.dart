@@ -35,9 +35,7 @@ class PosQrisCode extends StatelessWidget {
   }
 }
 
-/// The QRIS part of the payment sheet. Opens a payment that asks for [amount] less a unique code,
-/// so the merchant's phone can tell this customer's money apart, then asks every two seconds
-/// whether it arrived. Walking away gives the amount back.
+/// Only an unambiguous merchant notification can trigger automatic checkout.
 class PosQrisPanel extends ConsumerStatefulWidget {
   const PosQrisPanel({
     super.key,
@@ -67,6 +65,7 @@ class _PosQrisPanelState extends ConsumerState<PosQrisPanel> {
   Object? _error;
   String _status = 'pending';
   Timer? _timer;
+  bool _checking = false;
   late final ApiClient _api;
 
   @override
@@ -98,30 +97,63 @@ class _PosQrisPanelState extends ConsumerState<PosQrisPanel> {
     });
     try {
       final payment = await _api.openQrisPayment(widget.amount);
-      if (!mounted) return;
+      if (!mounted ||
+          payment['amount'] != widget.amount ||
+          payment['gross_amount'] != widget.amount ||
+          payment['status'] != 'pending' ||
+          payment['qris'] is! String ||
+          payment['id'] is! String) {
+        if (payment['id'] is String) {
+          await _api.cancelQrisPayment(payment['id']);
+        }
+        if (!mounted) return;
+        throw const ApiException('QRIS tidak cocok.');
+      }
       setState(() => _payment = payment);
       widget.onPayment(payment);
       _timer = Timer.periodic(const Duration(seconds: 2), (_) => _look());
     } catch (err) {
       if (!mounted) return;
       setState(() => _error = err);
-      widget.onPayment(null);
+      widget.onPayment(
+          err is ApiException && err.statusCode == 503 ? const {} : null);
     }
   }
 
   Future<void> _look() async {
     final payment = _payment;
-    if (payment == null) return;
+    if (payment == null || _checking || widget.booking) return;
+    _checking = true;
     try {
       final latest = await _api.fetchQrisPayment('${payment['id']}');
       if (!mounted || _status != 'pending') return;
+      if (latest['id'] != payment['id']) return;
+      if (latest['auto_match'] == false && payment['auto_match'] == true) {
+        setState(() => payment['auto_match'] = false);
+      }
       final status = '${latest['status']}';
       if (status == 'pending') return;
       _timer?.cancel();
+      if (status == 'paid' && latest['sale_id'] != null) {
+        // Booked somewhere else, as by the cashier on the web: nothing left to charge here.
+        setState(() => _status = 'booked');
+        widget.onPayment(null);
+        return;
+      }
       setState(() => _status = status);
-      if (status == 'paid') widget.onPaid();
+      if (status == 'paid' &&
+          latest['confirmed_via'] == 'relay' &&
+          latest['sale_id'] == null &&
+          payment['auto_match'] == true &&
+          latest['gross_amount'] == widget.amount) {
+        widget.onPaid();
+      } else {
+        widget.onPayment(null);
+      }
     } catch (_) {
       // A missed look is tried again two seconds later.
+    } finally {
+      _checking = false;
     }
   }
 
@@ -169,11 +201,21 @@ class _PosQrisPanelState extends ConsumerState<PosQrisPanel> {
       );
     }
     final Widget state;
-    if (_status == 'paid') {
+    if (_status == 'booked') {
+      state = Text('Penjualan ini sudah dicatat di perangkat lain. Tutup lembar ini.',
+          textAlign: TextAlign.center,
+          style: text.bodyMedium
+              ?.copyWith(color: t.success, fontWeight: FontWeight.w700));
+    } else if (_status == 'paid') {
       state = Text('Pembayaran diterima. Menyimpan penjualan…',
           textAlign: TextAlign.center,
           style: text.bodyMedium
               ?.copyWith(color: t.success, fontWeight: FontWeight.w700));
+    } else if (_status == 'pending' && payment['auto_match'] != true) {
+      state = Text(
+          'Periksa mutasi DANA. Cocokkan nominal dan referensi sebelum konfirmasi manual.',
+          textAlign: TextAlign.center,
+          style: text.bodySmall);
     } else if (_status == 'pending') {
       state = Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -188,7 +230,7 @@ class _PosQrisPanelState extends ConsumerState<PosQrisPanel> {
           ),
           Expanded(
             child: Text(
-              'Menunggu pembayaran masuk; penjualan tersimpan sendiri. Terima manual hanya bila uang sudah masuk tapi belum terdeteksi.',
+              'Menunggu pembayaran. Terima manual hanya setelah uang masuk di DANA.',
               style: text.bodySmall,
             ),
           ),
@@ -205,27 +247,12 @@ class _PosQrisPanelState extends ConsumerState<PosQrisPanel> {
     }
     return Column(
       children: [
-        PosQrisCode(
-          data: '${payment['qris']}',
-          merchantName: payment['merchant_name']?.toString(),
-        ),
+        if (_status == 'pending')
+          PosQrisCode(
+            data: '${payment['qris']}',
+            merchantName: payment['merchant_name']?.toString(),
+          ),
         const SizedBox(height: 8),
-        Text.rich(
-          TextSpan(children: [
-            const TextSpan(text: 'Pelanggan membayar '),
-            TextSpan(
-                text: formatRupiah(payment['gross_amount']),
-                style: const TextStyle(fontWeight: FontWeight.w800)),
-            // A no-break space keeps "Rp 37" on one line.
-            TextSpan(
-                text:
-                    ' (dipotong kode unik ${formatRupiah(payment['unique_code']).replaceAll(' ', '\u00A0')})',
-                style: TextStyle(color: t.textSecondary)),
-          ]),
-          textAlign: TextAlign.center,
-          style: text.bodyMedium,
-        ),
-        const SizedBox(height: 6),
         state,
       ],
     );

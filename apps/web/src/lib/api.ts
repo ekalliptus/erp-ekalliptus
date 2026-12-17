@@ -529,7 +529,7 @@ export interface WorkOrderCheckoutInput {
 export interface QrisPayment {
   id: string;
   amount: number;
-  unique_code: number;
+  auto_match: boolean;
   gross_amount: number;
   status: 'pending' | 'paid' | 'cancelled' | 'expired';
   confirmed_via: 'relay' | 'cashier' | null;
@@ -1606,7 +1606,7 @@ export const erpApi = {
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       return apiFetch<PosSalesResponse>(`/api/finance/pos/sales${suffix}`);
     },
-    /** Opens a QRIS payment for `amount`: the QR asks for it less a unique code. 503 without a shop QRIS. */
+    /** Opens a QRIS payment for `amount`: the QR carries that exact amount. 503 without a shop QRIS. */
     openQrisPayment: (amount: number) =>
       apiFetch<QrisPayment & { qris: string; merchant_name: string | null }>('/api/finance/pos/qris-payments', {
         method: 'POST',
@@ -1616,7 +1616,7 @@ export const erpApi = {
     cancelQrisPayment: (id: string) =>
       apiFetch<QrisPayment>(`/api/finance/pos/qris-payments/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
     createPosSale: (body: {
-      /** The QRIS payment that paid this sale; its unique code comes off as a discount. */
+      /** The QRIS payment that paid this sale. */
       qris_payment_id?: string | null;
       warehouse_id?: string | null;
       account_id: string;

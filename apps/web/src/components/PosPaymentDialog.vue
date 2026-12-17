@@ -43,8 +43,7 @@ const quickAmounts = computed(() => {
 
 const shortBy = computed(() => Math.max(0, props.total - paid.value));
 
-// QRIS: a payment of its own, asking for the total less a unique code, so the merchant's phone
-// can tell this customer's money apart and confirm it. The QR already carries that amount.
+let closed = false;
 const payment = ref<(QrisPayment & { qris: string; merchant_name: string | null }) | null>(null);
 const paymentError = ref<unknown>(null);
 
@@ -52,7 +51,12 @@ async function openPayment() {
   paymentError.value = null;
   payment.value = null;
   try {
-    payment.value = await erpApi.finance.openQrisPayment(props.total);
+    const opened = await erpApi.finance.openQrisPayment(props.total);
+    if (closed || opened.amount !== props.total || opened.gross_amount !== props.total) {
+      await erpApi.finance.cancelQrisPayment(opened.id);
+      throw new Error('Nominal QRIS tidak cocok.');
+    }
+    payment.value = opened;
   } catch (err) {
     paymentError.value = err;
   }
@@ -69,12 +73,16 @@ const watched = useQuery({
   refetchInterval: (query) => (query.state.data && query.state.data.status !== 'pending' ? false : 2000),
   staleTime: 0,
 });
-const paymentStatus = computed(() => watched.data.value?.status ?? payment.value?.status ?? null);
+const latest = computed(() => watched.data.value?.id === payment.value?.id ? watched.data.value ?? payment.value : payment.value);
+const paymentStatus = computed(() => latest.value?.status);
+const inactive = computed(() => paymentStatus.value === 'expired' || paymentStatus.value === 'cancelled');
+const blocked = computed(() => props.method === 'qris' && !qrisMissing.value &&
+  (!payment.value || inactive.value || !!latest.value?.sale_id || payment.value.amount !== props.total));
 
 // The phone saw the money: book the sale once, as if the cashier had pressed the button.
 let autoBooked = false;
 watch(paymentStatus, (status) => {
-  if (status === 'paid' && payment.value && !autoBooked && !props.submitting) {
+  if (status === 'paid' && latest.value?.confirmed_via === 'relay' && latest.value.auto_match && payment.value && !autoBooked && !props.submitting && !blocked.value && !reason.value) {
     autoBooked = true;
     emit('confirm', payment.value.gross_amount, payment.value.id);
   }
@@ -94,7 +102,7 @@ function press(key: string) {
 }
 
 function accept() {
-  if (reason.value || props.submitting) return;
+  if (reason.value || props.submitting || blocked.value) return;
   if (props.method === 'cash') emit('confirm', paid.value);
   // By hand: the cashier saw the money, the phone did not report it (yet).
   else if (payment.value && paymentStatus.value !== 'cancelled') emit('confirm', payment.value.gross_amount, payment.value.id);
@@ -125,9 +133,10 @@ onMounted(() => {
   if (props.method === 'qris') void openPayment();
 });
 onUnmounted(() => {
+  closed = true;
   window.removeEventListener('keydown', onKeydown);
   // Walking away gives the amount back; the server refuses if the money already arrived.
-  if (payment.value && paymentStatus.value === 'pending') {
+  if (!props.submitting && payment.value && paymentStatus.value === 'pending') {
     erpApi.finance.cancelQrisPayment(payment.value.id).catch(() => undefined);
   }
 });
@@ -194,7 +203,7 @@ onUnmounted(() => {
         <template v-else-if="method === 'qris' && !qrisMissing">
           <div class="flex flex-col items-center gap-1.5 text-center">
             <div v-if="payment" :data-qris="payment.qris" class="flex flex-col items-center gap-1">
-              <QrCodeCanvas :value="payment.qris" :size="232" :label="`QRIS ${formatRupiah(payment.gross_amount)}`" />
+              <QrCodeCanvas v-if="paymentStatus === 'pending' && !blocked" :value="payment.qris" :size="232" :label="`QRIS ${formatRupiah(payment.gross_amount)}`" />
               <p class="text-xs font-semibold text-text-primary">{{ payment.merchant_name }}</p>
             </div>
             <div v-else-if="paymentError" role="alert" class="w-full rounded-xl bg-danger-soft px-4 py-3 text-sm text-danger">
@@ -203,18 +212,16 @@ onUnmounted(() => {
             </div>
             <div v-else class="h-[258px] w-[258px] max-w-full animate-pulse rounded-lg bg-surface-subtle" aria-label="Memuat QRIS" />
             <template v-if="payment">
-              <p class="text-sm text-text-primary">
-                Pelanggan membayar <strong class="font-mono tabular-nums">{{ formatRupiah(payment.gross_amount) }}</strong>
-                <span class="text-text-secondary"> (dipotong kode unik {{ formatRupiah(payment.unique_code) }})</span>
-              </p>
-              <p v-if="paymentStatus === 'paid'" role="status" class="text-sm font-semibold text-accent">Pembayaran diterima. Menyimpan penjualan…</p>
-              <p v-else-if="paymentStatus === 'expired' || paymentStatus === 'cancelled'" role="alert" class="text-sm text-danger">
-                QR kedaluwarsa.
+              <p v-if="paymentStatus === 'paid'" role="status" class="text-sm font-semibold text-accent">Uang masuk. {{ submitting ? 'Menyimpan penjualan…' : 'Periksa status penjualan sebelum mencoba lagi.' }}</p>
+              <p v-else-if="inactive" role="alert" class="text-sm text-danger">
+                QR tidak aktif.
                 <button type="button" class="font-bold underline" @click="openPayment">Buat QR baru</button>
               </p>
+              <p v-else-if="blocked" role="alert">Total berubah. Tutup dan buka pembayaran lagi.</p>
+              <p v-else-if="!latest?.auto_match || watched.isError.value" role="status" class="text-sm text-text-primary">Periksa mutasi DANA. Cocokkan nominal dan referensi sebelum konfirmasi manual.</p>
               <p v-else role="status" class="flex items-start justify-center gap-1.5 text-xs text-text-secondary sm:text-sm">
                 <LoaderCircle class="mt-0.5 h-4 w-4 shrink-0 animate-spin text-accent" aria-hidden="true" />
-                <span>Menunggu pembayaran masuk; penjualan tersimpan sendiri. Konfirmasi manual hanya bila uang sudah masuk tapi belum terdeteksi.</span>
+                <span>Menunggu pembayaran. Konfirmasi manual hanya setelah uang masuk di DANA.</span>
               </p>
             </template>
           </div>
@@ -235,7 +242,7 @@ onUnmounted(() => {
           <span class="text-sm font-medium text-text-secondary sm:text-base">Kembalian</span>
           <span class="font-mono text-xl font-bold tabular-nums sm:text-2xl" :class="shortBy > 0 ? 'text-text-muted' : 'text-accent'">{{ formatRupiah(change) }}</span>
         </div>
-        <button type="button" class="flex min-h-12 w-full items-center justify-center rounded-xl bg-accent px-4 text-base font-bold text-on-accent hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-14 sm:text-lg" :disabled="Boolean(reason) || submitting" @click="accept">
+        <button type="button" class="flex min-h-12 w-full items-center justify-center rounded-xl bg-accent px-4 text-base font-bold text-on-accent hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-14 sm:text-lg" :disabled="Boolean(reason) || submitting || blocked" @click="accept">
           {{ submitting ? 'Menyimpan…' : method === 'cash' ? `Terima ${formatRupiah(paid > 0 ? paid : total)}` : `Konfirmasi ${METHOD_LABELS[method]}` }}
         </button>
         <p v-if="reason" class="text-center text-xs font-semibold text-danger sm:text-sm" role="alert">{{ reason }}</p>
