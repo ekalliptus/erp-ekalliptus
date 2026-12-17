@@ -56,6 +56,14 @@ struct AccountKind {
     account_type: String,
 }
 
+#[derive(db::FromRow)]
+struct QrisPaymentLock {
+    amount: i64,
+    unique_code: i32,
+    status: String,
+    sale_id: Option<Uuid>,
+}
+
 #[laravel::query]
 pub struct PosSalesQuery {
     pub status: Option<String>,
@@ -351,6 +359,8 @@ pub(super) struct SaleDraft {
     pub paid_amount: Option<i64>,
     pub note: Option<String>,
     pub items: Vec<SaleLine>,
+    /// The QRIS payment that pays this sale; its unique code is taken off as a discount.
+    pub qris_payment_id: Option<Uuid>,
 }
 
 /// Who books a sale: for the stock movements, the finance journal, and the audit trail.
@@ -640,11 +650,11 @@ pub(super) async fn book_sale(
     }
 
     let discount_value_wide = i128::from(input.discount_value);
-    let discount_amount_wide = compute_pos_discount(subtotal, &input.discount_type, discount_value_wide)
+    let mut discount_amount_wide = compute_pos_discount(subtotal, &input.discount_type, discount_value_wide)
         .map_err(|msg| rejected(StatusCode::BAD_REQUEST, msg))?;
     let taxable = subtotal - discount_amount_wide;
     let tax_amount_wide = (taxable * i128::from(input.tax_percent)) / 100;
-    let total_amount_wide = taxable + tax_amount_wide;
+    let mut total_amount_wide = taxable + tax_amount_wide;
     if total_amount_wide <= 0 {
         return Err(rejected(
             StatusCode::BAD_REQUEST,
@@ -652,7 +662,59 @@ pub(super) async fn book_sale(
         ));
     }
 
-    let paid_amount_wide = input.paid_amount.map_or(total_amount_wide, i128::from);
+    // Paid through a QRIS payment: the customer was asked for the total minus its unique code, so
+    // the code comes off as a discount and exactly what arrived is booked.
+    let mut discount_type = input.discount_type.clone();
+    let mut discount_value = input.discount_value;
+    let qris_payment = match input.qris_payment_id {
+        Some(payment_id) => {
+            if input.payment_method != "qris" {
+                return Err(rejected(
+                    StatusCode::BAD_REQUEST,
+                    "Pembayaran QRIS hanya untuk metode QRIS.",
+                ));
+            }
+            if input.discount_type != "none" {
+                return Err(rejected(
+                    StatusCode::BAD_REQUEST,
+                    "Diskon tidak bisa digabung dengan kode unik QRIS.",
+                ));
+            }
+            let Some(payment) = db::query!(
+                tx,
+                "SELECT amount, unique_code, status, sale_id FROM qris_payments WHERE id = {payment_id} FOR UPDATE"
+            )
+            .select_one_as::<QrisPaymentLock>()
+            .await?
+            else {
+                return Err(rejected(StatusCode::NOT_FOUND, "Pembayaran QRIS tidak ditemukan."));
+            };
+            if payment.sale_id.is_some() || payment.status == "cancelled" {
+                return Err(rejected(
+                    StatusCode::CONFLICT,
+                    "Pembayaran QRIS ini sudah dipakai atau dibatalkan.",
+                ));
+            }
+            if i128::from(payment.amount) != total_amount_wide {
+                return Err(rejected(
+                    StatusCode::CONFLICT,
+                    "Total berubah sejak QR dibuat; buat QR baru.",
+                ));
+            }
+            let code = i128::from(payment.unique_code);
+            discount_amount_wide += code;
+            total_amount_wide -= code;
+            discount_type = "amount".to_owned();
+            discount_value = i64::from(payment.unique_code);
+            Some(payment_id)
+        }
+        None => None,
+    };
+
+    let paid_amount_wide = match qris_payment {
+        Some(_) => total_amount_wide,
+        None => input.paid_amount.map_or(total_amount_wide, i128::from),
+    };
     if paid_amount_wide < total_amount_wide {
         return Err(rejected(
             StatusCode::BAD_REQUEST,
@@ -709,12 +771,12 @@ pub(super) async fn book_sale(
                 sale_number, warehouse_id, account_id, finance_transaction_id, cashier_id,
                 customer_name, payment_method, subtotal, discount_type, discount_value,
                 discount_amount, tax_percent, tax_amount, total_amount, paid_amount, change_amount,
-                status, note, created_at
+                status, note, created_at, qris_payment_id
              ) VALUES (
                 {sale_number}, {wh_id_ref}, {acc.id}, {fin_tx.id}, {actor},
-                {customer_clean}, {input.payment_method}, {subtotal_i64}, {input.discount_type}, {input.discount_value},
+                {customer_clean}, {input.payment_method}, {subtotal_i64}, {discount_type}, {discount_value},
                 {discount_amount_i64}, {input.tax_percent}, {tax_amount_i64}, {total_amount_i64}, {paid_amount_i64}, {change_amount_i64},
-                'completed', {note_clean}, {now}
+                'completed', {note_clean}, {now}, {qris_payment}
              )
              RETURNING *"
         )
@@ -728,6 +790,19 @@ pub(super) async fn book_sale(
     )
     .update()
     .await?;
+
+    // The payment is used up; if the phone never reported it, the cashier confirmed it by hand.
+    if let Some(payment_id) = qris_payment {
+        db::query!(
+            tx,
+            "UPDATE qris_payments
+             SET status = 'paid', paid_at = COALESCE(paid_at, now()),
+                 confirmed_via = COALESCE(confirmed_via, 'cashier'), sale_id = {sale.id}
+             WHERE id = {payment_id}"
+        )
+        .update()
+        .await?;
+    }
 
     let mut inserted_items = Vec::with_capacity(prepared_items.len());
     for (inv_id, sku, item_name, unit, qty, unit_price, unit_cost, line_total, wo_item, modifiers) in prepared_items {
@@ -1311,6 +1386,7 @@ struct CreatePosSaleInput {
     paid_amount: Option<i64>,
     note: Option<String>,
     items: Vec<PosSaleItemInput>,
+    qris_payment_id: Option<Uuid>,
 }
 
 impl CreatePosSaleInput {
@@ -1332,6 +1408,7 @@ impl CreatePosSaleInput {
         let paid_amount = parse_optional_nullable_positive_rupiah(object, "paid_amount", &mut field_errors);
         let note = parse_optional_nullable_string(object, "note", 400, &mut field_errors);
         let items = parse_pos_items(object, &mut field_errors);
+        let qris_payment_id = parse_patch_uuid(object, "qris_payment_id", &mut field_errors).flatten();
 
         if !field_errors.is_empty() {
             return Err(json!({ "formErrors": [], "fieldErrors": field_errors }));
@@ -1348,6 +1425,7 @@ impl CreatePosSaleInput {
             paid_amount,
             note,
             items: items.expect("validated"),
+            qris_payment_id,
         })
     }
 
@@ -1376,6 +1454,7 @@ impl CreatePosSaleInput {
                     modifiers: Vec::new(),
                 })
                 .collect(),
+            qris_payment_id: self.qris_payment_id,
         }
     }
 }

@@ -1,0 +1,226 @@
+use super::*;
+use ring::hmac;
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const PAYMENTS: &str = "/api/finance/pos/qris-payments";
+const WEBHOOK: &str = "/api/public/qris/webhook";
+const RELAY_SECRET: &str = "relay-secret-for-tests";
+
+/// The cashier's QRIS and the secret the merchant's phone signs its notifications with.
+pub fn with_relay() -> Application {
+    support::with_sessions_env(&[("POS_STATIC_QRIS", STATIC_QRIS), ("QRIS_WEBHOOK_SECRET", RELAY_SECRET)])
+}
+
+fn now() -> i64 {
+    i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap()
+}
+
+/// What pay-relay posts for money it saw arrive: the contract EL-Saver's server already takes.
+fn signal(gross: i64, nonce: &str, timestamp: i64, secret: &str) -> Value {
+    let status = "settlement";
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = hmac::sign(&key, format!("|{gross}|{status}|{timestamp}|{nonce}").as_bytes());
+    let signature: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    json!({ "gross_amount": gross.to_string(), "status": status, "timestamp": timestamp, "nonce": nonce, "signature": signature })
+}
+
+fn sale_for(payment: &Value, qty: i64) -> Value {
+    json!({
+        "account_id": ACC_QRIS,
+        "payment_method": "qris",
+        "paid_amount": 50000 * qty,
+        "qris_payment_id": payment["id"],
+        "items": [{ "inventory_item_id": ITEM_ACTIVE, "item_name": "Kertas F4 Rim", "unit_price": 50000, "qty": qty }],
+    })
+}
+
+#[laravel::test(app = with_relay)]
+async fn the_phone_confirms_a_qris_payment_and_the_sale_takes_the_code_off(app: Application) -> laravel::Result<()> {
+    let (token, _) = seed_pos().await?;
+    seed_cashless_accounts().await?;
+
+    let opened = app.post(PAYMENTS).token(&token).json(json!({ "amount": 50000 })).await;
+    opened.assert_created();
+    let payment = opened.json();
+    let code = payment["unique_code"].as_i64().unwrap();
+    let gross = payment["gross_amount"].as_i64().unwrap();
+    assert!((1..=99).contains(&code), "code {code}");
+    assert_eq!(gross, 50000 - code);
+    assert_eq!(payment["status"], "pending");
+    let qris = payment["qris"].as_str().unwrap();
+    let gross_text = gross.to_string();
+    assert!(
+        qris.contains(&format!("54{:02}{gross_text}", gross_text.len())),
+        "the QR asks for the amount with the code off"
+    );
+
+    // A second customer at the same price gets another amount, so one notification cannot pay both.
+    let other = app
+        .post(PAYMENTS)
+        .token(&token)
+        .json(json!({ "amount": 50000 }))
+        .await
+        .json();
+    assert_ne!(other["gross_amount"], payment["gross_amount"]);
+
+    let path = format!("{PAYMENTS}/{}", payment["id"].as_str().unwrap());
+    app.get(&path)
+        .token(&token)
+        .await
+        .assert_ok()
+        .assert_json(json!({ "status": "pending" }));
+
+    // Only the phone that knows the secret can say money arrived, and only once, and only now.
+    app.post(WEBHOOK)
+        .json(signal(gross, "nonce-forged-0001", now(), "wrong"))
+        .await
+        .assert_forbidden();
+    app.post(WEBHOOK)
+        .json(signal(gross, "nonce-stale-00001", now() - 1000, RELAY_SECRET))
+        .await
+        .assert_forbidden();
+    app.post(WEBHOOK)
+        .json(signal(12345, "nonce-unknown-001", now(), RELAY_SECRET))
+        .await
+        .assert_not_found();
+    app.assert_database_has(
+        "qris_payment_signals",
+        json!({ "nonce": "nonce-unknown-001", "gross_amount": 12345 }),
+    )
+    .await;
+
+    let paid = app
+        .post(WEBHOOK)
+        .json(signal(gross, "nonce-paid-000001", now(), RELAY_SECRET))
+        .await;
+    paid.assert_ok().assert_json(json!({ "paid": true }));
+    app.post(WEBHOOK)
+        .json(signal(gross, "nonce-paid-000001", now(), RELAY_SECRET))
+        .await
+        .assert_conflict();
+    app.get(&path)
+        .token(&token)
+        .await
+        .assert_ok()
+        .assert_json(json!({ "status": "paid", "confirmed_via": "relay" }));
+
+    // The sale counts the code as a discount: the account grows by what arrived, nothing is "change".
+    let sold = app.post(SALES).token(&token).json(sale_for(&payment, 1)).await;
+    sold.assert_created();
+    let sale = sold.json()["sale"].clone();
+    assert_eq!(sale["total_amount"], gross.to_string());
+    assert_eq!(sale["discount_amount"], code.to_string());
+    assert_eq!(sale["paid_amount"], gross.to_string());
+    assert_eq!(sale["change_amount"], "0");
+    app.assert_database_has("finance_accounts", json!({ "id": ACC_QRIS, "balance": 100000 + gross }))
+        .await;
+    app.assert_database_has("qris_payments", json!({ "id": payment["id"], "sale_id": sale["id"] }))
+        .await;
+
+    // One payment pays one sale.
+    app.post(SALES)
+        .token(&token)
+        .json(sale_for(&payment, 1))
+        .await
+        .assert_conflict();
+    Ok(())
+}
+
+#[laravel::test(app = with_relay)]
+async fn a_cashier_can_confirm_by_hand_but_not_for_another_total_or_method(app: Application) -> laravel::Result<()> {
+    let (token, nop) = seed_pos().await?;
+    seed_cashless_accounts().await?;
+    app.post(PAYMENTS)
+        .token(&nop)
+        .json(json!({ "amount": 50000 }))
+        .await
+        .assert_forbidden();
+    for bad in [json!({ "amount": 999 }), json!({ "amount": "abc" }), json!({})] {
+        app.post(PAYMENTS).token(&token).json(bad).await.assert_bad_request();
+    }
+
+    let payment = app
+        .post(PAYMENTS)
+        .token(&token)
+        .json(json!({ "amount": 50000 }))
+        .await
+        .json();
+    // The QR was made for 50000; a cart of 100000 must get its own QR.
+    app.post(SALES)
+        .token(&token)
+        .json(sale_for(&payment, 2))
+        .await
+        .assert_conflict();
+    let mut cash = sale_for(&payment, 1);
+    cash["payment_method"] = json!("cash");
+    cash["account_id"] = json!(ACC_ACTIVE);
+    app.post(SALES).token(&token).json(cash).await.assert_bad_request();
+    app.assert_database_count("pos_sales", 0).await;
+
+    // The phone missed it, the cashier saw the money: recorded as confirmed by hand.
+    app.post(SALES)
+        .token(&token)
+        .json(sale_for(&payment, 1))
+        .await
+        .assert_created();
+    app.assert_database_has(
+        "qris_payments",
+        json!({ "id": payment["id"], "status": "paid", "confirmed_via": "cashier" }),
+    )
+    .await;
+
+    // A payment given up on is cancelled, and money for it later does not book anything.
+    let dropped = app
+        .post(PAYMENTS)
+        .token(&token)
+        .json(json!({ "amount": 75000 }))
+        .await
+        .json();
+    let cancel = format!("{PAYMENTS}/{}/cancel", dropped["id"].as_str().unwrap());
+    app.post(&cancel).token(&token).await.assert_ok();
+    app.post(&cancel).token(&token).await.assert_ok();
+    let late = signal(
+        dropped["gross_amount"].as_i64().unwrap(),
+        "nonce-late-000001",
+        now(),
+        RELAY_SECRET,
+    );
+    app.post(WEBHOOK).json(late).await.assert_not_found();
+
+    // Money that already arrived cannot be cancelled away.
+    let arrived = app
+        .post(PAYMENTS)
+        .token(&token)
+        .json(json!({ "amount": 80000 }))
+        .await
+        .json();
+    let signal_body = signal(
+        arrived["gross_amount"].as_i64().unwrap(),
+        "nonce-arrived-001",
+        now(),
+        RELAY_SECRET,
+    );
+    app.post(WEBHOOK).json(signal_body).await.assert_ok();
+    app.post(format!("{PAYMENTS}/{}/cancel", arrived["id"].as_str().unwrap()))
+        .token(&token)
+        .await
+        .assert_conflict();
+    Ok(())
+}
+
+#[laravel::test(app = support::with_sessions)]
+async fn without_a_shop_qris_or_a_relay_secret_nothing_is_opened_or_accepted(app: Application) -> laravel::Result<()> {
+    let (token, _) = seed_pos().await?;
+    app.post(PAYMENTS)
+        .token(&token)
+        .json(json!({ "amount": 50000 }))
+        .await
+        .assert_status(503);
+    app.post(WEBHOOK)
+        .json(signal(49963, "nonce-nosecret-01", now(), ""))
+        .await
+        .assert_status(503);
+    app.assert_database_count("qris_payment_signals", 0).await;
+    Ok(())
+}

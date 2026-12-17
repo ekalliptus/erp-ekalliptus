@@ -1,3 +1,5 @@
+#[path = "support/qris_cases.rs"]
+mod qris_cases;
 #[path = "support/repair_cases.rs"]
 mod repair_cases;
 mod support;

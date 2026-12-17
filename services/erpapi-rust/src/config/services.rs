@@ -60,6 +60,9 @@ pub struct Portfolio {
 pub struct Payments {
     #[env("POS_STATIC_QRIS")]
     pub static_qris: Option<String>,
+    /// Shared with the pay-relay app on the merchant's phone, which signs each money-in it sees.
+    #[env("QRIS_WEBHOOK_SECRET")]
+    pub relay_secret: Option<String>,
 }
 
 #[derive(Clone, Section)]

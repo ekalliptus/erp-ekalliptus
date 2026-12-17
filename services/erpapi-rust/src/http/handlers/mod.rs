@@ -46,6 +46,7 @@ pub mod print_maintenance;
 pub mod print_pricing;
 pub mod profile;
 pub mod profile_workspace;
+pub mod qris_payments;
 pub mod rbac_employees;
 pub mod rbac_employees_delete;
 pub mod rbac_employees_input;

@@ -11,8 +11,8 @@ use crate::http::handlers::{
     finance_transactions, health, inventory_catalog, inventory_operations, me, notifications, portfolio_admin,
     portfolio_public, print_device_tokens, print_device_whatsapp, print_devices, print_job_approvals, print_job_files,
     print_job_finances, print_job_options, print_job_rejections, print_job_reprints, print_jobs, print_maintenance,
-    print_pricing, profile, rbac_employees, rbac_employees_delete, rbac_employees_update, rbac_lists, rbac_roles,
-    rbac_system_reset, realtime, service_pricing, site_public, website_orders, work_orders,
+    print_pricing, profile, qris_payments, rbac_employees, rbac_employees_delete, rbac_employees_update, rbac_lists,
+    rbac_roles, rbac_system_reset, realtime, service_pricing, site_public, website_orders, work_orders,
 };
 use crate::http::permissions::require_permission;
 
@@ -36,6 +36,8 @@ pub fn routes(route: &mut Router) {
         route.post("/consult/send", site_public::consult_send);
         route.post("/consult/replies", site_public::consult_replies);
     });
+    // The merchant's phone reports money it saw arrive; signed, not logged in.
+    route.post("/public/qris/webhook", qris_payments::webhook);
     // Registered with /media before /{slug} so media requests never collide with project slugs.
     route.prefix("/public/portfolio").group(|route| {
         route.get("/", portfolio_public::index);
@@ -272,6 +274,15 @@ pub fn routes(route: &mut Router) {
                 .middleware(require_permission("finance:create"));
             route
                 .get("/finance/pos/qris", finance_pos::qris)
+                .middleware(require_permission("finance:create"));
+            route
+                .post("/finance/pos/qris-payments", qris_payments::store)
+                .middleware(require_permission("finance:create"));
+            route
+                .get("/finance/pos/qris-payments/{id}", qris_payments::show)
+                .middleware(require_permission("finance:create"));
+            route
+                .post("/finance/pos/qris-payments/{id}/cancel", qris_payments::cancel)
                 .middleware(require_permission("finance:create"));
             route
                 .get("/finance/pos/sales/{id}/receipt-pdf", finance_pos::receipt_pdf)

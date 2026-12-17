@@ -414,6 +414,8 @@ struct Checkout {
     warehouse_id: Option<Uuid>,
     /// The total the cashier saw; the server answers 409 when it computes another.
     expected_total: i64,
+    /// The QRIS payment the customer paid, when the order is paid by QRIS.
+    qris_payment_id: Option<Uuid>,
 }
 
 struct CreateWorkOrder {
@@ -584,6 +586,7 @@ fn read_checkout(object: &Map<String, Value>, field_errors: &mut Map<String, Val
         _ => parse_optional_rupiah(checkout, "paid_amount", &mut errors),
     };
     let warehouse_id = parse_patch_uuid(checkout, "warehouse_id", &mut errors).flatten();
+    let qris_payment_id = parse_patch_uuid(checkout, "qris_payment_id", &mut errors).flatten();
     let expected_total = parse_optional_rupiah(checkout, "expected_total", &mut errors);
     if !checkout.contains_key("expected_total") {
         errors.insert("expected_total".into(), json!(["Required"]));
@@ -598,6 +601,7 @@ fn read_checkout(object: &Map<String, Value>, field_errors: &mut Map<String, Val
         paid_amount,
         warehouse_id,
         expected_total: expected_total?,
+        qris_payment_id,
     })
 }
 
@@ -935,6 +939,7 @@ async fn charge(
             paid_amount: checkout.paid_amount,
             note: Some(format!("Work order {wo_number}")),
             items,
+            qris_payment_id: checkout.qris_payment_id,
         },
     )
     .await?;

@@ -331,3 +331,41 @@ async fn a_free_job_with_the_customers_part_is_closed_without_a_sale(app: Applic
     app.assert_database_count("finance_transactions", 0).await;
     Ok(())
 }
+
+#[laravel::test(app = crate::qris_cases::with_relay)]
+async fn a_work_order_paid_by_qris_takes_the_code_off_the_sale_not_the_job(app: Application) -> laravel::Result<()> {
+    let (token, _) = seed_pos().await?;
+    seed_cashless_accounts().await?;
+    import_catalog().await?;
+    let catalog = app.get(CATALOG).token(&token).await.json();
+
+    let payment = app
+        .post("/api/finance/pos/qris-payments")
+        .token(&token)
+        .json(json!({ "amount": 50000 }))
+        .await
+        .json();
+    let mut form = job(product(&catalog, "SVC-GANTI-BATERAI"), &[]);
+    form["checkout"] = json!({
+        "payment_method": "qris",
+        "account_id": ACC_QRIS,
+        "expected_total": 50000,
+        "qris_payment_id": payment["id"],
+    });
+    let res = app.post(WO).token(&token).json(form).await;
+    res.assert_created();
+    let body = res.json();
+    assert_eq!(body["work_order"]["status"], "invoiced");
+    // The job keeps its list price; only the money taken is short of the code.
+    assert_eq!(body["work_order"]["total_amount"], "50000");
+    assert_eq!(
+        body["sale"]["total_amount"],
+        payment["gross_amount"].as_i64().unwrap().to_string()
+    );
+    app.assert_database_has(
+        "qris_payments",
+        json!({ "id": payment["id"], "status": "paid", "confirmed_via": "cashier" }),
+    )
+    .await;
+    Ok(())
+}

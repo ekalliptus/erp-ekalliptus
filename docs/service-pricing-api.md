@@ -179,3 +179,19 @@ Setiap item di `sale.items` (respons `POST /api/finance/pos/sales`, `GET /api/fi
 | 403 | bukan Owner pada endpoint Owner |
 | 404 | work order, jasa, opsi, atau produk tidak ditemukan |
 | 409 | harga berubah (`expected_total` berbeda), atau status order tidak mengizinkan tindakan |
+
+## 8. Pembayaran QRIS (konfirmasi otomatis)
+
+Kasir membuka pembayaran QRIS untuk total penjualan. Pelanggan diminta total dikurangi kode unik Rp 1 sampai 99, supaya tiap pembayaran yang menunggu punya nominal sendiri. App `pay-relay` di HP merchant (repo `el-saver`, folder `pay-relay`) membaca notifikasi uang masuk dari aplikasi dompet, lalu mengirim nominalnya ke webhook. Layar kasir menanyakan status tiap 2 detik dan membukukan penjualan sendiri begitu statusnya `paid`. Kode unik tercatat sebagai diskon, sehingga saldo akun bertambah persis sebesar uang yang masuk.
+
+| Endpoint | Izin | Keterangan |
+|---|---|---|
+| `POST /api/finance/pos/qris-payments` `{ "amount": 50000 }` | `finance:create` | 201 `{ id, amount, unique_code, gross_amount, status, qris, merchant_name, expires_in_seconds }`. `amount` minimal 1000. 503 bila `POS_STATIC_QRIS` kosong |
+| `GET /api/finance/pos/qris-payments/{id}` | `finance:create` | `status`: `pending`, `paid`, `cancelled`, atau `expired` (pending lebih dari 30 menit); `confirmed_via`: `relay` atau `cashier` |
+| `POST /api/finance/pos/qris-payments/{id}/cancel` | `finance:create` | pending jadi `cancelled`; 409 bila uang sudah masuk |
+| `POST /api/public/qris/webhook` | tanpa login, HMAC | dari `pay-relay`; lihat di bawah |
+| `GET /api/finance/pos/qris?amount=` | `finance:create` | QRIS dinamis tanpa kode unik; dipakai aplikasi 1.3.10 |
+
+Penjualan (`POST /api/finance/pos/sales`) dan checkout work order (`checkout.qris_payment_id`) menerima `qris_payment_id`. Server mengunci pembayaran itu, menolak 409 bila sudah dipakai, dibatalkan, atau `amount`-nya berbeda dari total, dan 400 bila metodenya bukan `qris` atau ada diskon lain. Penjualan dicatat dengan `discount_amount` = kode unik, `total_amount` = `paid_amount` = `gross_amount`, kembalian 0. Bila HP belum melaporkan, kasir tetap bisa mengonfirmasi manual; pembayaran lalu tercatat `confirmed_via: "cashier"`.
+
+Webhook: body `{ "gross_amount": "49963", "status": "settlement", "timestamp": 1797300000, "nonce": "<8-128 karakter>", "signature": "<hex>" }` (boleh juga `order_id`, biasanya kosong). `signature` = HMAC-SHA256 dengan `QRIS_WEBHOOK_SECRET` atas `order_id|gross_amount|status|timestamp|nonce`, kontrak yang sama dengan server EL-Saver. Jawaban: 200 `{ paid: true }` bila cocok dengan pembayaran yang menunggu (dibuat 30 menit terakhir); 404 bila tidak ada yang cocok (termasuk uang untuk EL-Saver, yang juga menerima sinyal yang sama); 403 untuk tanda tangan salah, nonce tidak sah, atau `timestamp` lebih dari 5 menit; 409 bila nonce sudah pernah diterima; 503 bila secret kosong. Setiap sinyal yang lolos tanda tangan disimpan di `qris_payment_signals`, cocok atau tidak.
