@@ -9,10 +9,11 @@ use crate::http::handlers::{
     agent_jobs, agent_queue, agent_storage, agent_sync, ai_admin, ai_public, app_releases, auth_onboarding, blog_admin,
     blog_ai, blog_public, finance_accounts, finance_obligations, finance_pos, finance_pos_catalog,
     finance_transactions, health, inventory_catalog, inventory_operations, me, notifications, portfolio_admin,
-    portfolio_public, print_device_tokens, print_device_whatsapp, print_devices, print_job_approvals, print_job_files,
-    print_job_finances, print_job_options, print_job_rejections, print_job_reprints, print_jobs, print_maintenance,
-    print_pricing, profile, qris_payments, rbac_employees, rbac_employees_delete, rbac_employees_update, rbac_lists,
-    rbac_roles, rbac_system_reset, realtime, service_pricing, site_public, website_orders, work_orders,
+    portfolio_public, print_device_tokens, print_device_whatsapp, print_device_wifi, print_devices,
+    print_job_approvals, print_job_files, print_job_finances, print_job_options, print_job_rejections,
+    print_job_reprints, print_jobs, print_maintenance, print_pricing, profile, qris_payments, rbac_employees,
+    rbac_employees_delete, rbac_employees_update, rbac_lists, rbac_roles, rbac_system_reset, realtime, service_pricing,
+    site_public, website_orders, work_orders,
 };
 use crate::http::permissions::require_permission;
 
@@ -135,6 +136,9 @@ pub fn routes(route: &mut Router) {
                 .middleware(require_permission("printer:delete"));
             route
                 .post("/print/devices/{id}/whatsapp", print_device_whatsapp::store)
+                .middleware(require_permission("printer:update"));
+            route
+                .post("/print/devices/{id}/wifi", print_device_wifi::store)
                 .middleware(require_permission("printer:update"));
             route
                 .get("/print/devices/{id}/maintenance", print_maintenance::show)
@@ -482,6 +486,7 @@ pub fn routes(route: &mut Router) {
             route.post("/command/ack", agent_sync::command_ack);
             route.post("/jobs/presign-upload", agent_storage::presign_upload);
             route.post("/jobs/ingest", agent_jobs::ingest);
+            route.get("/pricing", print_pricing::index);
             route.post("/jobs/claim-next", agent_queue::claim_next);
             route.post("/jobs/{id}/result", agent_jobs::result);
             route.post("/maintenance/{id}/result", print_maintenance::result);

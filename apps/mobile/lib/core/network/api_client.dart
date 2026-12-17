@@ -806,6 +806,13 @@ class ApiClient {
     return _request<Map<String, dynamic>>('POST', '/api/print/devices/$id/whatsapp', data: body);
   }
 
+  Future<Map<String, dynamic>> sendPrintDeviceWifiAction(
+    String id,
+    Map<String, dynamic> body,
+  ) async {
+    return _request<Map<String, dynamic>>('POST', '/api/print/devices/$id/wifi', data: body);
+  }
+
   Future<Map<String, dynamic>> fetchPrintPricing() async {
     return _request<Map<String, dynamic>>('GET', '/api/print/pricing');
   }

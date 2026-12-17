@@ -4,6 +4,7 @@ use laravel::{db, http::Request};
 use serde_json::{Map, Value, json};
 
 use super::{agent_queue, agent_storage, print_maintenance};
+use crate::actions::ai_crypto::decrypt_api_key;
 use crate::actions::realtime::emit_erp_event;
 use crate::http::handlers::print_jobs::{parse_optional_bool, parse_required_string};
 use crate::models::PrintJob;
@@ -358,7 +359,8 @@ async fn apply_heartbeat(device: &PrintDevice, heartbeat: &Heartbeat, now: Times
         || device.openwa_qr_code != updated.openwa_qr_code
         || device.openwa_link_code != updated.openwa_link_code
         || device.host != updated.host
-        || device.model != updated.model;
+        || device.model != updated.model
+        || connectivity_snapshot(&device.capabilities) != connectivity_snapshot(&updated.capabilities);
     if changed {
         let event = json!({
             "device_id": updated.id,
@@ -387,16 +389,51 @@ fn read_heartbeat(body: &Value) -> Result<Heartbeat, Value> {
     }
 }
 
+fn connectivity_snapshot(capabilities: &Value) -> (Option<&Value>, Option<&Value>, Option<&Value>) {
+    (
+        capabilities.get("connection_transport"),
+        capabilities.get("usb"),
+        capabilities.get("wifi"),
+    )
+}
+
 /// The command waiting for the bridge, if any.
 fn pending_command_json(device: &PrintDevice) -> Value {
     match &device.pending_command {
         Some(command) => json!({
             "command": command,
-            "payload": device.pending_command_payload,
+            "payload": decrypted_command_payload(command, &device.pending_command_payload),
             "requested_at": device.pending_command_at.map(|at| format!("{at:.3}")),
         }),
         None => Value::Null,
     }
+}
+
+fn decrypted_command_payload(command: &str, payload: &Value) -> Value {
+    if command != "configure_wifi" {
+        return payload.clone();
+    }
+
+    let mut map = payload.as_object().cloned().unwrap_or_default();
+    let password_enc = map.remove("password_enc");
+    let pin_enc = map.remove("printer_pin_enc");
+
+    if let Some(password) = password_enc
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(|enc| decrypt_api_key(Some(enc), None))
+    {
+        map.insert("password".to_owned(), Value::String(password));
+    }
+    if let Some(pin) = pin_enc
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(|enc| decrypt_api_key(Some(enc), None))
+    {
+        map.insert("printer_pin".to_owned(), Value::String(pin));
+    }
+
+    Value::Object(map)
 }
 
 /// A string a bridge may send as `null` to clear: the outer `None` means the field was absent.

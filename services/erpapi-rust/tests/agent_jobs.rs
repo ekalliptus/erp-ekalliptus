@@ -376,3 +376,150 @@ async fn finance_error_preserves_printed_status_and_allows_manual_post_once(app:
         .assert_status(409);
     Ok(())
 }
+
+#[laravel::test(app = support::with_database)]
+async fn wa_confirmed_ingest_queues_job_with_options_and_agent_can_read_pricing(
+    app: Application,
+) -> laravel::Result<()> {
+    device(DEVICE, TOKEN).await?;
+    approvers().await?;
+
+    db::query!(
+        "INSERT INTO print_pricing_rules (paper_size, color_mode, price_per_page, duplex_discount_per_page, is_active)
+         VALUES ('f4', 'mono', 400, 50, true)
+         ON CONFLICT (paper_size, color_mode) DO UPDATE SET
+            price_per_page = EXCLUDED.price_per_page,
+            duplex_discount_per_page = EXCLUDED.duplex_discount_per_page,
+            is_active = true"
+    )
+    .insert()
+    .await?;
+
+    // Pricing endpoint requires print-agent token and exposes active rules for bridge quotes.
+    app.get("/api/print-agent/pricing").await.assert_unauthorized();
+    let pricing = app.get("/api/print-agent/pricing").header(HEADER, TOKEN).await;
+    pricing.assert_ok();
+    let rules = pricing.json()["pricing_rules"]
+        .as_array()
+        .cloned()
+        .expect("pricing_rules array");
+    assert!(
+        rules.iter().any(|rule| {
+            rule["paper_size"] == "f4" && rule["color_mode"] == "mono" && rule["price_per_page"] == "400"
+        })
+    );
+
+    // Invalid print options are rejected cleanly with 400 fieldErrors.
+    let invalid = app
+        .post(INGEST)
+        .header(HEADER, TOKEN)
+        .json(json!({
+            "wa_message_id": "wa-invalid-opts",
+            "wa_chat_id": "628111000222@c.us",
+            "file_name": "bad.pdf",
+            "file_mime": "application/pdf",
+            "file_size_bytes": 1024,
+            "file_object_key": format!("print-jobs/{DEVICE}/bad.pdf"),
+            "detected_page_count": 5,
+            "paper_size": "tabloid",
+            "color_mode": "sepia",
+            "quality": "ultra",
+            "copies": 100,
+            "orientation": "upside_down",
+            "fit": "fill",
+            "page_range": "1-bad",
+            "confirmed_by_customer": true
+        }))
+        .await;
+    invalid.assert_bad_request();
+    for field in [
+        "paper_size",
+        "color_mode",
+        "quality",
+        "copies",
+        "orientation",
+        "fit",
+        "page_range",
+    ] {
+        assert!(
+            invalid.json()["error"]["fieldErrors"][field][0].is_string(),
+            "missing fieldError for {field}: {}",
+            invalid.json()
+        );
+    }
+
+    // Customer-confirmed WA ingest honors options and lands directly in `queued` so bridge auto-prints.
+    let confirmed = app
+        .post(INGEST)
+        .header(HEADER, TOKEN)
+        .json(json!({
+            "wa_message_id": "wa-confirmed-001",
+            "wa_chat_id": "628123456789@c.us",
+            "customer_name": "Budi Santoso",
+            "customer_phone": "628123456789",
+            "file_name": "proposal-Proyek.pdf",
+            "file_mime": "application/pdf",
+            "file_size_bytes": 204800,
+            "file_object_key": format!("print-jobs/{DEVICE}/wa-confirmed-001.pdf"),
+            "detected_page_count": 10,
+            "paper_size": "f4",
+            "color_mode": "mono",
+            "quality": "high",
+            "copies": 3,
+            "orientation": "portrait",
+            "fit": "cover",
+            "borderless": false,
+            "duplex": false,
+            "page_range": "2-5",
+            "confirmed_by_customer": true
+        }))
+        .await;
+    confirmed.assert_created().assert_json(json!({
+        "deduplicated": false,
+        "job": {
+            "source": "whatsapp",
+            "device_id": DEVICE,
+            "status": "queued",
+            "paper_size": "f4",
+            "color_mode": "mono",
+            "quality": "high",
+            "copies": 3,
+            "orientation": "portrait",
+            "fit": "cover",
+            "borderless": false,
+            "duplex": false,
+            "page_range": "2-5",
+            "detected_page_count": 10,
+            "pages_to_print": 4,
+            "unit_price_per_page": "400",
+            "total_price": "4800"
+        }
+    }));
+
+    // Unconfirmed ingest preserves default pending_approval workflow for manual cashier review.
+    let legacy = app
+        .post(INGEST)
+        .header(HEADER, TOKEN)
+        .json(json!({
+            "wa_message_id": "wa-legacy-001",
+            "wa_chat_id": "628987654321@c.us",
+            "file_name": "surat.pdf",
+            "file_mime": "application/pdf",
+            "file_size_bytes": 4096,
+            "file_object_key": format!("print-jobs/{DEVICE}/wa-legacy-001.pdf"),
+            "detected_page_count": 2
+        }))
+        .await;
+    legacy.assert_created().assert_json(json!({
+        "deduplicated": false,
+        "job": {
+            "status": "pending_approval",
+            "paper_size": "a4",
+            "color_mode": "color",
+            "copies": 1,
+            "pages_to_print": 2
+        }
+    }));
+
+    Ok(())
+}

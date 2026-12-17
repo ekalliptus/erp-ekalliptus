@@ -95,7 +95,7 @@ export function extractPhoneFromChatId(chatId) {
  * - Accept ONLY personal direct chat (@c.us / @lid / non-group) with printable document/image <= 25MB.
  * - Silently ignore group chats, broadcast/status, fromMe, stickers, voice notes, audio, video, and plain text chats.
  */
-export function classifyIncomingMessage(message) {
+export function classifyIncomingMessage(message, { hasActiveSession = false } = {}) {
   if (!message || typeof message !== 'object') {
     return { action: 'ignore', reason: 'empty_message' };
   }
@@ -124,6 +124,10 @@ export function classifyIncomingMessage(message) {
 
   const hasMedia = Boolean(message.hasMedia || message.mimetype || message.isMedia);
   if (!hasMedia) {
+    const bodyText = typeof message.body === 'string' ? message.body.trim() : '';
+    if (hasActiveSession && bodyText.length > 0) {
+      return { action: 'session_reply', reason: 'active_print_session', text: bodyText };
+    }
     return { action: 'ignore', reason: 'text_only' };
   }
 

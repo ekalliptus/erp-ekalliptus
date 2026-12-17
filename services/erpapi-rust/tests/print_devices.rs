@@ -882,3 +882,197 @@ async fn whatsapp_command_validates_web_only_phone_and_queues_command(app: Appli
 
     Ok(())
 }
+
+#[laravel::test(app = support::with_sessions)]
+async fn wifi_commands_validate_encrypt_credentials_and_mask_audit_and_response(
+    app: Application,
+) -> laravel::Result<()> {
+    let wifi_path = format!("{DEVICES}/{MISSING_DEVICE}/wifi");
+    app.post(&wifi_path)
+        .json(json!({ "action": "scan_wifi" }))
+        .await
+        .assert_unauthorized();
+
+    db::query!("INSERT INTO roles (code, name) VALUES ('wifi_viewer', 'WifiViewer')")
+        .insert()
+        .await?;
+    db::query!(
+        "INSERT INTO employees (role_id, auth_user_id, employee_code, full_name, email)
+         SELECT id, 'wifi-view', 'EK-WVW', 'Wifi Viewer', 'wifiview@example.test' FROM roles WHERE code = 'wifi_viewer'"
+    )
+    .insert()
+    .await?;
+    let viewer_tok = support::session_token("wifi-view").await;
+    app.post(&wifi_path)
+        .token(&viewer_tok)
+        .json(json!({ "action": "scan_wifi" }))
+        .await
+        .assert_forbidden()
+        .assert_exact_json(json!({
+            "error": "Forbidden: insufficient permissions.",
+            "required": "printer:update",
+            "role": "wifi_viewer",
+        }));
+
+    let token = device_user("owner", &["update"]).await?;
+
+    app.post(format!("{DEVICES}/not-a-uuid/wifi"))
+        .token(&token)
+        .json(json!({ "action": "scan_wifi" }))
+        .await
+        .assert_bad_request()
+        .assert_exact_json(json!({ "error": "ID perangkat printer tidak valid." }));
+
+    app.post(&wifi_path)
+        .token(&token)
+        .json(json!({ "action": "scan_wifi" }))
+        .await
+        .assert_not_found()
+        .assert_exact_json(json!({ "error": "Perangkat printer tidak ditemukan." }));
+
+    let device_id = "11111111-1111-4111-8111-111111111601";
+    db::query!(
+        "INSERT INTO print_devices (id, device_name, agent_token_hash, last_heartbeat_at, last_command_result)
+         VALUES ({device_id}::uuid, 'Printer USB', 'hash-usb', now(), 'old result')"
+    )
+    .insert()
+    .await?;
+
+    for (field, body) in [
+        ("action", json!({ "action": "reboot" })),
+        ("ssid", json!({ "action": "configure_wifi", "ssid": "   " })),
+        ("ssid", json!({ "action": "configure_wifi", "ssid": "x".repeat(33) })),
+        (
+            "password",
+            json!({ "action": "configure_wifi", "ssid": "Toko24", "password": "short" }),
+        ),
+        (
+            "printer_pin",
+            json!({ "action": "configure_wifi", "ssid": "Toko24", "password": "Password2026", "printer_pin": "123" }),
+        ),
+    ] {
+        let bad = app
+            .post(format!("{DEVICES}/{device_id}/wifi"))
+            .token(&token)
+            .json(body)
+            .await;
+        bad.assert_bad_request();
+        assert!(
+            bad.json()["error"]["fieldErrors"][field][0].is_string(),
+            "missing fieldErrors.{field}: {}",
+            bad.json()
+        );
+    }
+
+    let scan = app
+        .post(format!("{DEVICES}/{device_id}/wifi"))
+        .token(&token)
+        .json(json!({ "action": "scan_wifi" }))
+        .await;
+    scan.assert_ok()
+        .assert_json(json!({
+            "device": {
+                "id": device_id,
+                "pending_command": "scan_wifi",
+                "last_command_result": null,
+            },
+            "queued_command": "scan_wifi",
+        }))
+        .assert_json_missing_path("device.pending_command_payload");
+
+    let secret_pw = "RahasiaWifi2026";
+    let secret_pin = "87654321";
+    let configured = app
+        .post(format!("{DEVICES}/{device_id}/wifi"))
+        .token(&token)
+        .json(json!({
+            "action": "configure_wifi",
+            "ssid": "  Kalliptus-2.4G  ",
+            "password": secret_pw,
+            "printer_pin": secret_pin,
+            "security_mode": "wpa2"
+        }))
+        .await;
+    configured
+        .assert_ok()
+        .assert_json(json!({
+            "device": {
+                "id": device_id,
+                "pending_command": "configure_wifi",
+                "last_command_result": null,
+            },
+            "queued_command": "configure_wifi",
+        }))
+        .assert_json_missing_path("device.pending_command_payload");
+
+    let configured_text = configured.json().to_string();
+    assert!(!configured_text.contains(secret_pw));
+    assert!(!configured_text.contains(secret_pin));
+
+    let stored_payload =
+        db::query!("SELECT pending_command_payload::text FROM print_devices WHERE id = {device_id}::uuid")
+            .scalar::<String>()
+            .await?
+            .expect("payload present");
+    assert!(!stored_payload.contains(secret_pw));
+    assert!(!stored_payload.contains(secret_pin));
+    let stored_json: serde_json::Value = serde_json::from_str(&stored_payload)?;
+    assert_eq!(stored_json["ssid"], "Kalliptus-2.4G");
+    assert_eq!(stored_json["security_mode"], "wpa2");
+    assert!(stored_json.get("password").is_none());
+    assert!(stored_json.get("printer_pin").is_none());
+    assert!(
+        stored_json["password_enc"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("v1:"))
+    );
+    assert!(
+        stored_json["printer_pin_enc"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("v1:"))
+    );
+
+    app.assert_database_has(
+        "audit_logs",
+        json!({
+            "actor_id": ACTOR,
+            "platform": "web",
+            "module": "printer",
+            "action": "device_wifi_command",
+            "entity_id": device_id,
+            "after_data": {
+                "device_name": "Printer USB",
+                "command": "configure_wifi",
+                "ssid": "Kalliptus-2.4G",
+                "has_password": true,
+                "has_printer_pin": true,
+            },
+        }),
+    )
+    .await;
+
+    let audit_dump = db::query!(
+        "SELECT COALESCE(string_agg(COALESCE(before_data::text, '') || COALESCE(after_data::text, ''), E'\n'), '')
+         FROM audit_logs WHERE entity_id = {device_id}"
+    )
+    .scalar::<String>()
+    .await?
+    .unwrap_or_default();
+    assert!(!audit_dump.contains(secret_pw));
+    assert!(!audit_dump.contains(secret_pin));
+
+    app.assert_database_has(
+        "erp_events",
+        json!({
+            "channel": "erp:printer",
+            "event_type": "device_wifi_command",
+            "payload": {
+                "device_id": device_id,
+                "command": "configure_wifi",
+            },
+        }),
+    )
+    .await;
+
+    Ok(())
+}

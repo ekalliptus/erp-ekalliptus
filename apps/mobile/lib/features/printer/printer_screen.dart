@@ -8,6 +8,7 @@ import '../../core/theme/eucalyptus_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../common/erp_widgets.dart';
 import '../common/shimmer_skeleton.dart';
+import '../shell/floating_nav_shell.dart';
 import 'printer_job_detail_sheet.dart';
 import 'printer_maintenance_tab.dart';
 import 'printer_models.dart';
@@ -162,7 +163,10 @@ class _PrinterScreenState extends ConsumerState<PrinterScreen> {
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: Colors.transparent,
-      builder: (_) => _EditDeviceSheet(device: device),
+      builder: (_) => _EditDeviceSheet(
+        device: device,
+        canViewFinance: widget.profile.hasPermission('finance', 'view'),
+      ),
     );
     if (saved == true) {
       _refreshAll();
@@ -317,12 +321,12 @@ class _PrinterScreenState extends ConsumerState<PrinterScreen> {
     final canDelete = widget.profile.hasPermission('printer', 'delete');
     final canMaintain = widget.profile.hasPermission('printer', 'maintain');
     final asyncBundle = ref.watch(printerDashboardProvider(canViewFinance));
-    final bottomInset = MediaQuery.paddingOf(context).bottom;
+    final dockPad = FloatingNavShell.dockClearance(context) + 16;
 
     return asyncBundle.when(
       loading: () => ShimmerScope(
         child: ListView(
-          padding: EdgeInsets.fromLTRB(16, 16, 16, 124 + bottomInset),
+          padding: EdgeInsets.fromLTRB(16, 16, 16, dockPad),
           children: const [
             SkeletonBox(height: 120),
             SizedBox(height: 12),
@@ -354,41 +358,73 @@ class _PrinterScreenState extends ConsumerState<PrinterScreen> {
             await ref.read(printerDashboardProvider(canViewFinance).future);
           },
           child: ListView(
-            padding: EdgeInsets.fromLTRB(16, 14, 16, 124 + bottomInset),
+            padding: EdgeInsets.fromLTRB(16, 14, 16, dockPad),
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final compact = constraints.maxWidth < 380;
+                  final titleBlock = Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Smart Printer',
+                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      Text(
+                        'Antrean WA, tarif kertas & HP Smart Tank 583',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  );
+                  if (compact) {
+                    return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          'Smart Printer',
-                          style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
+                        Row(
+                          children: [
+                            Expanded(child: titleBlock),
+                            IconButton(
+                              tooltip: 'Segarkan',
+                              onPressed: _refreshAll,
+                              icon: const Icon(Icons.refresh),
+                            ),
+                          ],
                         ),
-                        Text(
-                          'Antrean WA, tarif kertas & HP Smart Tank 583',
-                          style: Theme.of(context).textTheme.bodySmall,
+                        if (canCreate) ...[
+                          const SizedBox(height: 8),
+                          SizedBox(
+                            width: double.infinity,
+                            child: FilledButton.icon(
+                              onPressed: () => _openManualPrintSheet(bundle),
+                              icon: const Icon(Icons.upload_file_outlined, size: 18),
+                              label: const Text('Cetak Manual'),
+                            ),
+                          ),
+                        ],
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: titleBlock),
+                      IconButton(
+                        tooltip: 'Segarkan',
+                        onPressed: _refreshAll,
+                        icon: const Icon(Icons.refresh),
+                      ),
+                      if (canCreate) ...[
+                        const SizedBox(width: 4),
+                        FilledButton.icon(
+                          onPressed: () => _openManualPrintSheet(bundle),
+                          icon: const Icon(Icons.upload_file_outlined, size: 18),
+                          label: const Text('Cetak Manual'),
                         ),
                       ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Segarkan',
-                    onPressed: _refreshAll,
-                    icon: const Icon(Icons.refresh),
-                  ),
-                  if (canCreate) ...[
-                    const SizedBox(width: 4),
-                    FilledButton.icon(
-                      onPressed: () => _openManualPrintSheet(bundle),
-                      icon: const Icon(Icons.upload_file_outlined, size: 18),
-                      label: const Text('Cetak Manual'),
-                    ),
-                  ],
-                ],
+                    ],
+                  );
+                },
               ),
               const SizedBox(height: 12),
               _buildTabSwitcher(t, bundle),
@@ -874,10 +910,6 @@ class _PrimaryDeviceCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                ErpBadge(
-                  label: health.label,
-                  tone: toneForSeverity(health.severity),
-                ),
               ],
             ),
             const SizedBox(height: 8),
@@ -885,6 +917,10 @@ class _PrimaryDeviceCard extends StatelessWidget {
               spacing: 6,
               runSpacing: 6,
               children: [
+                ErpBadge(
+                  label: health.label,
+                  tone: toneForSeverity(health.severity),
+                ),
                 ErpBadge(
                   label: waConnected
                       ? 'OpenWA Terhubung'
@@ -1116,10 +1152,6 @@ class _DeviceManagementCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                ErpBadge(
-                  label: health.label,
-                  tone: toneForSeverity(health.severity),
-                ),
               ],
             ),
             const SizedBox(height: 8),
@@ -1127,6 +1159,19 @@ class _DeviceManagementCard extends StatelessWidget {
               spacing: 6,
               runSpacing: 6,
               children: [
+                ErpBadge(
+                  label: health.label,
+                  tone: toneForSeverity(health.severity),
+                ),
+                ErpBadge(
+                  label: device.connectivity.transportLabel,
+                  tone: switch (device.connectivity.transport) {
+                    'usb_and_wifi' => ErpBadgeTone.success,
+                    'usb_only' => ErpBadgeTone.warning,
+                    'wifi' => ErpBadgeTone.info,
+                    _ => ErpBadgeTone.neutral,
+                  },
+                ),
                 ErpBadge(
                   label: device.isActive ? 'Aktif' : 'Nonaktif',
                   tone: device.isActive ? ErpBadgeTone.info : ErpBadgeTone.neutral,
@@ -1878,8 +1923,12 @@ class _RegisterDeviceSheetState extends ConsumerState<_RegisterDeviceSheet> {
 
 class _EditDeviceSheet extends ConsumerStatefulWidget {
   final PrintDevice device;
+  final bool canViewFinance;
 
-  const _EditDeviceSheet({required this.device});
+  const _EditDeviceSheet({
+    required this.device,
+    this.canViewFinance = false,
+  });
 
   @override
   ConsumerState<_EditDeviceSheet> createState() => _EditDeviceSheetState();
@@ -1890,9 +1939,21 @@ class _EditDeviceSheetState extends ConsumerState<_EditDeviceSheet> {
   late final TextEditingController _modelCtrl;
   late final TextEditingController _hostCtrl;
   late final TextEditingController _mdnsCtrl;
+  late final TextEditingController _manualSsidCtrl;
+  late final TextEditingController _wifiPasswordCtrl;
+  late final TextEditingController _printerPinCtrl;
   late bool _dryRunMode;
   late bool _isActive;
   bool _saving = false;
+
+  String _selectedSsid = '';
+  bool _manualSsidMode = false;
+  String _securityMode = 'wpa2';
+  bool _obscurePassword = true;
+  bool _showPinField = false;
+  bool _wifiBusy = false;
+  String? _wifiError;
+  Timer? _wifiPollTimer;
 
   @override
   void initState() {
@@ -1903,15 +1964,54 @@ class _EditDeviceSheetState extends ConsumerState<_EditDeviceSheet> {
     _mdnsCtrl = TextEditingController(text: widget.device.mdnsHost ?? '');
     _dryRunMode = widget.device.dryRunMode;
     _isActive = widget.device.isActive;
+
+    final conn = widget.device.connectivity;
+    PrinterWifiNetwork? firstSupported;
+    for (final net in conn.wifiNetworks) {
+      if (net.bandSupported) {
+        firstSupported = net;
+        break;
+      }
+    }
+    _selectedSsid = firstSupported?.ssid ?? conn.wifiSsid ?? '';
+    _manualSsidMode = conn.wifiNetworks.isEmpty;
+    _manualSsidCtrl = TextEditingController(text: conn.wifiSsid ?? '');
+    if (firstSupported != null) {
+      _securityMode = firstSupported.security == 'open'
+          ? 'open'
+          : firstSupported.security == 'wpa'
+              ? 'wpa'
+              : 'wpa2';
+    }
+    _wifiPasswordCtrl = TextEditingController();
+    _printerPinCtrl = TextEditingController();
   }
 
   @override
   void dispose() {
+    _wifiPollTimer?.cancel();
     _nameCtrl.dispose();
     _modelCtrl.dispose();
     _hostCtrl.dispose();
     _mdnsCtrl.dispose();
+    _manualSsidCtrl.dispose();
+    _wifiPasswordCtrl.dispose();
+    _printerPinCtrl.dispose();
     super.dispose();
+  }
+
+  void _syncWifiPollTimer(String? pendingCommand) {
+    final activeWifiCmd = pendingCommand == 'scan_wifi' || pendingCommand == 'configure_wifi';
+    if (activeWifiCmd && _wifiPollTimer == null) {
+      _wifiPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        if (mounted) {
+          ref.invalidate(printerDashboardProvider(widget.canViewFinance));
+        }
+      });
+    } else if (!activeWifiCmd && _wifiPollTimer != null) {
+      _wifiPollTimer?.cancel();
+      _wifiPollTimer = null;
+    }
   }
 
   Future<void> _save() async {
@@ -1936,11 +2036,111 @@ class _EditDeviceSheetState extends ConsumerState<_EditDeviceSheet> {
     }
   }
 
+  Future<void> _scanWifi() async {
+    setState(() {
+      _wifiBusy = true;
+      _wifiError = null;
+    });
+    try {
+      await ref.read(printerRepositoryProvider).sendWifiAction(
+            widget.device.id,
+            action: 'scan_wifi',
+          );
+      ref.invalidate(printerDashboardProvider(widget.canViewFinance));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Perintah scan Wi-Fi dikirim ke bridge.')),
+        );
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() => _wifiError = err.toString());
+      }
+    } finally {
+      if (mounted) setState(() => _wifiBusy = false);
+    }
+  }
+
+  Future<void> _configureWifi() async {
+    final targetSsid = (_manualSsidMode ? _manualSsidCtrl.text : _selectedSsid).trim();
+    final password = _securityMode == 'open' ? '' : _wifiPasswordCtrl.text.trim();
+    final pin = _showPinField ? _printerPinCtrl.text.trim() : '';
+
+    if (targetSsid.isEmpty || targetSsid.length > 32) {
+      setState(() => _wifiError = 'Nama Wi-Fi (SSID) wajib diisi (1-32 karakter).');
+      return;
+    }
+    if (_securityMode != 'open' && (password.length < 8 || password.length > 63)) {
+      setState(() => _wifiError = 'Kata sandi Wi-Fi harus 8 sampai 63 karakter.');
+      return;
+    }
+    if (pin.isNotEmpty && (pin.length < 4 || pin.length > 32)) {
+      setState(() => _wifiError = 'PIN admin printer harus 4 sampai 32 karakter.');
+      return;
+    }
+
+    setState(() {
+      _wifiBusy = true;
+      _wifiError = null;
+    });
+    try {
+      await ref.read(printerRepositoryProvider).sendWifiAction(
+            widget.device.id,
+            action: 'configure_wifi',
+            ssid: targetSsid,
+            password: password.isNotEmpty ? password : null,
+            securityMode: _securityMode,
+            printerPin: pin.isNotEmpty ? pin : null,
+          );
+      _wifiPasswordCtrl.clear();
+      _printerPinCtrl.clear();
+      ref.invalidate(printerDashboardProvider(widget.canViewFinance));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Menghubungkan printer ke Wi-Fi "$targetSsid"...')),
+        );
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() => _wifiError = err.toString());
+      }
+    } finally {
+      if (mounted) setState(() => _wifiBusy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final t = EucalyptusTokens.of(context);
+    final bundle = ref.watch(printerDashboardProvider(widget.canViewFinance)).valueOrNull;
+    PrintDevice liveDevice = widget.device;
+    if (bundle != null) {
+      for (final d in bundle.devices) {
+        if (d.id == widget.device.id) {
+          liveDevice = d;
+          break;
+        }
+      }
+    }
+    _syncWifiPollTimer(liveDevice.pendingCommand);
+
+    final conn = liveDevice.connectivity;
+    if (_selectedSsid.isEmpty && conn.wifiNetworks.isNotEmpty) {
+      for (final net in conn.wifiNetworks) {
+        if (net.bandSupported) {
+          _selectedSsid = net.ssid;
+          _manualSsidMode = false;
+          break;
+        }
+      }
+    }
+
+    final scanningWifi = _wifiBusy || liveDevice.pendingCommand == 'scan_wifi';
+    final configuringWifi = _wifiBusy || liveDevice.pendingCommand == 'configure_wifi';
+
     return ErpBottomSheetFrame(
-      title: 'Edit ${widget.device.deviceName}',
-      subtitle: 'Ubah IP/mDNS, mode dry-run uji tanpa kertas, atau status aktif.',
+      title: 'Edit ${liveDevice.deviceName}',
+      subtitle: 'Ubah IP/mDNS, mode dry-run uji tanpa kertas, atau atur Wi-Fi via USB.',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1986,6 +2186,235 @@ class _EditDeviceSheetState extends ConsumerState<_EditDeviceSheet> {
               child: Text(_saving ? 'Menyimpan...' : 'Simpan Pengaturan'),
             ),
           ),
+          const SizedBox(height: 20),
+          const Divider(height: 1),
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                'Koneksi USB & Wi-Fi Printer',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              ErpBadge(
+                label: conn.transportLabel,
+                tone: switch (conn.transport) {
+                  'usb_and_wifi' => ErpBadgeTone.success,
+                  'usb_only' => ErpBadgeTone.warning,
+                  'wifi' => ErpBadgeTone.info,
+                  _ => ErpBadgeTone.neutral,
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: t.surface,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: t.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'USB: ${conn.usbConnected ? 'Terdeteksi (${conn.usbPortName ?? 'WinUSB'})' : 'Tidak terhubung'}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Wi-Fi: ${conn.wifiConnected ? '${conn.wifiSsid ?? 'Terhubung'}${conn.wifiIp != null ? ' (${conn.wifiIp})' : ''}' : 'Offline / belum terhubung'}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+          if (liveDevice.pendingCommand == 'scan_wifi' ||
+              liveDevice.pendingCommand == 'configure_wifi') ...[
+            const SizedBox(height: 8),
+            Text(
+              'Bridge sedang menjalankan perintah ${liveDevice.pendingCommand}...',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: t.accent),
+            ),
+          ] else if (liveDevice.lastCommandResult != null &&
+              liveDevice.lastCommandResult!.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Info bridge: ${liveDevice.lastCommandResult!}',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+          const SizedBox(height: 12),
+          if (conn.usbConnected) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Atur Wi-Fi via USB',
+                    style: Theme.of(context).textTheme.labelLarge,
+                  ),
+                ),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 44),
+                  child: OutlinedButton.icon(
+                    onPressed: scanningWifi ? null : _scanWifi,
+                    icon: const Icon(Icons.wifi_find, size: 18),
+                    label: Text(scanningWifi ? 'Memindai...' : 'Scan Wi-Fi'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            if (conn.wifiNetworks.isNotEmpty) ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: Text('Pilih Jaringan Wi-Fi', style: Theme.of(context).textTheme.bodySmall),
+                  ),
+                  TextButton(
+                    onPressed: () => setState(() => _manualSsidMode = !_manualSsidMode),
+                    child: Text(_manualSsidMode ? 'Pilih dari daftar' : 'Ketik SSID manual'),
+                  ),
+                ],
+              ),
+              if (!_manualSsidMode)
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: conn.wifiNetworks.map((net) {
+                    final selected = _selectedSsid == net.ssid;
+                    return ChoiceChip(
+                      label: Text(
+                        net.bandSupported
+                            ? '${net.ssid} (${net.signalPercent}%)'
+                            : '${net.ssid} (5 GHz)',
+                      ),
+                      selected: selected,
+                      onSelected: net.bandSupported
+                          ? (_) {
+                              setState(() {
+                                _selectedSsid = net.ssid;
+                                _securityMode = net.security == 'open'
+                                    ? 'open'
+                                    : net.security == 'wpa'
+                                        ? 'wpa'
+                                        : 'wpa2';
+                                _wifiError = null;
+                              });
+                            }
+                          : null,
+                    );
+                  }).toList(),
+                ),
+            ],
+            if (_manualSsidMode || conn.wifiNetworks.isEmpty) ...[
+              const SizedBox(height: 8),
+              TextField(
+                key: const ValueKey('printer-wifi-ssid-input'),
+                controller: _manualSsidCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Nama Wi-Fi (SSID) *',
+                  hintText: 'Contoh: WiFi-Toko-2.4G',
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (final entry in const [
+                  ('wpa2', 'WPA2'),
+                  ('wpa', 'WPA'),
+                  ('open', 'Terbuka'),
+                ])
+                  ChoiceChip(
+                    label: Text(entry.$2),
+                    selected: _securityMode == entry.$1,
+                    onSelected: (_) => setState(() {
+                      _securityMode = entry.$1;
+                      _wifiError = null;
+                    }),
+                  ),
+              ],
+            ),
+            if (_securityMode != 'open') ...[
+              const SizedBox(height: 10),
+              TextField(
+                key: const ValueKey('printer-wifi-password-input'),
+                controller: _wifiPasswordCtrl,
+                obscureText: _obscurePassword,
+                decoration: InputDecoration(
+                  labelText: 'Kata Sandi Wi-Fi *',
+                  hintText: 'Minimal 8 karakter',
+                  suffixIcon: IconButton(
+                    tooltip: _obscurePassword ? 'Tampilkan sandi' : 'Sembunyikan sandi',
+                    onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+                    icon: Icon(_obscurePassword ? Icons.visibility : Icons.visibility_off),
+                  ),
+                ),
+              ),
+            ],
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: () => setState(() => _showPinField = !_showPinField),
+                child: Text(
+                  _showPinField
+                      ? 'Sembunyikan PIN Admin Printer'
+                      : 'Printer meminta PIN Admin? Masukkan PIN',
+                ),
+              ),
+            ),
+            if (_showPinField) ...[
+              TextField(
+                key: const ValueKey('printer-wifi-pin-input'),
+                controller: _printerPinCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'PIN Admin Printer (8 digit)',
+                  hintText: 'Tertera di stiker pintu tinta printer',
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (_wifiError != null) ...[
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  _wifiError!,
+                  style: TextStyle(color: t.danger, fontWeight: FontWeight.w600, fontSize: 12),
+                ),
+              ),
+            ],
+            SizedBox(
+              height: 48,
+              child: FilledButton.icon(
+                onPressed: configuringWifi ? null : _configureWifi,
+                icon: const Icon(Icons.wifi, size: 18),
+                label: Text(configuringWifi ? 'Menghubungkan...' : 'Hubungkan Wi-Fi'),
+              ),
+            ),
+          ] else ...[
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: t.surface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: t.border),
+              ),
+              child: Text(
+                'Printer belum terdeteksi lewat kabel USB. Hubungkan kabel USB ke PC bridge untuk memindai dan mengatur Wi-Fi.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          ],
         ],
       ),
     );

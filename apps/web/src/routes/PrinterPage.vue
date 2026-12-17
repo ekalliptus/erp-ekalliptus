@@ -18,8 +18,11 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   KeyRound,
+  Lock,
   MessageSquare,
   Pencil,
   Plus,
@@ -30,7 +33,10 @@ import {
   Search,
   Trash2,
   Upload,
+  Usb,
   Wallet,
+  Wifi,
+  WifiOff,
   XCircle,
 } from 'lucide-vue-next';
 import { computed, onUnmounted, ref, useId, watch } from 'vue';
@@ -51,6 +57,12 @@ import {
 } from '../lib/api.ts';
 import { formatDateTimeId, formatRupiah } from '../lib/format.ts';
 import { useCurrentMe } from '../lib/me.ts';
+import {
+  extractPrinterConnectivity,
+  getTransportBadgeMeta,
+  validateWifiProvisionInput,
+  type WifiSecurityMode,
+} from '../lib/printerWifi.ts';
 import { useErpRealtime } from '../lib/realtime.ts';
 
 type ActiveTab = 'queue' | 'pricing' | 'devices' | 'maintenance';
@@ -366,7 +378,7 @@ const searchQuery = ref('');
 const selectedJobId = ref<string | null>(null);
 const manualModalOpen = ref(false);
 const deviceModalOpen = ref(false);
-const editingDevice = ref<PrintDeviceRow | null>(null);
+const editingDeviceId = ref<string | null>(null);
 const waDeviceId = ref<string | null>(null);
 const deletingDevice = ref<PrintDeviceRow | null>(null);
 const qrPanelExpanded = ref(true);
@@ -475,6 +487,12 @@ const pairingDevice = computed(() => {
 });
 
 const waDevice = computed(() => devices.value.find((d) => d.id === waDeviceId.value) ?? null);
+const editingDevice = computed(() =>
+  editingDeviceId.value ? (devices.value.find((d) => d.id === editingDeviceId.value) ?? null) : null,
+);
+const editingConnectivity = computed(() =>
+  extractPrinterConnectivity(editingDevice.value?.capabilities ?? null),
+);
 
 const tabs = computed(() => [
   { id: 'queue' as const, label: `Antrean Cetak (${jobs.value.length})` },
@@ -517,7 +535,7 @@ const deleteDeviceMut = useMutation({
     const targetName = deletingDevice.value?.device_name || 'Perangkat';
     deletingDevice.value = null;
     if (waDeviceId.value === id) waDeviceId.value = null;
-    if (editingDevice.value?.id === id) editingDevice.value = null;
+    if (editingDeviceId.value === id) editingDeviceId.value = null;
     setBanner('success', `Perangkat "${targetName}" dihapus permanen.`);
     invalidatePrinter();
   },
@@ -1011,7 +1029,18 @@ const editModel = ref('HP Smart Tank 580-590 series');
 const editDryRunMode = ref(false);
 const editIsActive = ref(true);
 
-watch(editingDevice, (dev) => {
+const wifiSelectedSsid = ref('');
+const wifiManualMode = ref(false);
+const wifiManualSsid = ref('');
+const wifiSecurityMode = ref<WifiSecurityMode>('wpa2');
+const wifiPassword = ref('');
+const wifiShowPassword = ref(false);
+const wifiPrinterPin = ref('');
+const wifiShowPinField = ref(false);
+const wifiFormError = ref<string | null>(null);
+
+watch(editingDeviceId, (id) => {
+  const dev = id ? (devices.value.find((d) => d.id === id) ?? null) : null;
   if (!dev) return;
   editDeviceName.value = dev.device_name;
   editHost.value = dev.host ?? '';
@@ -1019,7 +1048,58 @@ watch(editingDevice, (dev) => {
   editModel.value = dev.model || 'HP Smart Tank 580-590 series';
   editDryRunMode.value = Boolean(dev.dry_run_mode);
   editIsActive.value = Boolean(dev.is_active);
+
+  const conn = extractPrinterConnectivity(dev.capabilities ?? null);
+  const firstSupported = conn.wifiNetworks.find((n) => n.bandSupported) ?? null;
+  wifiSelectedSsid.value = firstSupported?.ssid ?? conn.wifiSsid ?? '';
+  wifiManualMode.value = conn.wifiNetworks.length === 0;
+  wifiManualSsid.value = conn.wifiSsid ?? '';
+  wifiSecurityMode.value =
+    firstSupported?.security === 'open'
+      ? 'open'
+      : firstSupported?.security === 'wpa'
+        ? 'wpa'
+        : 'wpa2';
+  wifiPassword.value = '';
+  wifiShowPassword.value = false;
+  wifiPrinterPin.value = '';
+  wifiShowPinField.value = false;
+  wifiFormError.value = null;
 });
+
+watch(
+  () => editingConnectivity.value.wifiNetworks,
+  (networks) => {
+    if (!editingDeviceId.value || networks.length === 0) return;
+    if (!wifiSelectedSsid.value) {
+      const firstSupported = networks.find((n) => n.bandSupported) ?? null;
+      if (firstSupported) {
+        wifiSelectedSsid.value = firstSupported.ssid;
+        wifiManualMode.value = false;
+        wifiSecurityMode.value =
+          firstSupported.security === 'open'
+            ? 'open'
+            : firstSupported.security === 'wpa'
+              ? 'wpa'
+              : 'wpa2';
+      }
+    }
+  },
+);
+
+watch(
+  [editingDeviceId, () => editingDevice.value?.pending_command ?? null],
+  ([id, pending], _prev, onCleanup) => {
+    if (!id || (pending !== 'scan_wifi' && pending !== 'configure_wifi')) return;
+    const timer = setInterval(() => {
+      void devicesQuery.refetch();
+    }, 3000);
+    onCleanup(() => {
+      clearInterval(timer);
+    });
+  },
+  { flush: 'post' },
+);
 
 const editDeviceMut = useMutation({
   mutationFn: () => {
@@ -1035,7 +1115,7 @@ const editDeviceMut = useMutation({
     });
   },
   onSuccess: (res) => {
-    editingDevice.value = null;
+    editingDeviceId.value = null;
     setBanner('success', `Pengaturan perangkat "${res.device.device_name}" diperbarui.`);
     invalidatePrinter();
   },
@@ -1043,6 +1123,72 @@ const editDeviceMut = useMutation({
     setBanner('error', err instanceof Error ? err.message : 'Gagal memperbarui perangkat.');
   },
 });
+
+const wifiActionMut = useMutation({
+  mutationFn: (payload: {
+    action: 'scan_wifi' | 'configure_wifi';
+    ssid?: string;
+    password?: string | null;
+    security_mode?: WifiSecurityMode;
+    printer_pin?: string | null;
+  }) => {
+    const dev = editingDevice.value;
+    if (!dev) throw new Error('Perangkat bridge tidak ditemukan.');
+    return erpApi.printer.wifiAction(dev.id, payload);
+  },
+  onSuccess: (_res, variables) => {
+    wifiFormError.value = null;
+    if (variables.action === 'configure_wifi') {
+      wifiPassword.value = '';
+      wifiPrinterPin.value = '';
+      setBanner(
+        'success',
+        `Perintah hubungkan Wi-Fi "${variables.ssid || ''}" dikirim ke bridge.`,
+      );
+    } else {
+      setBanner('success', 'Memindai jaringan Wi-Fi melalui bridge...');
+    }
+    invalidatePrinter();
+    void devicesQuery.refetch();
+  },
+  onError: (err) => {
+    const msg = err instanceof Error ? err.message : 'Gagal mengirim perintah Wi-Fi ke bridge.';
+    wifiFormError.value = msg;
+    setBanner('error', msg);
+  },
+});
+
+function selectScannedWifiNetwork(ssid: string, security: string) {
+  wifiManualMode.value = false;
+  wifiSelectedSsid.value = ssid;
+  wifiSecurityMode.value = security === 'open' ? 'open' : security === 'wpa' ? 'wpa' : 'wpa2';
+  wifiFormError.value = null;
+}
+
+function handleWifiConfigureSubmit() {
+  const dev = editingDevice.value;
+  if (!dev) return;
+  const targetSsid = (wifiManualMode.value ? wifiManualSsid.value : wifiSelectedSsid.value).trim();
+  const pw = wifiSecurityMode.value === 'open' ? '' : wifiPassword.value;
+  const validationErr = validateWifiProvisionInput({
+    ssid: targetSsid,
+    password: pw,
+    securityMode: wifiSecurityMode.value,
+    printerPin: wifiShowPinField.value ? wifiPrinterPin.value : '',
+  });
+  if (validationErr) {
+    wifiFormError.value = validationErr;
+    return;
+  }
+  wifiFormError.value = null;
+  wifiActionMut.mutate({
+    action: 'configure_wifi',
+    ssid: targetSsid,
+    password: pw ? pw : null,
+    security_mode: wifiSecurityMode.value,
+    printer_pin: wifiShowPinField.value && wifiPrinterPin.value.trim() ? wifiPrinterPin.value.trim() : null,
+  });
+}
 
 // WhatsApp control panel state & mutation
 const waPhoneInput = ref('');
@@ -1704,6 +1850,10 @@ onUnmounted(() => {
               <p class="text-xs text-text-secondary">{{ dev.model }}</p>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
+              <StatusBadge
+                :tone="getTransportBadgeMeta(extractPrinterConnectivity(dev.capabilities)).tone"
+                :label="getTransportBadgeMeta(extractPrinterConnectivity(dev.capabilities)).label"
+              />
               <StatusBadge v-if="dev.dry_run_mode" tone="info" label="Dry-Run" />
               <StatusBadge v-if="!dev.is_active" tone="neutral" label="Nonaktif" />
               <StatusBadge
@@ -1772,7 +1922,7 @@ onUnmounted(() => {
               v-if="canUpdate"
               type="button"
               class="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 text-xs font-semibold text-text-primary hover:border-accent sm:min-h-[36px]"
-              @click="editingDevice = dev"
+              @click="editingDeviceId = dev.id"
             >
               <Pencil class="h-3.5 w-3.5" aria-hidden="true" />
               <span>Edit</span>
@@ -2409,68 +2559,303 @@ onUnmounted(() => {
     <SlideOver
       :open="Boolean(editingDevice)"
       :title="editingDevice ? `Edit ${editingDevice.device_name}` : 'Edit Perangkat Bridge'"
-      subtitle="Ubah nama, IP printer Wi-Fi, mDNS, status aktif, atau mode uji tanpa kertas."
-      @close="editingDevice = null"
+      subtitle="Ubah nama, IP printer Wi-Fi, mDNS, status aktif, atau atur Wi-Fi via USB."
+      @close="editingDeviceId = null"
     >
-      <form
-        v-if="editingDevice"
-        class="space-y-4 text-xs"
-        @submit.prevent="editDeviceMut.mutate()"
-      >
-        <label class="block space-y-1">
-          <span class="block font-semibold text-text-primary">Nama Perangkat Bridge *</span>
-          <input
-            v-model="editDeviceName"
-            type="text"
-            required
-            minlength="2"
-            class="h-11 w-full rounded-md border border-border bg-canvas px-3 text-text-primary sm:h-10"
-          />
-        </label>
-        <label class="block space-y-1">
-          <span class="block font-semibold text-text-primary">Model Printer</span>
-          <input
-            v-model="editModel"
-            type="text"
-            class="h-11 w-full rounded-md border border-border bg-canvas px-3 text-text-primary sm:h-10"
-          />
-        </label>
-        <label class="block space-y-1">
-          <span class="block font-semibold text-text-primary">IP Printer Wi-Fi</span>
-          <input
-            v-model="editHost"
-            type="text"
-            placeholder="Kosongkan untuk auto-discovery Wi-Fi"
-            class="h-11 w-full rounded-md border border-border bg-canvas px-3 font-mono text-text-primary sm:h-10"
-          />
-        </label>
-        <label class="block space-y-1">
-          <span class="block font-semibold text-text-primary">Hostname mDNS</span>
-          <input
-            v-model="editMdnsHost"
-            type="text"
-            placeholder="HP48EA6283D5C2.local"
-            class="h-11 w-full rounded-md border border-border bg-canvas px-3 font-mono text-text-primary sm:h-10"
-          />
-        </label>
-        <div class="space-y-2.5 rounded-lg border border-border bg-canvas p-3">
-          <label class="flex min-h-[36px] cursor-pointer items-center gap-2 text-text-primary">
-            <input v-model="editDryRunMode" type="checkbox" class="h-4 w-4 accent-accent" />
-            <span>Mode Uji Tanpa Kertas (Dry-Run via IPP Validate-Job saja)</span>
+      <div v-if="editingDevice" class="space-y-6 text-xs">
+        <form class="space-y-4" @submit.prevent="editDeviceMut.mutate()">
+          <label class="block space-y-1">
+            <span class="block font-semibold text-text-primary">Nama Perangkat Bridge *</span>
+            <input
+              v-model="editDeviceName"
+              type="text"
+              required
+              minlength="2"
+              class="h-11 w-full rounded-md border border-border bg-canvas px-3 text-text-primary sm:h-10"
+            />
           </label>
-          <label class="flex min-h-[36px] cursor-pointer items-center gap-2 text-text-primary">
-            <input v-model="editIsActive" type="checkbox" class="h-4 w-4 accent-accent" />
-            <span>Perangkat Aktif (izinkan bridge mengirim heartbeat &amp; menerima job)</span>
+          <label class="block space-y-1">
+            <span class="block font-semibold text-text-primary">Model Printer</span>
+            <input
+              v-model="editModel"
+              type="text"
+              class="h-11 w-full rounded-md border border-border bg-canvas px-3 text-text-primary sm:h-10"
+            />
           </label>
-        </div>
-        <button
-          type="submit"
-          :disabled="editDeviceMut.isPending.value"
-          class="min-h-[44px] w-full cursor-pointer rounded-md bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-hover disabled:opacity-50 sm:min-h-[42px]"
+          <label class="block space-y-1">
+            <span class="block font-semibold text-text-primary">IP Printer Wi-Fi</span>
+            <input
+              v-model="editHost"
+              type="text"
+              placeholder="Kosongkan untuk auto-discovery Wi-Fi"
+              class="h-11 w-full rounded-md border border-border bg-canvas px-3 font-mono text-text-primary sm:h-10"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="block font-semibold text-text-primary">Hostname mDNS</span>
+            <input
+              v-model="editMdnsHost"
+              type="text"
+              placeholder="HP48EA6283D5C2.local"
+              class="h-11 w-full rounded-md border border-border bg-canvas px-3 font-mono text-text-primary sm:h-10"
+            />
+          </label>
+          <div class="space-y-2.5 rounded-lg border border-border bg-canvas p-3">
+            <label class="flex min-h-[36px] cursor-pointer items-center gap-2 text-text-primary">
+              <input v-model="editDryRunMode" type="checkbox" class="h-4 w-4 accent-accent" />
+              <span>Mode Uji Tanpa Kertas (Dry-Run via IPP Validate-Job saja)</span>
+            </label>
+            <label class="flex min-h-[36px] cursor-pointer items-center gap-2 text-text-primary">
+              <input v-model="editIsActive" type="checkbox" class="h-4 w-4 accent-accent" />
+              <span>Perangkat Aktif (izinkan bridge mengirim heartbeat &amp; menerima job)</span>
+            </label>
+          </div>
+          <button
+            type="submit"
+            :disabled="editDeviceMut.isPending.value"
+            class="min-h-[44px] w-full cursor-pointer rounded-md bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-hover disabled:opacity-50 sm:min-h-[42px]"
+          >
+            {{ editDeviceMut.isPending.value ? 'Menyimpan...' : 'Simpan Pengaturan Perangkat' }}
+          </button>
+        </form>
+
+        <!-- Auto-detected USB & Wi-Fi Provisioning Section -->
+        <section
+          aria-label="Koneksi USB dan Pengaturan Wi-Fi Printer"
+          class="space-y-3 border-t border-border pt-5"
         >
-          {{ editDeviceMut.isPending.value ? 'Menyimpan...' : 'Simpan Pengaturan Perangkat' }}
-        </button>
-      </form>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <Usb class="h-4 w-4 text-accent" aria-hidden="true" />
+              <h3 class="font-display text-sm font-bold text-text-primary">
+                Koneksi USB &amp; Wi-Fi Printer
+              </h3>
+            </div>
+            <StatusBadge
+              :tone="getTransportBadgeMeta(editingConnectivity).tone"
+              :label="getTransportBadgeMeta(editingConnectivity).label"
+            />
+          </div>
+
+          <div class="space-y-1 rounded-lg border border-border bg-canvas p-3 text-text-secondary">
+            <p class="flex items-center gap-1.5">
+              <Usb class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                USB:
+                <strong class="text-text-primary">
+                  {{
+                    editingConnectivity.usbConnected
+                      ? `Terdeteksi (${editingConnectivity.usbPortName || 'USB WinUSB'})`
+                      : 'Tidak terhubung'
+                  }}
+                </strong>
+              </span>
+            </p>
+            <p class="flex items-center gap-1.5">
+              <Wifi
+                v-if="editingConnectivity.wifiConnected"
+                class="h-3.5 w-3.5 shrink-0 text-[#15803D] dark:text-[#86EFAC]"
+                aria-hidden="true"
+              />
+              <WifiOff v-else class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                Wi-Fi:
+                <strong class="text-text-primary">
+                  {{
+                    editingConnectivity.wifiConnected
+                      ? `${editingConnectivity.wifiSsid || 'Terhubung'}${editingConnectivity.wifiIp ? ` (${editingConnectivity.wifiIp})` : ''}`
+                      : 'Offline / belum terhubung'
+                  }}
+                </strong>
+              </span>
+            </p>
+          </div>
+
+          <div
+            v-if="editingDevice.pending_command === 'scan_wifi' || editingDevice.pending_command === 'configure_wifi'"
+            class="rounded-lg border border-border-strong bg-surface-subtle px-3 py-2 text-text-primary"
+          >
+            Bridge sedang menjalankan perintah
+            <span class="font-mono font-semibold">{{ editingDevice.pending_command }}</span>...
+          </div>
+          <div
+            v-else-if="editingDevice.last_command_result"
+            class="rounded-lg border border-border bg-canvas px-3 py-2 text-text-primary"
+          >
+            Info bridge: {{ editingDevice.last_command_result }}
+          </div>
+
+          <div v-if="editingConnectivity.usbConnected" class="space-y-3 rounded-lg border border-border bg-canvas p-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p class="font-semibold text-text-primary">Atur Wi-Fi Printer via USB</p>
+              <button
+                type="button"
+                :disabled="wifiActionMut.isPending.value || editingDevice.pending_command === 'scan_wifi'"
+                class="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-md border border-border-strong bg-surface px-3 text-xs font-semibold text-text-primary hover:border-accent disabled:opacity-50 sm:min-h-[36px]"
+                @click="wifiActionMut.mutate({ action: 'scan_wifi' })"
+              >
+                <RefreshCw
+                  :class="['h-3.5 w-3.5', editingDevice.pending_command === 'scan_wifi' ? 'animate-spin' : '']"
+                  aria-hidden="true"
+                />
+                <span>
+                  {{
+                    editingDevice.pending_command === 'scan_wifi'
+                      ? 'Memindai...'
+                      : 'Scan Jaringan Wi-Fi'
+                  }}
+                </span>
+              </button>
+            </div>
+
+            <div v-if="editingConnectivity.wifiNetworks.length > 0" class="space-y-1.5">
+              <div class="flex items-center justify-between">
+                <span class="font-medium text-text-secondary">Jaringan Terdeteksi (2.4 GHz)</span>
+                <button
+                  type="button"
+                  class="min-h-[32px] cursor-pointer text-[11px] font-semibold text-accent hover:underline"
+                  @click="wifiManualMode = !wifiManualMode"
+                >
+                  {{ wifiManualMode ? 'Pilih dari daftar' : 'Ketik SSID manual' }}
+                </button>
+              </div>
+              <div v-if="!wifiManualMode" class="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+                <button
+                  v-for="net in editingConnectivity.wifiNetworks"
+                  :key="net.ssid"
+                  type="button"
+                  :disabled="!net.bandSupported"
+                  :class="[
+                    'flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-3 py-2 text-left transition-colors',
+                    wifiSelectedSsid === net.ssid
+                      ? 'border-accent bg-surface-subtle text-text-primary'
+                      : 'border-border bg-surface text-text-primary hover:border-border-strong',
+                    !net.bandSupported ? 'cursor-not-allowed opacity-60' : '',
+                  ]"
+                  @click="selectScannedWifiNetwork(net.ssid, net.security)"
+                >
+                  <span class="flex min-w-0 items-center gap-2">
+                    <Lock v-if="net.security !== 'open'" class="h-3.5 w-3.5 shrink-0 text-text-secondary" aria-hidden="true" />
+                    <span class="truncate font-semibold">{{ net.ssid }}</span>
+                  </span>
+                  <span class="shrink-0 text-[11px] text-text-secondary">
+                    <template v-if="!net.bandSupported">5 GHz (tidak didukung)</template>
+                    <template v-else>{{ net.signalPercent }}% | {{ net.security.toUpperCase() }}</template>
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div v-if="wifiManualMode || editingConnectivity.wifiNetworks.length === 0" class="space-y-1">
+              <label class="block space-y-1">
+                <span class="block font-semibold text-text-primary">Nama Wi-Fi (SSID) *</span>
+                <input
+                  v-model="wifiManualSsid"
+                  type="text"
+                  maxlength="32"
+                  placeholder="Contoh: WiFi-Toko-2.4G"
+                  class="h-11 w-full rounded-md border border-border bg-surface px-3 text-text-primary sm:h-10"
+                />
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label class="block space-y-1">
+                <span class="block font-semibold text-text-primary">Keamanan Wi-Fi</span>
+                <select
+                  v-model="wifiSecurityMode"
+                  class="h-11 w-full rounded-md border border-border bg-surface px-2.5 text-text-primary sm:h-10"
+                >
+                  <option value="wpa2">WPA2-Personal</option>
+                  <option value="wpa">WPA-Personal</option>
+                  <option value="open">Terbuka (Tanpa Sandi)</option>
+                </select>
+              </label>
+
+              <div v-if="wifiSecurityMode !== 'open'" class="space-y-1">
+                <label class="block font-semibold text-text-primary" for="printer-wifi-password">
+                  Kata Sandi Wi-Fi *
+                </label>
+                <div class="flex items-center gap-1.5">
+                  <input
+                    id="printer-wifi-password"
+                    v-model="wifiPassword"
+                    :type="wifiShowPassword ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    placeholder="Minimal 8 karakter"
+                    class="h-11 min-w-0 flex-1 rounded-md border border-border bg-surface px-3 text-text-primary sm:h-10"
+                  />
+                  <button
+                    type="button"
+                    :aria-label="wifiShowPassword ? 'Sembunyikan kata sandi Wi-Fi' : 'Tampilkan kata sandi Wi-Fi'"
+                    class="inline-flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border bg-surface text-text-primary hover:border-accent sm:h-10 sm:w-10"
+                    @click="wifiShowPassword = !wifiShowPassword"
+                  >
+                    <EyeOff v-if="wifiShowPassword" class="h-4 w-4" aria-hidden="true" />
+                    <Eye v-else class="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="space-y-2">
+              <button
+                type="button"
+                class="min-h-[32px] cursor-pointer text-[11px] font-semibold text-text-secondary hover:text-text-primary hover:underline"
+                @click="wifiShowPinField = !wifiShowPinField"
+              >
+                {{
+                  wifiShowPinField
+                    ? 'Sembunyikan PIN Admin Printer'
+                    : 'Printer meminta PIN Admin? Masukkan PIN (opsional)'
+                }}
+              </button>
+              <label v-if="wifiShowPinField" class="block space-y-1">
+                <span class="block font-semibold text-text-primary">PIN Admin Printer (8 digit)</span>
+                <input
+                  v-model="wifiPrinterPin"
+                  type="password"
+                  autocomplete="off"
+                  placeholder="Tertera di stiker pintu tinta printer"
+                  class="h-11 w-full rounded-md border border-border bg-surface px-3 font-mono text-text-primary sm:h-10"
+                />
+              </label>
+            </div>
+
+            <p
+              v-if="wifiFormError"
+              role="alert"
+              class="rounded-md border border-[#991B1B]/30 bg-surface px-3 py-2 font-medium text-[#991B1B] dark:text-[#FCA5A5]"
+            >
+              {{ wifiFormError }}
+            </p>
+
+            <button
+              type="button"
+              :disabled="wifiActionMut.isPending.value || editingDevice.pending_command === 'configure_wifi'"
+              class="inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 rounded-md border border-border-strong bg-surface px-4 text-xs font-semibold text-text-primary hover:border-accent disabled:opacity-50 sm:min-h-[40px]"
+              @click="handleWifiConfigureSubmit"
+            >
+              <Wifi class="h-4 w-4" aria-hidden="true" />
+              <span>
+                {{
+                  wifiActionMut.isPending.value || editingDevice.pending_command === 'configure_wifi'
+                    ? 'Menghubungkan Wi-Fi...'
+                    : 'Hubungkan Printer ke Wi-Fi'
+                }}
+              </span>
+            </button>
+          </div>
+
+          <p
+            v-else
+            class="rounded-lg border border-border bg-canvas px-3 py-2.5 text-text-secondary"
+          >
+            Printer belum terdeteksi lewat kabel USB. Sambungkan kabel USB printer ke PC bridge
+            untuk memindai dan mengatur Wi-Fi langsung dari sini.
+          </p>
+        </section>
+      </div>
     </SlideOver>
 
     <!-- Web-Only WhatsApp Control & QR SlideOver -->

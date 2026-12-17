@@ -8,8 +8,22 @@ import { findLibreOfficePath, isOfficeExtension } from './doc-inspect.mjs';
 import { loadBridgeEnv } from './env-loader.mjs';
 import { startOpenWaWorker } from './openwa-worker.mjs';
 import { resolvePrinter } from './printer/discover.mjs';
-import { printJob, validateJob } from './printer/ipp.mjs';
+import { getPrinterAttributes, PRINTER_STATES, printJob, validateJob } from './printer/ipp.mjs';
 import { getMediaSpec } from './printer/pwg-raster.mjs';
+import {
+  buildConnectivityCapabilities,
+  detectUsbPrinter,
+  dispatchPrintWithFallback,
+  resolveEffectivePrinterState,
+  usbIppRequest,
+  usbPrintSpoolerFallback,
+} from './printer/usb-transport.mjs';
+import {
+  configurePrinterWifi,
+  readPrinterWifiStatus,
+  sanitizeWifiError,
+  scanNearbyWifi,
+} from './printer/wifi-setup.mjs';
 import {
   createMaintenanceClient,
   describeMaintenance,
@@ -164,6 +178,7 @@ async function executeJobPrint(
   preferredMdnsHost,
   dryRun,
   onPrinterResolved = null,
+  usbInfo = null,
 ) {
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ekp-print-job-'));
   try {
@@ -185,10 +200,14 @@ async function executeJobPrint(
     await fs.writeFile(localFilePath, fileBuf);
 
     const probe = await safeResolvePrinter(preferredHost, preferredMdnsHost);
-    if (!probe.online || !probe.printer) {
-      throw new Error(probe.error || 'Printer HP Smart Tank 583 tidak terjangkau di jaringan Wi-Fi.');
+    let activeUsb = usbInfo;
+    if ((!probe.online || !probe.printer) && !activeUsb?.connected) {
+      activeUsb = await detectUsbPrinter();
     }
-    if (typeof onPrinterResolved === 'function' && probe.printer.ip) {
+    if ((!probe.online || !probe.printer) && !activeUsb?.connected) {
+      throw new Error(probe.error || 'Printer HP Smart Tank 583 tidak terjangkau lewat Wi-Fi maupun USB.');
+    }
+    if (typeof onPrinterResolved === 'function' && probe.online && probe.printer?.ip) {
       onPrinterResolved(probe.printer.ip);
     }
 
@@ -208,6 +227,7 @@ async function executeJobPrint(
       orientation: job.orientation || 'auto',
       fit: job.fit || 'contain',
       borderless,
+      returnRawPages: true,
     });
 
     const ippOpts = {
@@ -221,9 +241,9 @@ async function executeJobPrint(
       mediaSizeMm: borderless ? { widthMm: mediaSpec.widthMm, heightMm: mediaSpec.heightMm } : null,
     };
 
-    const sendIpp = async (targetIp) => {
+    const sendIpp = async (targetIp, transport = null) => {
       if (dryRun) {
-        const val = await validateJob(targetIp, ippOpts);
+        const val = await validateJob(targetIp, { ...ippOpts, transport });
         if (!val.ok) {
           throw new Error(`Dry-run Validate-Job ditolak printer (${val.statusName})`);
         }
@@ -238,6 +258,7 @@ async function executeJobPrint(
       const printRes = await printJob(targetIp, {
         ...ippOpts,
         data: rendered.pwgBuffer,
+        transport,
       });
       if (!printRes.ok) {
         throw new Error(`Print-Job ditolak printer (${printRes.statusName})`);
@@ -251,21 +272,54 @@ async function executeJobPrint(
       };
     };
 
-    try {
-      return await sendIpp(probe.printer.ip);
-    } catch (ippErr) {
-      if (!isIppNetworkRetryable(ippErr)) {
-        throw ippErr;
+    const printWifiWithRediscovery = async () => {
+      try {
+        return await sendIpp(probe.printer.ip);
+      } catch (ippErr) {
+        if (!isIppNetworkRetryable(ippErr)) {
+          throw ippErr;
+        }
+        const rediscovered = await safeResolvePrinter(null, preferredMdnsHost, { subnetScan: true });
+        if (!rediscovered.online || !rediscovered.printer || rediscovered.printer.ip === probe.printer.ip) {
+          throw ippErr;
+        }
+        if (typeof onPrinterResolved === 'function' && rediscovered.printer.ip) {
+          onPrinterResolved(rediscovered.printer.ip);
+        }
+        return await sendIpp(rediscovered.printer.ip);
       }
-      const rediscovered = await safeResolvePrinter(null, preferredMdnsHost, { subnetScan: true });
-      if (!rediscovered.online || !rediscovered.printer || rediscovered.printer.ip === probe.printer.ip) {
-        throw ippErr;
-      }
-      if (typeof onPrinterResolved === 'function' && rediscovered.printer.ip) {
-        onPrinterResolved(rediscovered.printer.ip);
-      }
-      return await sendIpp(rediscovered.printer.ip);
-    }
+    };
+
+    return await dispatchPrintWithFallback({
+      dryRun,
+      wifiAvailable: Boolean(probe.online && probe.printer?.ip),
+      usbAvailable: Boolean(activeUsb?.connected),
+      printWifi: printWifiWithRediscovery,
+      printUsbIpp: () => {
+        if (!activeUsb?.winusb_available) {
+          throw new Error('WinUSB HTTP interface tidak tersedia.');
+        }
+        return sendIpp('localhost', usbIppRequest);
+      },
+      printUsbSpooler: async () => {
+        await usbPrintSpoolerFallback({
+          printerName: activeUsb?.spooler_queue || '',
+          rawPages: rendered.rawPages,
+          widthPx: rendered.widthPx,
+          heightPx: rendered.heightPx,
+          colorMode: rendered.colorMode,
+          copies,
+          orientation: job.orientation || 'auto',
+          jobName: ippOpts.jobName,
+        });
+        return {
+          status: 'printed',
+          dry_run: false,
+          ipp_job_id: null,
+          rendered_pages: rendered.renderedPages,
+        };
+      },
+    });
   } finally {
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -357,11 +411,77 @@ async function main() {
     }, Math.max(500, delayMs));
   }
 
+  let lastUsbState = null;
+  let lastWifiScan = null;
+  let lastWifiAdapter = null;
+
   async function executePendingCommand(cmd) {
     if (!cmd || !cmd.command || commandInFlight) return;
     commandInFlight = true;
     const action = String(cmd.command);
     try {
+      if (action === 'scan_wifi') {
+        const usb = await detectUsbPrinter();
+        lastUsbState = usb;
+        const scanRes = await scanNearbyWifi({
+          usbConnected: Boolean(usb.connected && usb.winusb_available),
+          wifiHost: effectiveHost,
+        });
+        lastWifiScan = scanRes;
+        await apiClient.ackCommand({
+          command: action,
+          ok: true,
+          message:
+            scanRes.networks.length > 0
+              ? `Ditemukan ${scanRes.networks.length} jaringan Wi-Fi.`
+              : 'Tidak ada jaringan Wi-Fi ditemukan.',
+        });
+        triggerImmediateSync('wifi_scan');
+        return;
+      }
+
+      if (action === 'configure_wifi') {
+        let payloadObj = cmd.payload && typeof cmd.payload === 'object' ? { ...cmd.payload } : {};
+        const ssid = String(payloadObj.ssid || '').trim();
+        const password = typeof payloadObj.password === 'string' ? payloadObj.password : '';
+        const securityMode = String(payloadObj.security_mode || (password ? 'wpa2' : 'open'));
+        const printerPin = typeof payloadObj.printer_pin === 'string' ? payloadObj.printer_pin : '';
+        const secrets = [password, printerPin];
+        payloadObj.password = '';
+        payloadObj.printer_pin = '';
+        payloadObj = null;
+
+        try {
+          const usb = await detectUsbPrinter();
+          lastUsbState = usb;
+          const res = await configurePrinterWifi({
+            usbConnected: Boolean(usb.connected && usb.winusb_available),
+            wifiHost: effectiveHost,
+            ssid,
+            password,
+            securityMode,
+            printerPin,
+          });
+          if (res.ip) {
+            effectiveHost = res.ip;
+          }
+          lastWifiAdapter = null;
+          await apiClient.ackCommand({
+            command: action,
+            ok: Boolean(res.ok),
+            message: sanitizeWifiError(res.message || 'Selesai.', secrets).slice(0, 280),
+          });
+          triggerImmediateSync('wifi_configured');
+        } catch (wifiErr) {
+          await apiClient.ackCommand({
+            command: action,
+            ok: false,
+            message: sanitizeWifiError(wifiErr, secrets).slice(0, 280),
+          });
+        }
+        return;
+      }
+
       if (!enableOpenWa) {
         await apiClient.ackCommand({
           command: action,
@@ -512,6 +632,7 @@ async function main() {
           (resolvedIp) => {
             if (resolvedIp) effectiveHost = resolvedIp;
           },
+          lastUsbState,
         );
       } catch (printErr) {
         const msg = printErr instanceof Error ? printErr.message : String(printErr);
@@ -584,7 +705,11 @@ async function main() {
     syncInFlight = true;
     let activeWork = false;
     try {
-      const probe = await safeResolvePrinter(effectiveHost, effectiveMdnsHost);
+      const [probe, usb] = await Promise.all([
+        safeResolvePrinter(effectiveHost, effectiveMdnsHost),
+        detectUsbPrinter(),
+      ]);
+      lastUsbState = usb;
       const p = probe.printer;
       if (probe.online && p?.ip) {
         effectiveHost = p.ip;
@@ -592,37 +717,95 @@ async function main() {
       if (probe.online && p?.mdnsHost) {
         effectiveMdnsHost = p.mdnsHost;
       }
+
+      let usbAttributes = null;
+      if (!probe.online && usb.connected && usb.winusb_available) {
+        try {
+          const attrRes = await getPrinterAttributes('localhost', {
+            transport: usbIppRequest,
+            timeoutMs: 4000,
+            requestedAttributes: ['printer-state', 'printer-state-reasons'],
+          });
+          if (attrRes?.ok && attrRes.printerAttributes) {
+            const code = attrRes.printerAttributes['printer-state'];
+            const reasonsRaw = attrRes.printerAttributes['printer-state-reasons'];
+            usbAttributes = {
+              stateText: PRINTER_STATES[code] || 'idle',
+              reasons: Array.isArray(reasonsRaw) ? reasonsRaw.map(String) : reasonsRaw ? [String(reasonsRaw)] : ['none'],
+            };
+          }
+        } catch {
+          usbAttributes = null;
+        }
+      }
+
+      let wifiStatus = null;
+      if (usb.connected && usb.winusb_available) {
+        wifiStatus = await readPrinterWifiStatus({
+          usbConnected: true,
+          wifiHost: probe.online ? p?.ip : null,
+        }).catch(() => null);
+        lastWifiAdapter = wifiStatus;
+      } else if (probe.online && p?.ip) {
+        if (!lastWifiAdapter || lastWifiAdapter.ip !== p.ip) {
+          lastWifiAdapter = await readPrinterWifiStatus({
+            usbConnected: false,
+            wifiHost: p.ip,
+          }).catch(() => ({ connected: true, ssid: null, ip: p.ip, signalPercent: null }));
+        }
+        wifiStatus = {
+          connected: true,
+          ssid: lastWifiAdapter?.ssid || null,
+          ip: p.ip,
+          signalPercent: lastWifiAdapter?.signalPercent ?? null,
+        };
+      } else {
+        wifiStatus = { connected: false, ssid: null, ip: null, signalPercent: null };
+      }
+
+      const effectiveState = resolveEffectivePrinterState({ wifiProbe: probe, usb, usbAttributes });
+      const anyPrintable = Boolean(probe.online || usb.connected);
       const openwaStatus = openwa.getStatus();
       const pairing = openwa.getPairingState();
       const syncPayload = {
-        printer_model: p?.model || 'HP Smart Tank 580-590 series',
-        printer_state: probe.online ? p.stateText : 'offline',
+        printer_model: p?.model || usb?.device_name || 'HP Smart Tank 580-590 series',
+        printer_state: effectiveState,
         printer_state_reasons: probe.online
           ? Array.isArray(p.stateReasons)
             ? p.stateReasons.map(String)
             : [String(p.stateReasons || 'none')]
-          : ['unreachable'],
+          : usb.connected
+            ? usbAttributes?.reasons || ['usb-connected']
+            : ['unreachable'],
         ink_levels: probe.online ? p.markers : [],
         openwa_status: openwaStatus,
         openwa_qr_code: openwaStatus === 'qr_required' ? pairing.qrCode : null,
         openwa_link_code: openwaStatus === 'qr_required' ? pairing.linkCode : null,
-        include_job: !isPrinting && probe.online,
+        include_job: !isPrinting && anyPrintable,
         include_outbox: openwaStatus === 'connected',
         wa_connected: openwaStatus === 'connected',
       };
+
+      let maintenanceActions = null;
       if (probe.online && p?.ip && !isDryRunActive()) {
         const maintenance = await describeMaintenance({
           client: maintenanceClient(),
           dryRun: false,
           stateText: p.stateText,
         });
-        Object.assign(syncPayload, {
-          maintenance_ready: maintenance.maintenance_ready,
-          capabilities: { maintenance_actions: maintenance.maintenance_actions },
-        });
+        syncPayload.maintenance_ready = maintenance.maintenance_ready;
+        maintenanceActions = maintenance.maintenance_actions;
       } else {
         syncPayload.maintenance_ready = false;
       }
+
+      syncPayload.capabilities = buildConnectivityCapabilities({
+        usb,
+        wifi: wifiStatus,
+        wifiScan: lastWifiScan,
+        maintenanceActions,
+      });
+
       if (probe.online && p?.ip) {
         syncPayload.printer_host = p.ip;
       }

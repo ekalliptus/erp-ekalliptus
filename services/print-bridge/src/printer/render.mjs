@@ -530,6 +530,7 @@ export async function renderInputToPwg({
   fit = 'contain',
   marginMm = null,
   borderless = false,
+  returnRawPages = false,
 } = {}) {
   const mediaSpec = getMediaSpec(media);
   const { widthPx, heightPx } = computeCanvasPx(mediaSpec, dpi);
@@ -676,6 +677,7 @@ export async function renderInputToPwg({
       colorMode,
       mediaSpec,
       sizeBytes: pwgBuffer.length,
+      ...(returnRawPages ? { rawPages: pageBuffers } : {}),
     };
   } finally {
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});

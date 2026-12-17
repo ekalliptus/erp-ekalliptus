@@ -418,16 +418,19 @@ export function buildPrinterUri(host, port = 631, path = '/ipp/print') {
   return `ipp://${host}:${port}${path}`;
 }
 
-export async function getPrinterAttributes(host, { port = 631, path = '/ipp/print', timeoutMs = 5000, requestedAttributes = ['all'] } = {}) {
+export async function getPrinterAttributes(host, { port = 631, path = '/ipp/print', timeoutMs = 5000, requestedAttributes = ['all'], transport = null } = {}) {
   const payload = encodeIppRequest({
     operationId: IPP_OPS.GET_PRINTER_ATTRIBUTES,
     operationAttributes: [
       { tag: IPP_TAGS.CHARSET, name: 'attributes-charset', value: 'utf-8' },
       { tag: IPP_TAGS.NATURAL_LANGUAGE, name: 'attributes-natural-language', value: 'en' },
-      { tag: IPP_TAGS.URI, name: 'printer-uri', value: buildPrinterUri(host, port, path) },
+      { tag: IPP_TAGS.URI, name: 'printer-uri', value: buildPrinterUri(host || 'localhost', port, path) },
       { tag: IPP_TAGS.KEYWORD, name: 'requested-attributes', value: requestedAttributes },
     ],
   });
+  if (typeof transport === 'function') {
+    return transport({ payload, path, timeoutMs });
+  }
   return sendIppRequest({ host, port, path, payload, timeoutMs });
 }
 
@@ -492,6 +495,7 @@ export async function validateJob(
     orientationRequested = null,
     userName = 'antigravity',
     timeoutMs = 10000,
+    transport = null,
   } = {}
 ) {
   const payload = encodeIppRequest({
@@ -499,13 +503,16 @@ export async function validateJob(
     operationAttributes: [
       { tag: IPP_TAGS.CHARSET, name: 'attributes-charset', value: 'utf-8' },
       { tag: IPP_TAGS.NATURAL_LANGUAGE, name: 'attributes-natural-language', value: 'en' },
-      { tag: IPP_TAGS.URI, name: 'printer-uri', value: buildPrinterUri(host, port, path) },
+      { tag: IPP_TAGS.URI, name: 'printer-uri', value: buildPrinterUri(host || 'localhost', port, path) },
       { tag: IPP_TAGS.NAME_WITHOUT_LANGUAGE, name: 'requesting-user-name', value: userName },
       { tag: IPP_TAGS.NAME_WITHOUT_LANGUAGE, name: 'job-name', value: jobName },
       { tag: IPP_TAGS.MIME_MEDIA_TYPE, name: 'document-format', value: documentFormat },
     ],
     jobAttributes: buildJobAttrs({ copies, media, colorMode, quality, borderless, mediaSizeMm, orientationRequested }),
   });
+  if (typeof transport === 'function') {
+    return transport({ payload, path, timeoutMs });
+  }
   return sendIppRequest({ host, port, path, payload, timeoutMs });
 }
 
@@ -526,6 +533,7 @@ export async function printJob(
     orientationRequested = null,
     userName = 'antigravity',
     timeoutMs = 120000,
+    transport = null,
   } = {}
 ) {
   if (!Buffer.isBuffer(data) || data.length === 0) {
@@ -536,7 +544,7 @@ export async function printJob(
     operationAttributes: [
       { tag: IPP_TAGS.CHARSET, name: 'attributes-charset', value: 'utf-8' },
       { tag: IPP_TAGS.NATURAL_LANGUAGE, name: 'attributes-natural-language', value: 'en' },
-      { tag: IPP_TAGS.URI, name: 'printer-uri', value: buildPrinterUri(host, port, path) },
+      { tag: IPP_TAGS.URI, name: 'printer-uri', value: buildPrinterUri(host || 'localhost', port, path) },
       { tag: IPP_TAGS.NAME_WITHOUT_LANGUAGE, name: 'requesting-user-name', value: userName },
       { tag: IPP_TAGS.NAME_WITHOUT_LANGUAGE, name: 'job-name', value: jobName },
       { tag: IPP_TAGS.MIME_MEDIA_TYPE, name: 'document-format', value: documentFormat },
@@ -544,6 +552,9 @@ export async function printJob(
     jobAttributes: buildJobAttrs({ copies, media, colorMode, quality, borderless, mediaSizeMm, orientationRequested }),
     data,
   });
+  if (typeof transport === 'function') {
+    return transport({ payload, path, timeoutMs });
+  }
   return sendIppRequest({ host, port, path, payload, timeoutMs });
 }
 

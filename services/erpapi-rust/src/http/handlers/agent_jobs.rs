@@ -10,12 +10,14 @@ use crate::actions::print_jobs::{
 };
 use crate::actions::realtime::emit_erp_event_in_tx;
 use crate::http::handlers::print_jobs::{
-    invalid_job_id_response, parse_optional_bool, parse_optional_i32_range, parse_optional_nullable_string,
-    parse_required_rupiah, parse_required_string,
+    invalid_job_id_response, parse_optional_bool, parse_optional_enum, parse_optional_i32_range,
+    parse_optional_nullable_string, parse_patch_page_range, parse_required_rupiah, parse_required_string,
 };
 use crate::models::print_device::parse_uuid;
 use crate::models::print_job::{
-    MAX_PRINT_FILE_BYTES, calculate_print_job_pricing, format_rupiah, generate_print_job_code, is_safe_print_object_key,
+    MAX_PRINT_FILE_BYTES, PRINT_COLOR_MODES, PRINT_FITS, PRINT_ORIENTATIONS, PRINT_PAPER_SIZES, PRINT_QUALITIES,
+    calculate_print_job_pricing, format_rupiah, generate_print_job_code, is_safe_print_object_key,
+    parse_page_range_count,
 };
 use crate::models::{PrintDevice, PrintJob};
 
@@ -46,6 +48,22 @@ pub async fn ingest(Authenticated(device): Authenticated<PrintDevice>, request: 
     let file_size_bytes = parse_required_rupiah(object, "file_size_bytes", &mut field_errors);
     let file_object_key = parse_required_string(object, "file_object_key", 5, 255, &mut field_errors);
     let detected_page_count = parse_optional_i32_range(object, "detected_page_count", 1, 2000, &mut field_errors);
+    let paper_size = parse_optional_enum(object, "paper_size", &PRINT_PAPER_SIZES, &mut field_errors)
+        .unwrap_or_else(|| "a4".to_owned());
+    let color_mode = parse_optional_enum(object, "color_mode", &PRINT_COLOR_MODES, &mut field_errors)
+        .unwrap_or_else(|| "color".to_owned());
+    let quality = parse_optional_enum(object, "quality", &PRINT_QUALITIES, &mut field_errors)
+        .unwrap_or_else(|| "normal".to_owned());
+    let copies = parse_optional_i32_range(object, "copies", 1, 99, &mut field_errors).unwrap_or(1);
+    let orientation = parse_optional_enum(object, "orientation", &PRINT_ORIENTATIONS, &mut field_errors)
+        .unwrap_or_else(|| "auto".to_owned());
+    let fit =
+        parse_optional_enum(object, "fit", &PRINT_FITS, &mut field_errors).unwrap_or_else(|| "contain".to_owned());
+    let borderless = parse_optional_bool(object, "borderless", &mut field_errors).unwrap_or(false);
+    let duplex = parse_optional_bool(object, "duplex", &mut field_errors).unwrap_or(false);
+    let page_range = parse_patch_page_range(object, &mut field_errors).flatten();
+    let confirmed_by_customer =
+        parse_optional_bool(object, "confirmed_by_customer", &mut field_errors).unwrap_or(false);
     if !field_errors.is_empty() {
         return Ok(invalid(json!({ "formErrors": [], "fieldErrors": field_errors })));
     }
@@ -57,7 +75,14 @@ pub async fn ingest(Authenticated(device): Authenticated<PrintDevice>, request: 
         wa_chat_id.expect("validated"),
     );
     let file_size_bytes = file_size_bytes.expect("validated");
-    let pages = detected_page_count.unwrap_or(1).max(1);
+    let detected_pages = detected_page_count.unwrap_or(1).max(1);
+    let pages_to_print = match parse_page_range_count(page_range.as_deref(), detected_pages) {
+        Ok(count) => count,
+        Err(message) => {
+            field_errors.insert("page_range".into(), json!([message]));
+            return Ok(invalid(json!({ "formErrors": [], "fieldErrors": field_errors })));
+        }
+    };
 
     if !is_safe_print_object_key(&file_object_key) {
         return Ok(invalid(json!("file_object_key tidak valid.")));
@@ -79,19 +104,29 @@ pub async fn ingest(Authenticated(device): Authenticated<PrintDevice>, request: 
         }
 
         let job_code = generate_print_job_code();
-        let (price_per_page, duplex_discount_per_page) = resolve_pricing_for_spec(tx, "a4", "color").await?;
-        let (unit_price_per_page, total_price) =
-            calculate_print_job_pricing(pages, 1, price_per_page, false, duplex_discount_per_page, 0);
+        let initial_status = if confirmed_by_customer { "queued" } else { "pending_approval" };
+        let (price_per_page, duplex_discount_per_page) =
+            resolve_pricing_for_spec(tx, &paper_size, &color_mode).await?;
+        let (unit_price_per_page, total_price) = calculate_print_job_pricing(
+            pages_to_print,
+            copies,
+            price_per_page,
+            duplex,
+            duplex_discount_per_page,
+            0,
+        );
         let job = db::query!(
             tx,
             "INSERT INTO print_jobs (
                 job_code, source, device_id, wa_message_id, wa_chat_id, customer_name, customer_phone,
                 customer_note, file_name, file_mime, file_size_bytes, file_object_key, detected_page_count,
+                paper_size, color_mode, quality, copies, orientation, fit, borderless, duplex, page_range,
                 pages_to_print, unit_price_per_page, total_price, status
              ) VALUES (
                 {job_code}, 'whatsapp', {device.id}, {wa_message_id}, {wa_chat_id}, {customer_name}, {customer_phone},
-                {customer_note}, {file_name}, {file_mime}, {file_size_bytes}, {file_object_key}, {pages},
-                {pages}, {unit_price_per_page}, {total_price}, 'pending_approval'
+                {customer_note}, {file_name}, {file_mime}, {file_size_bytes}, {file_object_key}, {detected_pages},
+                {paper_size}, {color_mode}, {quality}, {copies}, {orientation}, {fit}, {borderless}, {duplex}, {page_range},
+                {pages_to_print}, {unit_price_per_page}, {total_price}, {initial_status}
              )
              RETURNING *"
         )
@@ -99,10 +134,22 @@ pub async fn ingest(Authenticated(device): Authenticated<PrintDevice>, request: 
         .await?
         .expect("insert returning returns the new job");
 
-        enqueue_wa_outbox_in_tx(tx, &job, "received").await?;
+        if !confirmed_by_customer {
+            enqueue_wa_outbox_in_tx(tx, &job, "received").await?;
+        }
 
         let (entity, price, pages) = (job.id.to_string(), job.total_price.to_string(), job.pages_to_print);
-        let after = json!({ "job_code": job.job_code, "device_id": device.id, "file_name": job.file_name, "pages": pages, "total_price": price });
+        let after = json!({
+            "job_code": job.job_code,
+            "device_id": device.id,
+            "file_name": job.file_name,
+            "pages": pages,
+            "copies": job.copies,
+            "paper_size": job.paper_size,
+            "color_mode": job.color_mode,
+            "status": job.status,
+            "total_price": price,
+        });
         db::query!(
             tx,
             "INSERT INTO audit_logs (actor_id, platform, module, action, entity_id, after_data)
@@ -114,16 +161,22 @@ pub async fn ingest(Authenticated(device): Authenticated<PrintDevice>, request: 
         let event = json!({ "job_id": job.id, "job_code": job.job_code, "source": "whatsapp", "customer_name": job.customer_name });
         emit_erp_event_in_tx(tx, "erp:printer", "job_ingested", &event).await?;
 
+        let notice_title = if confirmed_by_customer {
+            format!("Cetak WA Otomatis: {}", job.job_code)
+        } else {
+            format!("Dokumen Print Baru via WA: {}", job.job_code)
+        };
         notify_printer_approvers_in_tx(
             tx,
             ApproverNotice {
                 event_type: "print_job_received",
-                title: &format!("Dokumen Print Baru via WA: {}", job.job_code),
+                title: &notice_title,
                 body: &format!(
-                    "{} mengirim \"{}\" ({} hal, {}).",
+                    "{} mengirim \"{}\" ({} hal x {}, {}).",
                     job.customer_name.clone().or_else(|| job.customer_phone.clone()).unwrap_or_else(|| "Pelanggan".to_owned()),
                     job.file_name,
                     job.pages_to_print,
+                    job.copies,
                     format_rupiah(job.total_price)
                 ),
                 exclude_auth_user_id: None,
@@ -141,7 +194,12 @@ pub async fn ingest(Authenticated(device): Authenticated<PrintDevice>, request: 
     match outcome {
         Ingested::Duplicate(existing) => Ok(duplicate_response(&device, existing)),
         Ingested::Created(job) => {
-            touch_print_signal("wa_ingested", Some(device.id)).await;
+            let signal = if job.status == "queued" {
+                "wa_queued"
+            } else {
+                "wa_ingested"
+            };
+            touch_print_signal(signal, Some(device.id)).await;
             Ok((
                 StatusCode::CREATED,
                 Json(json!({ "job": job.to_json(), "deduplicated": false })),

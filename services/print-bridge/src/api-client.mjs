@@ -6,6 +6,8 @@ export class PrintBridgeApiClient {
   constructor({ baseUrl, agentToken }) {
     this.baseUrl = String(baseUrl || '').replace(/\/+$/, '');
     this.agentToken = String(agentToken || '').trim();
+    this._pricingCache = null;
+    this._pricingFetchedAt = 0;
   }
 
   async _requestJson(path, init = {}) {
@@ -142,6 +144,22 @@ export class PrintBridgeApiClient {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  }
+
+  async getPricing({ maxAgeMs = 300_000, force = false } = {}) {
+    const now = Date.now();
+    if (!force && Array.isArray(this._pricingCache) && now - this._pricingFetchedAt < maxAgeMs) {
+      return this._pricingCache;
+    }
+    try {
+      const res = await this._requestJson('/api/print-agent/pricing', { method: 'GET' });
+      const rules = Array.isArray(res?.pricing_rules) ? res.pricing_rules : [];
+      this._pricingCache = rules;
+      this._pricingFetchedAt = now;
+      return rules;
+    } catch {
+      return Array.isArray(this._pricingCache) ? this._pricingCache : [];
+    }
   }
 
   claimNextJob() {

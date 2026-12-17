@@ -359,6 +359,28 @@ class PrinterRepository {
     return PrintDevice.fromJson(Map<String, dynamic>.from(res['device'] as Map));
   }
 
+  Future<({PrintDevice device, String queuedCommand})> sendWifiAction(
+    String id, {
+    required String action,
+    String? ssid,
+    String? password,
+    String? securityMode,
+    String? printerPin,
+  }) async {
+    final res = await _api.sendPrintDeviceWifiAction(id, {
+      'action': action,
+      if (ssid != null && ssid.trim().isNotEmpty) 'ssid': ssid.trim(),
+      if (password != null && password.trim().isNotEmpty) 'password': password.trim(),
+      if (securityMode != null && securityMode.trim().isNotEmpty)
+        'security_mode': securityMode.trim(),
+      if (printerPin != null && printerPin.trim().isNotEmpty) 'printer_pin': printerPin.trim(),
+    });
+    return (
+      device: PrintDevice.fromJson(Map<String, dynamic>.from(res['device'] as Map)),
+      queuedCommand: (res['queued_command'] ?? action).toString(),
+    );
+  }
+
   Future<PrintMaintenanceOverview> fetchMaintenance(String deviceId) async {
     final res = await _api.fetchPrintDeviceMaintenance(deviceId);
     return PrintMaintenanceOverview.fromJson(res);

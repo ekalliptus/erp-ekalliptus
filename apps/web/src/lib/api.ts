@@ -2189,6 +2189,23 @@ export const erpApi = {
           body: JSON.stringify(body),
         },
       ),
+    wifiAction: (
+      id: string,
+      body: {
+        action: 'scan_wifi' | 'configure_wifi';
+        ssid?: string;
+        password?: string | null;
+        security_mode?: 'wpa2' | 'wpa' | 'open';
+        printer_pin?: string | null;
+      },
+    ) =>
+      apiFetch<{ device: PrintDeviceRow; queued_command: string }>(
+        `/api/print/devices/${id}/wifi`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+      ),
     maintenance: (id: string) =>
       apiFetch<PrintMaintenanceOverview>(`/api/print/devices/${id}/maintenance`),
     requestMaintenance: (id: string, body: { action: PrintMaintenanceAction; request_id: string }) =>

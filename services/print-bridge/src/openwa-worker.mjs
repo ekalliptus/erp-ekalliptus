@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { countDocumentPages } from './doc-inspect.mjs';
 import { classifyIncomingMessage, MAX_PRINT_FILE_BYTES } from './message-filter.mjs';
+import { createWaPrintSessionManager, formatRupiah } from './wa-print-session.mjs';
 
 async function resolveChromeExe(preferredPath) {
   const candidates = [
@@ -53,6 +54,9 @@ export function startOpenWaWorker({
   logger = console,
 }) {
   const resolvedSessionPath = path.resolve(sessionPath);
+  const sessions = createWaPrintSessionManager({
+    getPricingRules: () => apiClient.getPricing(),
+  });
   let status = 'qr_required';
   let currentQrCode = null;
   let currentLinkCode = null;
@@ -273,8 +277,80 @@ export function startOpenWaWorker({
       waClient.onMessage(async (message) => {
         if (myGen !== bootGen) return;
         try {
-          const decision = classifyIncomingMessage(message);
+          const incomingChatId = String(message?.chatId || message?.from || '').trim();
+          const decision = classifyIncomingMessage(message, {
+            hasActiveSession: incomingChatId ? sessions.hasActiveSession(incomingChatId) : false,
+          });
           if (decision.action === 'ignore') {
+            return;
+          }
+
+          if (decision.action === 'session_reply') {
+            const outcome = await sessions.handleReply(incomingChatId, decision.text);
+            if (outcome.action === 'none') return;
+            if (outcome.action === 'prompt' || outcome.action === 'cancelled') {
+              await waClient.sendText(incomingChatId, outcome.replyText).catch(() => {});
+              return;
+            }
+            if (outcome.action === 'confirm') {
+              const { draft, options, quote } = outcome;
+              try {
+                const fileBuffer = await fs.readFile(draft.filePath);
+                const presign = await apiClient.presignUpload({
+                  filename: draft.fileName,
+                  content_type: draft.fileMime,
+                  file_size_bytes: fileBuffer.length,
+                });
+                await apiClient.uploadBufferToS3(presign.upload_url, fileBuffer, draft.fileMime);
+
+                const ingested = await apiClient.ingestJob({
+                  wa_message_id: draft.messageId,
+                  wa_chat_id: draft.chatId,
+                  customer_name: draft.customerName,
+                  customer_phone: draft.customerPhone,
+                  customer_note: draft.customerNote,
+                  file_name: draft.fileName,
+                  file_mime: draft.fileMime,
+                  file_size_bytes: fileBuffer.length,
+                  file_object_key: presign.object_key,
+                  detected_page_count: draft.detectedPageCount,
+                  ...options,
+                  confirmed_by_customer: true,
+                });
+
+                const job = ingested?.job || null;
+                const totalText = formatRupiah(job?.total_price ?? quote?.totalPrice ?? 0);
+                const codeLabel = job?.job_code || draft.fileName;
+                await waClient
+                  .sendText(
+                    incomingChatId,
+                    `Sip! Pesanan cetak *${codeLabel}* masuk antrean cetak otomatis.\n` +
+                      `Total: *${totalText}*.\n` +
+                      `Kami kabari lagi setelah selesai dicetak.`,
+                  )
+                  .catch(() => {});
+                await sessions.completeDraft(incomingChatId);
+
+                logger.log(
+                  `[openwa] Pesanan terkonfirmasi -> ${codeLabel} (${draft.detectedPageCount} hal, status=${job?.status || 'queued'}, total=${totalText})`,
+                );
+                if (typeof onJobIngested === 'function') {
+                  try {
+                    onJobIngested(job);
+                  } catch {
+                    // Ignore listener errors
+                  }
+                }
+              } catch (confirmErr) {
+                logger.error('[openwa] Gagal mengunggah atau mengirim job terkonfirmasi:', confirmErr?.message || confirmErr);
+                await waClient
+                  .sendText(
+                    incomingChatId,
+                    'Maaf, gagal mengirim dokumen ke server. Balas *YA* untuk coba lagi atau *BATAL* untuk membatalkan.',
+                  )
+                  .catch(() => {});
+              }
+            }
             return;
           }
 
@@ -307,37 +383,23 @@ export function startOpenWaWorker({
             mimeType: decision.mimeType,
           });
 
-          const presign = await apiClient.presignUpload({
-            filename: decision.filename,
-            content_type: decision.mimeType,
-            file_size_bytes: buffer.length,
-          });
-          await apiClient.uploadBufferToS3(presign.upload_url, buffer, decision.mimeType);
-
-          const ingested = await apiClient.ingestJob({
-            wa_message_id: decision.waMessageId,
-            wa_chat_id: decision.chatId,
-            customer_name: decision.customerName,
-            customer_phone: decision.customerPhone,
-            customer_note: decision.customerNote,
-            file_name: decision.filename,
-            file_mime: decision.mimeType,
-            file_size_bytes: buffer.length,
-            file_object_key: presign.object_key,
-            detected_page_count: detectedPages,
+          const start = await sessions.startDraft({
+            chatId: decision.chatId,
+            messageId: decision.waMessageId,
+            customerName: decision.customerName,
+            customerPhone: decision.customerPhone,
+            customerNote: decision.customerNote,
+            fileName: decision.filename,
+            fileMime: decision.mimeType,
+            buffer,
+            detectedPageCount: detectedPages,
+            caption: typeof message.caption === 'string' ? message.caption : decision.customerNote || '',
           });
 
+          await waClient.sendText(decision.chatId, start.replyText).catch(() => {});
           logger.log(
-            `[openwa] Dokumen masuk -> ${ingested?.job?.job_code || decision.filename} ` +
-              `(${detectedPages} hal, deduplicated=${Boolean(ingested?.deduplicated)})`,
+            `[openwa] Draft WA dibuat (${decision.filename}, ${detectedPages} hal) -> langkah=${start.step}`,
           );
-          if (typeof onJobIngested === 'function') {
-            try {
-              onJobIngested(ingested?.job || null);
-            } catch {
-              // Ignore listener errors
-            }
-          }
         } catch (err) {
           logger.error('[openwa] Gagal memproses pesan masuk:', err?.message || err);
         }

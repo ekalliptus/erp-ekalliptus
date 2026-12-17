@@ -330,3 +330,126 @@ async fn ack_records_each_receipt_but_only_clears_the_matching_command(app: Appl
     app.assert_database_count("erp_events", 4).await;
     Ok(())
 }
+
+#[laravel::test(app = support::with_database)]
+async fn sync_and_heartbeat_decrypt_wifi_credentials_and_emit_on_capabilities_change(
+    app: Application,
+) -> laravel::Result<()> {
+    device().await?;
+    let password_enc = app::actions::ai_crypto::encrypt_api_key("RahasiaWifi2026", None)?;
+    let pin_enc = app::actions::ai_crypto::encrypt_api_key("87654321", None)?;
+    let encrypted_payload = json!({
+        "ssid": "Kalliptus-2.4G",
+        "security_mode": "wpa2",
+        "password_enc": password_enc,
+        "printer_pin_enc": pin_enc,
+    });
+
+    db::query!(
+        "UPDATE print_devices
+         SET printer_state = 'idle',
+             openwa_status = 'connected',
+             pending_command = 'configure_wifi',
+             pending_command_payload = {encrypted_payload},
+             pending_command_at = now()
+         WHERE id = {DEVICE}::uuid"
+    )
+    .update()
+    .await?;
+
+    let sync_resp = post(
+        &app,
+        SYNC,
+        json!({
+            "printer_state": "idle",
+            "openwa_status": "connected",
+            "capabilities": {
+                "connection_transport": "usb_only",
+                "usb": { "connected": true },
+                "wifi": { "connected": false }
+            }
+        }),
+    )
+    .await;
+    sync_resp
+        .assert_ok()
+        .assert_json(json!({
+            "pending_command": {
+                "command": "configure_wifi",
+                "payload": {
+                    "ssid": "Kalliptus-2.4G",
+                    "security_mode": "wpa2",
+                    "password": "RahasiaWifi2026",
+                    "printer_pin": "87654321"
+                }
+            }
+        }))
+        .assert_json_missing_path("pending_command.payload.password_enc")
+        .assert_json_missing_path("pending_command.payload.printer_pin_enc")
+        .assert_json_missing_path("device.pending_command_payload");
+
+    // Initial capabilities diff emitted one device_status_changed event.
+    app.assert_database_count("erp_events", 1).await;
+
+    // Identical capabilities on the next heartbeat should NOT emit another event.
+    post(
+        &app,
+        HEARTBEAT,
+        json!({
+            "printer_state": "idle",
+            "openwa_status": "connected",
+            "capabilities": {
+                "connection_transport": "usb_only",
+                "usb": { "connected": true },
+                "wifi": { "connected": false }
+            }
+        }),
+    )
+    .await
+    .assert_ok();
+    app.assert_database_count("erp_events", 1).await;
+
+    // Changing only capabilities (e.g. Wi-Fi networks scan or USB->Wi-Fi state) MUST emit device_status_changed.
+    post(
+        &app,
+        HEARTBEAT,
+        json!({
+            "printer_state": "idle",
+            "openwa_status": "connected",
+            "capabilities": {
+                "connection_transport": "usb_and_wifi",
+                "usb": { "connected": true },
+                "wifi": { "connected": true, "ssid": "Kalliptus-2.4G" }
+            }
+        }),
+    )
+    .await
+    .assert_ok();
+    app.assert_database_count("erp_events", 2).await;
+
+    // Acking configure_wifi wipes pending_command_payload credentials completely.
+    post(
+        &app,
+        ACK,
+        json!({
+            "command": "configure_wifi",
+            "ok": true,
+            "message": "Terhubung ke Wi-Fi Kalliptus-2.4G."
+        }),
+    )
+    .await
+    .assert_ok();
+    app.assert_database_has(
+        "print_devices",
+        json!({
+            "id": DEVICE,
+            "pending_command": null,
+            "pending_command_payload": {},
+            "pending_command_at": null,
+            "last_command_result": "Terhubung ke Wi-Fi Kalliptus-2.4G."
+        }),
+    )
+    .await;
+
+    Ok(())
+}

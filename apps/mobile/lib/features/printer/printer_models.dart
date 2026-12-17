@@ -193,6 +193,136 @@ class PrintInkMarker {
   }
 }
 
+class PrinterWifiNetwork {
+  final String ssid;
+  final int signalPercent;
+  final String security;
+  final String band;
+  final bool bandSupported;
+
+  const PrinterWifiNetwork({
+    required this.ssid,
+    required this.signalPercent,
+    required this.security,
+    required this.band,
+    required this.bandSupported,
+  });
+
+  factory PrinterWifiNetwork.fromJson(Map<String, dynamic> json) {
+    final rawSig = json['signal_percent'] ?? json['signalPercent'] ?? 0;
+    final parsedSig = rawSig is num ? rawSig.toInt() : int.tryParse(rawSig.toString()) ?? 0;
+    final bandRaw = (json['band'] ?? '2.4ghz').toString().trim();
+    final supportedRaw = json['band_supported'] ?? json['bandSupported'];
+    final supported = supportedRaw is bool ? supportedRaw : bandRaw != '5ghz';
+
+    return PrinterWifiNetwork(
+      ssid: (json['ssid'] ?? '').toString().trim(),
+      signalPercent: parsedSig.clamp(0, 100),
+      security: (json['security'] ?? 'wpa2').toString().trim().toLowerCase(),
+      band: bandRaw.isNotEmpty ? bandRaw : '2.4ghz',
+      bandSupported: supported,
+    );
+  }
+}
+
+class PrinterConnectivity {
+  final String transport;
+  final bool usbConnected;
+  final String? usbDeviceName;
+  final String? usbPortName;
+  final bool winusbAvailable;
+  final bool wifiConnected;
+  final String? wifiSsid;
+  final String? wifiIp;
+  final String? wifiScannedAt;
+  final List<PrinterWifiNetwork> wifiNetworks;
+
+  const PrinterConnectivity({
+    required this.transport,
+    required this.usbConnected,
+    this.usbDeviceName,
+    this.usbPortName,
+    this.winusbAvailable = false,
+    required this.wifiConnected,
+    this.wifiSsid,
+    this.wifiIp,
+    this.wifiScannedAt,
+    this.wifiNetworks = const [],
+  });
+
+  String get transportLabel {
+    switch (transport) {
+      case 'usb_and_wifi':
+        return 'USB + Wi-Fi';
+      case 'usb_only':
+        return 'USB Saja (Wi-Fi Offline)';
+      case 'wifi':
+        return 'Wi-Fi';
+      default:
+        return 'Offline';
+    }
+  }
+
+  factory PrinterConnectivity.fromCapabilities(Map<String, dynamic>? capabilities) {
+    final caps = capabilities ?? const <String, dynamic>{};
+    final usbRaw = caps['usb'];
+    final usbMap = usbRaw is Map ? Map<String, dynamic>.from(usbRaw) : const <String, dynamic>{};
+    final wifiRaw = caps['wifi'];
+    final wifiMap = wifiRaw is Map ? Map<String, dynamic>.from(wifiRaw) : const <String, dynamic>{};
+
+    final usbConnected = usbMap['connected'] == true;
+    final wifiConnected = wifiMap['connected'] == true;
+
+    final rawTransport = caps['connection_transport']?.toString().trim() ?? '';
+    final String transport;
+    if (rawTransport == 'usb_and_wifi' ||
+        rawTransport == 'usb_only' ||
+        rawTransport == 'wifi' ||
+        rawTransport == 'offline') {
+      transport = rawTransport;
+    } else if (usbConnected && wifiConnected) {
+      transport = 'usb_and_wifi';
+    } else if (usbConnected) {
+      transport = 'usb_only';
+    } else if (wifiConnected) {
+      transport = 'wifi';
+    } else {
+      transport = 'offline';
+    }
+
+    final networks = <PrinterWifiNetwork>[];
+    final netsRaw = wifiMap['networks'];
+    if (netsRaw is List) {
+      for (final item in netsRaw) {
+        if (item is Map) {
+          final parsed = PrinterWifiNetwork.fromJson(Map<String, dynamic>.from(item));
+          if (parsed.ssid.isNotEmpty) {
+            networks.add(parsed);
+          }
+        }
+      }
+    }
+    networks.sort((a, b) {
+      if (a.bandSupported != b.bandSupported) return a.bandSupported ? -1 : 1;
+      if (b.signalPercent != a.signalPercent) return b.signalPercent.compareTo(a.signalPercent);
+      return a.ssid.compareTo(b.ssid);
+    });
+
+    return PrinterConnectivity(
+      transport: transport,
+      usbConnected: usbConnected,
+      usbDeviceName: (usbMap['device_name'] ?? usbMap['deviceName'])?.toString(),
+      usbPortName: (usbMap['port_name'] ?? usbMap['portName'])?.toString(),
+      winusbAvailable: (usbMap['winusb_available'] ?? usbMap['winusbAvailable']) == true,
+      wifiConnected: wifiConnected,
+      wifiSsid: wifiMap['ssid']?.toString(),
+      wifiIp: wifiMap['ip']?.toString(),
+      wifiScannedAt: (wifiMap['scanned_at'] ?? wifiMap['scannedAt'])?.toString(),
+      wifiNetworks: networks,
+    );
+  }
+}
+
 class PrintDevice {
   final String id;
   final String deviceName;
@@ -213,6 +343,7 @@ class PrintDevice {
   final String? pendingCommand;
   final String? pendingCommandAt;
   final String? lastCommandResult;
+  final Map<String, dynamic> capabilities;
 
   const PrintDevice({
     required this.id,
@@ -234,7 +365,10 @@ class PrintDevice {
     this.pendingCommand,
     this.pendingCommandAt,
     this.lastCommandResult,
+    this.capabilities = const {},
   });
+
+  PrinterConnectivity get connectivity => PrinterConnectivity.fromCapabilities(capabilities);
 
   factory PrintDevice.fromJson(Map<String, dynamic> json) {
     final inksRaw = json['ink_levels'];
@@ -276,6 +410,9 @@ class PrintDevice {
       pendingCommand: json['pending_command']?.toString(),
       pendingCommandAt: json['pending_command_at']?.toString(),
       lastCommandResult: json['last_command_result']?.toString(),
+      capabilities: json['capabilities'] is Map
+          ? Map<String, dynamic>.from(json['capabilities'] as Map)
+          : const <String, dynamic>{},
     );
   }
 }

@@ -34,6 +34,7 @@ pub mod portfolio_admin;
 pub mod portfolio_public;
 pub mod print_device_tokens;
 pub mod print_device_whatsapp;
+pub mod print_device_wifi;
 pub mod print_devices;
 pub mod print_job_approvals;
 pub mod print_job_files;

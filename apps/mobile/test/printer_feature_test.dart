@@ -8,9 +8,11 @@ import 'package:ekalliptus_erp_mobile/core/security/biometric_guard.dart';
 import 'package:ekalliptus_erp_mobile/core/theme/eucalyptus_theme.dart';
 import 'package:ekalliptus_erp_mobile/core/updates/app_update_service.dart';
 import 'package:ekalliptus_erp_mobile/features/printer/printer_models.dart';
+import 'package:ekalliptus_erp_mobile/features/printer/printer_providers.dart';
 import 'package:ekalliptus_erp_mobile/features/printer/printer_repository.dart';
 import 'package:ekalliptus_erp_mobile/features/printer/printer_screen.dart';
 import 'package:ekalliptus_erp_mobile/features/printer/qr_matrix_widget.dart';
+import 'package:ekalliptus_erp_mobile/features/shell/floating_nav_shell.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,7 +20,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/date_symbol_data_local.dart';
 
 class _FakePrinterApiClient extends ApiClient {
-  _FakePrinterApiClient() : super(auth: AuthService());
+  final Map<String, dynamic> deviceCapabilities;
+  final List<({String id, Map<String, dynamic> body})> wifiActions = [];
+
+  _FakePrinterApiClient({
+    this.deviceCapabilities = const <String, dynamic>{},
+  }) : super(auth: AuthService());
 
   @override
   Future<Map<String, dynamic>> fetchPrintDevices() async {
@@ -37,12 +44,40 @@ class _FakePrinterApiClient extends ApiClient {
           'openwa_status': 'qr_required',
           'openwa_qr_code': '2@TEST_QR_PAYLOAD_EKALLIPTUS',
           'openwa_link_code': '87654321',
+          'capabilities': deviceCapabilities,
           'ink_levels': [
             {'name': 'Cyan', 'level': 88, 'color': '#00FFFF'},
             {'name': 'Black', 'level': 92, 'color': '#000000'},
           ],
         },
       ],
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> sendPrintDeviceWifiAction(
+    String id,
+    Map<String, dynamic> body,
+  ) async {
+    wifiActions.add((id: id, body: Map<String, dynamic>.from(body)));
+    final action = body['action']?.toString() ?? 'scan_wifi';
+    return {
+      'device': {
+        'id': id,
+        'device_name': 'HP Smart Tank 583 Kasir',
+        'host': '192.168.0.8',
+        'mdns_host': 'HP48EA6283D5C2.local',
+        'model': 'HP Smart Tank 580-590 series',
+        'is_active': true,
+        'is_online': true,
+        'printer_state': 'idle',
+        'printer_state_reasons': const <String>[],
+        'openwa_status': 'qr_required',
+        'capabilities': deviceCapabilities,
+        'ink_levels': const <dynamic>[],
+        'pending_command': null,
+      },
+      'queued_command': action,
     };
   }
 
@@ -135,6 +170,27 @@ ErpProfile _buildProfile(String role, Set<String> perms) {
       draftPayrollRuns: 0,
     ),
   );
+}
+
+class _NoPrinterUpdateService extends AppUpdateService {
+  _NoPrinterUpdateService() : super(ApiClient(auth: AuthService()));
+
+  @override
+  Future<AppVersionCheckResult> checkForUpdate() async =>
+      const AppVersionCheckResult(
+        platform: 'android',
+        currentVersion: '1.3.11',
+        currentBuild: 15,
+        hasUpdate: false,
+        latest: null,
+        pendingReleases: [],
+        releases: [],
+      );
+}
+
+class _NoUnreadPrinter extends UnreadNotificationsController {
+  @override
+  Future<int> build() async => 0;
 }
 
 void main() {
@@ -349,4 +405,248 @@ void main() {
     expect(find.byType(QrMatrixWidget), findsOneWidget);
     expect(find.text('87654321'), findsOneWidget);
   });
+
+  test('PrintDevice parses USB and Wi-Fi connectivity capabilities cleanly', () {
+    final device = PrintDevice.fromJson({
+      'id': 'dev-usb',
+      'device_name': 'HP Smart Tank 583 Kasir',
+      'model': 'HP Smart Tank 580-590 series',
+      'is_active': true,
+      'is_online': true,
+      'printer_state': 'idle',
+      'openwa_status': 'connected',
+      'capabilities': {
+        'connection_transport': 'usb_only',
+        'usb': {
+          'connected': true,
+          'device_name': 'HP Smart Tank 580-590 series',
+          'port_name': 'USB001',
+          'winusb_available': true,
+        },
+        'wifi': {
+          'connected': false,
+          'ssid': null,
+          'ip': null,
+          'networks': [
+            {
+              'ssid': 'Kantor_5G',
+              'signal_percent': 95,
+              'security': 'wpa2',
+              'band': '5ghz',
+              'band_supported': false,
+            },
+            {
+              'ssid': 'Toko_24G',
+              'signal_percent': 84,
+              'security': 'wpa2',
+              'band': '2.4ghz',
+              'band_supported': true,
+            },
+          ],
+        },
+      },
+    });
+
+    final conn = device.connectivity;
+    expect(conn.transport, 'usb_only');
+    expect(conn.usbConnected, isTrue);
+    expect(conn.usbPortName, 'USB001');
+    expect(conn.wifiConnected, isFalse);
+    expect(conn.wifiNetworks.length, 2);
+    expect(conn.wifiNetworks.first.ssid, 'Toko_24G');
+    expect(conn.wifiNetworks.first.bandSupported, isTrue);
+    expect(conn.wifiNetworks.last.ssid, 'Kantor_5G');
+    expect(conn.wifiNetworks.last.bandSupported, isFalse);
+  });
+
+  testWidgets(
+      'Edit sheet auto-shows Wi-Fi setup controls when printer USB is connected and submits scan/configure commands',
+      (tester) async {
+    final profile = _buildProfile('owner', {
+      'printer:view',
+      'printer:create',
+      'printer:update',
+      'printer:approve',
+      'printer:delete',
+    });
+    final fakeApi = _FakePrinterApiClient(
+      deviceCapabilities: {
+        'connection_transport': 'usb_only',
+        'usb': {
+          'connected': true,
+          'device_name': 'HP Smart Tank 580-590 series',
+          'port_name': 'USB001',
+          'winusb_available': true,
+        },
+        'wifi': {
+          'connected': false,
+          'networks': [
+            {
+              'ssid': 'Toko_24G',
+              'signal_percent': 84,
+              'security': 'wpa2',
+              'band': '2.4ghz',
+              'band_supported': true,
+            },
+          ],
+        },
+      },
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [apiClientProvider.overrideWithValue(fakeApi)],
+        child: MaterialApp(
+          theme: AppTheme.build(Brightness.light),
+          home: Scaffold(body: PrinterScreen(profile: profile)),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Perangkat (1)'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('USB Saja (Wi-Fi Offline)'), findsOneWidget);
+
+    await tester.tap(find.text('Edit'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Scan Wi-Fi'), findsOneWidget);
+    expect(find.textContaining('Toko_24G'), findsOneWidget);
+    expect(find.text('Hubungkan Wi-Fi'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Scan Wi-Fi'));
+    await tester.tap(find.text('Scan Wi-Fi'));
+    await tester.pumpAndSettle();
+    expect(fakeApi.wifiActions.any((c) => c.body['action'] == 'scan_wifi'), isTrue);
+
+    await tester.ensureVisible(find.byKey(const ValueKey('printer-wifi-password-input')));
+    await tester.enterText(
+      find.byKey(const ValueKey('printer-wifi-password-input')),
+      'Rahasia2026',
+    );
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('Hubungkan Wi-Fi'));
+    await tester.tap(find.text('Hubungkan Wi-Fi'));
+    await tester.pumpAndSettle();
+
+    final cfgCalls = fakeApi.wifiActions.where((c) => c.body['action'] == 'configure_wifi').toList();
+    expect(cfgCalls.length, 1);
+    expect(cfgCalls.first.body['ssid'], 'Toko_24G');
+    expect(cfgCalls.first.body['password'], 'Rahasia2026');
+  });
+
+  testWidgets('Edit sheet shows honest USB connect notice when USB is not connected', (
+    tester,
+  ) async {
+    final profile = _buildProfile('owner', {
+      'printer:view',
+      'printer:update',
+    });
+    final fakeApi = _FakePrinterApiClient(
+      deviceCapabilities: const {
+        'connection_transport': 'wifi',
+        'usb': {'connected': false},
+        'wifi': {'connected': true, 'ssid': 'Toko_24G', 'ip': '172.17.47.174'},
+      },
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [apiClientProvider.overrideWithValue(fakeApi)],
+        child: MaterialApp(
+          theme: AppTheme.build(Brightness.light),
+          home: Scaffold(body: PrinterScreen(profile: profile)),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Perangkat (1)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Edit'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Hubungkan Wi-Fi'), findsNothing);
+    expect(find.textContaining('kabel USB'), findsOneWidget);
+  });
+
+  for (final (label, size) in const [
+    ('360x640', Size(360, 640)),
+    ('412x915', Size(412, 915)),
+  ]) {
+    testWidgets(
+        'PrinterScreen clears FloatingNavShell dock cleanly and opens Edit sheet on $label',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      tester.view.padding = const FakeViewPadding(top: 32, bottom: 24);
+      tester.view.viewPadding = const FakeViewPadding(top: 32, bottom: 24);
+      addTearDown(tester.view.reset);
+
+      final profile = _buildProfile('owner', {
+        'printer:view',
+        'printer:create',
+        'printer:update',
+        'printer:approve',
+        'printer:delete',
+        'finance:view',
+      });
+      final fakeApi = _FakePrinterApiClient(
+        deviceCapabilities: const {
+          'connection_transport': 'usb_only',
+          'usb': {'connected': true, 'port_name': 'USB001'},
+          'wifi': {'connected': false, 'networks': []},
+        },
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            apiClientProvider.overrideWithValue(fakeApi),
+            appUpdateServiceProvider.overrideWithValue(_NoPrinterUpdateService()),
+            pendingOfflineCountProvider.overrideWith((ref) async => 0),
+            pendingPrintApprovalCountProvider.overrideWith((ref) async => 0),
+            unreadNotificationsProvider.overrideWith(_NoUnreadPrinter.new),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.build(Brightness.light),
+            home: FloatingNavShell(
+              profile: profile,
+              currentLocation: '/printer',
+              child: PrinterScreen(profile: profile),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final dockFinder = find.byKey(const ValueKey('floating-nav-dock'));
+      expect(dockFinder, findsOneWidget);
+      final dockRect = tester.getRect(dockFinder);
+
+      await tester.tap(find.text('Perangkat (1)'));
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.text('Hapus'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(find.text('Hapus')).bottom,
+        lessThanOrEqualTo(dockRect.top),
+        reason: 'device action buttons must stay above the floating nav dock on $label',
+      );
+
+      await tester.tap(find.text('Edit'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Hubungkan Wi-Fi'), findsOneWidget);
+    });
+  }
 }
