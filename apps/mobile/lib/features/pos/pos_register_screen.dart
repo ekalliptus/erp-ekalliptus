@@ -439,7 +439,7 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
         warehouseId: catalog.warehouseId,
         // ponytail: on a price conflict the sheet keeps its old total; the cashier backs out and pays again.
         save: asJob
-            ? (paid) async {
+            ? (paid, qrisPaymentId) async {
                 try {
                   return await _bookWorkOrder(_intake, checkout: {
                     'account_id': accountId,
@@ -447,6 +447,8 @@ class _PosRegisterScreenState extends ConsumerState<PosRegisterScreen> {
                     'paid_amount': paid,
                     'warehouse_id': catalog.warehouseId,
                     'expected_total': posTotals(_cart.lines).total,
+                    if (qrisPaymentId != null)
+                      'qris_payment_id': qrisPaymentId,
                   });
                 } on ApiException catch (err) {
                   await _afterWorkOrderError(err);

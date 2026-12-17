@@ -168,16 +168,23 @@ class _Api extends ApiClient {
         ],
       };
 
-  /// A real dynamic QRIS (made by the Rust server from a test static QRIS), so the code drawn is
-  /// the size a wallet app would scan.
+  /// A QRIS as long as a real dynamic one, so the code drawn is the size a wallet app would scan.
   @override
-  Future<Map<String, dynamic>> fetchPosQris(int amount) async => {
-        'qris':
-            '00020101021226630011ID.DANA.WWW011893600915000000000102150000000000000010303UMI51440014ID.CO.QRIS.WWW0215ID10200000000000303UMI5204899953033605405$amount'
-                '5802ID5918Ekalliptus Digital6010Kota Tegal6105521116304ABCD',
+  Future<Map<String, dynamic>> openQrisPayment(int amount) async => {
+        'id': 'qp-1',
         'amount': amount,
+        'unique_code': 37,
+        'gross_amount': amount - 37,
+        'status': 'pending',
+        'qris':
+            '00020101021226630011ID.DANA.WWW011893600915000000000102150000000000000010303UMI51440014ID.CO.QRIS.WWW0215ID10200000000000303UMI5204899953033605405${amount - 37}'
+                '5802ID5918Ekalliptus Digital6010Kota Tegal6105521116304ABCD',
         'merchant_name': 'Ekalliptus Digital',
       };
+
+  @override
+  Future<Map<String, dynamic>> fetchQrisPayment(String id) async =>
+      {'id': id, 'status': 'pending'};
 
   @override
   Future<Map<String, dynamic>> fetchWorkOrders(

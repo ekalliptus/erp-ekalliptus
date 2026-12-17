@@ -26,8 +26,9 @@ class PosPaymentSheet extends ConsumerStatefulWidget {
   final String? warehouseId;
 
   /// Records the payment some other way than a plain sale, as on a work order. Receives what the
-  /// customer pays and returns the saved answer.
-  final Future<Map<String, dynamic>> Function(int paid)? save;
+  /// customer pays and the QRIS payment that paid it, if any, and returns the saved answer.
+  final Future<Map<String, dynamic>> Function(int paid, String? qrisPaymentId)?
+      save;
 
   @override
   ConsumerState<PosPaymentSheet> createState() => _PosPaymentSheetState();
@@ -52,8 +53,14 @@ class _PosPaymentSheetState extends ConsumerState<PosPaymentSheet> {
         _isCash ? (_paid == 0 ? null : _paid) : null);
   }
 
-  /// What the customer pays: what was typed for cash, the total for the other methods.
-  int get _amountDue => _isCash ? _paid : _total;
+  /// The QRIS payment open for this sale, once the server made one.
+  Map<String, dynamic>? _qrisPayment;
+
+  /// What the customer pays: what was typed for cash, the total less the QRIS unique code, or
+  /// the total for the other methods.
+  int get _amountDue => _isCash
+      ? _paid
+      : int.tryParse('${_qrisPayment?['gross_amount']}') ?? _total;
 
   /// The total itself, the next round figure above it, and the common notes that cover it.
   List<int> get _quickAmounts {
@@ -87,14 +94,16 @@ class _PosPaymentSheetState extends ConsumerState<PosPaymentSheet> {
     try {
       final api = ref.read(apiClientProvider);
       final save = widget.save;
+      final qrisPaymentId = _qrisPayment?['id']?.toString();
       final response = await (save != null
-          ? save(_amountDue)
+          ? save(_amountDue, qrisPaymentId)
           : api.createPosSale({
               if (widget.warehouseId != null)
                 'warehouse_id': widget.warehouseId,
               'account_id': account,
               'paid_amount': _amountDue,
               'payment_method': widget.method,
+              if (qrisPaymentId != null) 'qris_payment_id': qrisPaymentId,
               'items': [
                 for (final line in widget.lines)
                   {
@@ -230,7 +239,14 @@ class _PosPaymentSheetState extends ConsumerState<PosPaymentSheet> {
                         ),
                         if (widget.method == 'qris') ...[
                           const SizedBox(height: 12),
-                          PosQrisPanel(amount: _total),
+                          PosQrisPanel(
+                            amount: _total,
+                            booking: _saving,
+                            onPayment: (payment) =>
+                                setState(() => _qrisPayment = payment),
+                            // The phone saw the money: book it as if Terima was pressed.
+                            onPaid: _confirm,
+                          ),
                         ],
                         if (_isCash) ...[
                           const SizedBox(height: 8),

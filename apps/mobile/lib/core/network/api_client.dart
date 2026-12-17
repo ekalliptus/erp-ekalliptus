@@ -703,9 +703,18 @@ class ApiClient {
     return _request<Map<String, dynamic>>('POST', '/api/finance/pos/sales', data: body);
   }
 
-  /// QRIS toko yang sudah berisi nominal pas; 503 bila Owner belum mengatur QRIS toko.
-  Future<Map<String, dynamic>> fetchPosQris(int amount) async {
-    return _request<Map<String, dynamic>>('GET', '/api/finance/pos/qris?amount=$amount');
+  /// Membuka pembayaran QRIS: QR meminta total dikurangi kode unik. 503 bila QRIS toko belum diatur.
+  Future<Map<String, dynamic>> openQrisPayment(int amount) async {
+    return _request<Map<String, dynamic>>('POST', '/api/finance/pos/qris-payments', data: {'amount': amount});
+  }
+
+  /// Status pembayaran QRIS: `paid` begitu HP merchant melihat uang masuk.
+  Future<Map<String, dynamic>> fetchQrisPayment(String id) async {
+    return _request<Map<String, dynamic>>('GET', '/api/finance/pos/qris-payments/$id');
+  }
+
+  Future<Map<String, dynamic>> cancelQrisPayment(String id) async {
+    return _request<Map<String, dynamic>>('POST', '/api/finance/pos/qris-payments/$id/cancel');
   }
 
   /// Membuka work order servis; dengan `checkout` langsung ditagih.

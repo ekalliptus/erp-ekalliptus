@@ -9,28 +9,52 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// A stand-in for the ERP API: answers the dynamic QRIS the way the server does, or a 503.
+/// A stand-in for the ERP API: opens QRIS payments with unique code 37, and reports one paid when
+/// [paidOnLook] looks have passed, as if the merchant's phone had seen the money.
 class _Api extends ApiClient {
-  _Api({this.configured = true}) : super(auth: AuthService());
+  _Api({this.configured = true, this.paidOnLook}) : super(auth: AuthService());
 
   final bool configured;
-  final qrisAsked = <int>[];
+  final int? paidOnLook;
+  final opened = <int>[];
+  final cancelled = <String>[];
   final sales = <Map<String, dynamic>>[];
+  int _looks = 0;
+
+  Map<String, dynamic> _payment(int amount, String status) => {
+        'id': 'qp-1',
+        'amount': amount,
+        'unique_code': 37,
+        'gross_amount': amount - 37,
+        'status': status,
+      };
 
   @override
-  Future<Map<String, dynamic>> fetchPosQris(int amount) async {
-    qrisAsked.add(amount);
+  Future<Map<String, dynamic>> openQrisPayment(int amount) async {
+    opened.add(amount);
     if (!configured) {
       throw const ApiException('QRIS toko belum diatur. Hubungi Owner.',
           statusCode: 503);
     }
     return {
-      // Tag 54 with the amount; the totals in these tests have five digits.
-      'qris': '0002010102125405${amount}5802ID6304ABCD',
-      'amount': amount,
+      ..._payment(amount, 'pending'),
+      // Tag 54 with the amount less the code; the totals here have five digits.
+      'qris': '0002010102125405${amount - 37}5802ID6304ABCD',
       'merchant_name': 'Ekalliptus Digital',
-      'merchant_city': 'Kota Tegal',
     };
+  }
+
+  @override
+  Future<Map<String, dynamic>> fetchQrisPayment(String id) async {
+    _looks += 1;
+    final paid = paidOnLook != null && _looks >= paidOnLook!;
+    return _payment(opened.last, paid ? 'paid' : 'pending');
+  }
+
+  @override
+  Future<Map<String, dynamic>> cancelQrisPayment(String id) async {
+    cancelled.add(id);
+    return _payment(opened.last, 'cancelled');
   }
 
   @override
@@ -42,7 +66,7 @@ class _Api extends ApiClient {
   }
 }
 
-Future<void> _openQrisSheet(WidgetTester tester, _Api api,
+Future<void> _openSheet(WidgetTester tester, _Api api,
     {String method = 'qris'}) async {
   final cart = PosCart()
     ..addManualItem(name: 'Ganti Layar', price: 52500, qty: 1, unit: 'jasa');
@@ -69,44 +93,77 @@ Future<void> _openQrisSheet(WidgetTester tester, _Api api,
     ),
   ));
   await tester.tap(find.text('Bayar'));
-  await tester.pumpAndSettle();
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 400));
 }
 
 void main() {
-  testWidgets('QRIS shows a QR that already carries the exact total',
+  testWidgets(
+      'QRIS asks for the total less a unique code, and the cashier can confirm it by hand',
       (tester) async {
     final api = _Api();
-    await _openQrisSheet(tester, api);
+    await _openSheet(tester, api);
 
-    expect(api.qrisAsked, [52500]);
+    expect(api.opened, [52500]);
     final code = tester.widget<PosQrisCode>(find.byType(PosQrisCode));
-    expect(code.data, contains('540552500'));
-    expect(find.text('Ekalliptus Digital'), findsOneWidget);
-    expect(find.textContaining('terisi otomatis'), findsOneWidget);
+    expect(code.data, contains('540552463'));
+    // "Rp 37" is joined by a no-break space so it never splits across lines.
+    expect(
+        find.textContaining('dipotong kode unik Rp\u00A037',
+            findRichText: true),
+        findsOneWidget);
+    expect(find.textContaining('Menunggu pembayaran'), findsOneWidget);
 
-    await tester.tap(find.text('Terima Rp 52.500'));
+    await tester.tap(find.text('Terima Rp 52.463'));
     await tester.pumpAndSettle();
     expect(api.sales.single['payment_method'], 'qris');
-    expect(api.sales.single['paid_amount'], 52500);
+    expect(api.sales.single['qris_payment_id'], 'qp-1');
+    // Booked, so there is nothing to give back.
+    expect(api.cancelled, isEmpty);
+  });
+
+  testWidgets('money reported by the phone books the sale by itself, once',
+      (tester) async {
+    final api = _Api(paidOnLook: 2);
+    await _openSheet(tester, api);
+    expect(api.sales, isEmpty);
+
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(seconds: 2));
+    }
+    await tester.pumpAndSettle();
+    expect(api.sales, hasLength(1));
+    expect(api.sales.single['qris_payment_id'], 'qp-1');
+    expect(find.byType(PosPaymentSheet), findsNothing);
+  });
+
+  testWidgets('closing the sheet while waiting gives the amount back',
+      (tester) async {
+    final api = _Api();
+    await _openSheet(tester, api);
+    await tester.tap(find.byTooltip('Tutup pembayaran'));
+    await tester.pumpAndSettle();
+    expect(api.cancelled, ['qp-1']);
+    expect(api.sales, isEmpty);
   });
 
   testWidgets(
       'without a shop QRIS the cashier is told why and can still confirm by hand',
       (tester) async {
     final api = _Api(configured: false);
-    await _openQrisSheet(tester, api);
+    await _openSheet(tester, api);
 
     expect(find.byType(PosQrisCode), findsNothing);
     expect(find.textContaining('QRIS toko belum diatur'), findsOneWidget);
     await tester.tap(find.text('Terima Rp 52.500'));
     await tester.pumpAndSettle();
-    expect(api.sales, hasLength(1));
+    expect(api.sales.single.containsKey('qris_payment_id'), isFalse);
   });
 
-  testWidgets('cash and transfer do not ask for a QR', (tester) async {
+  testWidgets('cash and transfer do not open a QRIS payment', (tester) async {
     final api = _Api();
-    await _openQrisSheet(tester, api, method: 'transfer');
-    expect(api.qrisAsked, isEmpty);
+    await _openSheet(tester, api, method: 'transfer');
+    expect(api.opened, isEmpty);
     expect(find.byType(PosQrisCode), findsNothing);
   });
 }
