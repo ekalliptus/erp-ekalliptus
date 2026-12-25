@@ -1804,28 +1804,57 @@ export const erpApi = {
       }),
     records: () => apiFetch<{ records: AttendanceRecord[] }>('/api/attendance/records'),
     faceStatus: () => apiFetch<FaceStatusResponse>('/api/attendance/face-status'),
-    fetchFaceReferenceBlob: async () => {
+    fetchFaceReferenceBlob: async (timeoutMs = 15_000) => {
       if (!API_BASE_URL) {
         throw new ApiError(500, 'VITE_API_BASE_URL belum dikonfigurasi.');
       }
-      const perform = async (forceRefresh: boolean) => {
-        const token = await getAccessToken(forceRefresh);
-        return fetch(`${API_BASE_URL}/api/attendance/face-reference-image`, {
-          headers: {
-            'X-Platform': 'web',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-        });
-      };
-      let res = await perform(false);
-      if (res.status === 401) {
-        clearAccessTokenCache();
-        res = await perform(true);
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => {
+        controller.abort();
+      }, timeoutMs);
+      const timeoutError = () =>
+        new ApiError(
+          408,
+          'Waktu unduh foto referensi wajah habis. Periksa koneksi lalu coba lagi.',
+        );
+      try {
+        const perform = async (forceRefresh: boolean) => {
+          const token = await getAccessToken(forceRefresh);
+          if (controller.signal.aborted) {
+            throw timeoutError();
+          }
+          return fetch(`${API_BASE_URL}/api/attendance/face-reference-image`, {
+            headers: {
+              'X-Platform': 'web',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            signal: controller.signal,
+          });
+        };
+        let res = await perform(false);
+        if (res.status === 401) {
+          clearAccessTokenCache();
+          res = await perform(true);
+        }
+        if (!res.ok) {
+          throw new ApiError(res.status, 'Gagal mengunduh foto referensi wajah.');
+        }
+        return await res.blob();
+      } catch (err) {
+        if (err instanceof ApiError) {
+          throw err;
+        }
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          throw timeoutError();
+        }
+        throw err;
+      } finally {
+        clearTimeout(timeoutId);
       }
-      if (!res.ok) {
-        throw new ApiError(res.status, 'Gagal mengunduh foto referensi wajah.');
-      }
-      return res.blob();
     },
     enrollFace: (body: {
       face_model: FaceModel;

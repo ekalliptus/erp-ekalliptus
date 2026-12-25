@@ -41,6 +41,7 @@ import {
   type MeResponse,
   type OfficeLocation,
 } from '../lib/api.ts';
+import { preloadFaceModels } from '../lib/faceRecognition.ts';
 import { formatDateId, formatDateTimeId } from '../lib/format.ts';
 import { useCurrentMe } from '../lib/me.ts';
 import { useErpRealtime } from '../lib/realtime.ts';
@@ -200,17 +201,49 @@ useErpRealtime({
 
 const nowClock = ref(new Date());
 let clockTimer: number | null = null;
+let preloadIdleId: number | null = null;
+let preloadTimerId: number | null = null;
+
+type IdleWindow = Window & {
+  requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+  cancelIdleCallback?: (id: number) => void;
+};
 
 onMounted(() => {
   clockTimer = window.setInterval(() => {
     nowClock.value = new Date();
   }, 1000);
+
+  if (canCreate.value) {
+    const warmModels = () => {
+      preloadIdleId = null;
+      preloadTimerId = null;
+      void Promise.resolve()
+        .then(() => preloadFaceModels())
+        .catch(() => undefined);
+    };
+    const idleWin = window as IdleWindow;
+    if (typeof idleWin.requestIdleCallback === 'function') {
+      preloadIdleId = idleWin.requestIdleCallback(warmModels, { timeout: 2500 });
+    } else {
+      preloadTimerId = window.setTimeout(warmModels, 1200);
+    }
+  }
 });
 
 onUnmounted(() => {
   if (clockTimer !== null) {
     window.clearInterval(clockTimer);
     clockTimer = null;
+  }
+  const idleWin = window as IdleWindow;
+  if (preloadIdleId !== null && typeof idleWin.cancelIdleCallback === 'function') {
+    idleWin.cancelIdleCallback(preloadIdleId);
+    preloadIdleId = null;
+  }
+  if (preloadTimerId !== null) {
+    window.clearTimeout(preloadTimerId);
+    preloadTimerId = null;
   }
 });
 
@@ -647,11 +680,23 @@ function handleFaceEnrolled(): void {
   void queryClient.invalidateQueries({ queryKey: ['profile-summary'] });
 }
 
+function ensureFaceStatusFresh(): void {
+  if (canCreate.value && !faceStatusQuery.data.value && !faceStatusQuery.isFetching.value) {
+    void faceStatusQuery.refetch();
+  }
+}
+
+async function handleRetryFaceStatus(): Promise<void> {
+  if (!canCreate.value || faceStatusQuery.isFetching.value) return;
+  await faceStatusQuery.refetch();
+}
+
 function handleStartEnrollFace(replace = false): void {
   if (busyStage.value || clockInMut.isPending.value || clockOutMut.isPending.value) return;
   feedback.value = null;
   verifyModalError.value = null;
   verifyModalReplace.value = replace;
+  ensureFaceStatusFresh();
   verifyModalMode.value = 'enroll';
 }
 
@@ -752,6 +797,7 @@ async function handleOneClickClockIn(): Promise<void> {
 
   pendingCoords.value = { latitude: lat, longitude: lng, accuracy: acc };
   verifyModalReplace.value = false;
+  ensureFaceStatusFresh();
   verifyModalMode.value = 'clock_in';
 }
 
@@ -900,6 +946,7 @@ async function handleOneClickClockOut(): Promise<void> {
       ? { latitude: lat, longitude: lng, accuracy: acc }
       : null;
   verifyModalReplace.value = false;
+  ensureFaceStatusFresh();
   verifyModalMode.value = 'clock_out';
 }
 
@@ -1576,6 +1623,10 @@ function submitOfficeForm(): void {
       :mode="verifyModalMode === 'closed' ? 'clock_in' : verifyModalMode"
       :employee-name="me.employee.full_name"
       :face-status="faceStatusQuery.data.value"
+      :face-status-loading="
+        faceStatusQuery.isLoading.value ||
+        (faceStatusQuery.isFetching.value && !faceStatusQuery.data.value)
+      "
       :replace="verifyModalReplace"
       :allow-qr-fallback="verifyModalMode !== 'enroll'"
       :busy="Boolean(busyStage) || clockInMut.isPending.value || clockOutMut.isPending.value"
@@ -1583,6 +1634,7 @@ function submitOfficeForm(): void {
       :external-error="verifyModalError"
       :on-verified-face="handleVerifiedFaceSubmit"
       :on-submit-qr="handleModalQrSubmit"
+      :on-retry-face-status="handleRetryFaceStatus"
       @close="closeVerifyModal"
       @enrolled="handleFaceEnrolled"
     />
